@@ -827,7 +827,8 @@ struct Options {
     bool exp_tiered_kv = false;        ///< enable experimental tiered KV cache (--exp-tiered-kv)
     std::string kv_disk_cache;         ///< persistent disk KV cache directory (empty = off)
     int64_t kv_disk_budget_mib = 10240; ///< SSD budget in MiB (default 10GB)
-    int64_t tiered_kv_ram_mib = 2048;  ///< radix tree host RAM budget in MiB (--tiered-kv-ram-mib, default 2GB)
+    int64_t tiered_kv_ram_mib = 1024;  ///< radix tree host RAM budget in MiB (--tiered-kv-ram-mib, default 1GB, hard)
+    int64_t tiered_kv_slots = 2;       ///< conversation slots the radix tree holds (--tiered-kv-slots, 0 = unlimited)
     bool kv_multi_system_prompt = false; ///< enable host-side multi-branch radix tree cache
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
@@ -1285,10 +1286,13 @@ void usage() {
                  "  --vision             --serve takes images too (GENI requests; embeddings from strata-vision)\n"
                  "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
                  "                       of RAM each; 0 = read every prompt from the start)\n"
-                 "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default: sized from the free RAM, up to 8192; 0 = off)\n"
+                 "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default: sized from the free RAM, up to 8192; 0 = off; off under --exp-tiered-kv unless set)\n"
                  "  --conversation-cache-slots N  --serve: at most N parked conversations (default 4)\n"
-                 "  --tiered-kv-ram-mib N  --serve: radix tree host RAM budget in MiB with --exp-tiered-kv\n"
-                 "                       (default 2048; its own budget, not shared with --conversation-cache-mib)\n"
+                 "  --tiered-kv-ram-mib N  --serve: the tiered KV slot budget in MiB with --exp-tiered-kv\n"
+                 "                       (default 1024; a hard budget - pinned blocks included, nothing is held over it)\n"
+                 "  --tiered-kv-slots N  --serve: at most N conversation branches in the tiered KV slot budget\n"
+                 "                       (default 2; each holds at most budget/N tokens - a longer conversation keeps\n"
+                 "                       its head, the tail past that is pruned from T1; 0 = unlimited branches)\n"
                  "  --conversation-cache-min-free-mib N  --serve: RAM floor (under MemAvailable, the cgroup limits and\n"
                  "                       --memory-limit-mib) when parking, saving or restoring a session (default 2560)\n"
                  "  --memory-limit-mib N  --serve: the total RAM (MiB) this engine's container or cgroup may use, when\n"
@@ -3776,6 +3780,16 @@ int main(int argc, char** argv) {
             }
             o.tiered_kv_ram_mib = mb;
         }
+        else if (a == "--tiered-kv-slots") {
+            const char* v = next("--tiered-kv-slots");
+            char* end = nullptr;
+            const long long slots = std::strtoll(v, &end, 10);
+            if (end == v || *end != '\0' || slots < 0) {
+                std::fprintf(stderr, "strata generate: --tiered-kv-slots expects a nonnegative integer (0 = unlimited branches)\n");
+                return 2;
+            }
+            o.tiered_kv_slots = slots;
+        }
         else if (a == "--kv-multi-system-prompt") {
             o.kv_multi_system_prompt = true;
             o.exp_tiered_kv = true;
@@ -4530,8 +4544,20 @@ int main(int argc, char** argv) {
         }
     }
     if (o.exp_tiered_kv) {
-        if (!conversation_cache_mib_set) o.conversation_cache_mib = 4096;
-        if (!conversation_cache_slots_set) o.conversation_cache_slots = 8;
+        // the tiered slot budget is the cache: conversation parking would hold the same K/V bytes a
+        // second time in host RAM, so it stays off unless asked for explicitly
+        if (!conversation_cache_mib_set) o.conversation_cache_mib = 0;
+        if (!conversation_cache_slots_set) o.conversation_cache_slots = 0;
+        if (o.conversation_cache_mib > 0 && o.conversation_cache_slots > 0) {
+            std::fprintf(stderr, "strata serve: tiered KV: conversation parking stays on (--conversation-cache-mib %lld, "
+                                 "%lld slots); the same K/V is held twice, in the parking and in the tiered slot budget\n",
+                         (long long) o.conversation_cache_mib, (long long) o.conversation_cache_slots);
+        } else {
+            std::fprintf(stderr, "strata serve: tiered KV: conversation parking off; the tiered slot budget holds the cache "
+                                 "(%lld MiB, %lld slots)\n",
+                         (long long) o.tiered_kv_ram_mib,
+                         (long long) std::max<int64_t>(0, o.tiered_kv_slots));
+        }
     }
     if (o.serve && o.conversation_cache_mib > 0 && (o.prompt_cache == 0 || o.conversation_cache_slots == 0))
         std::fprintf(stderr, "strata serve: warning: conversation caching is disabled by %s\n",
@@ -11559,6 +11585,8 @@ int main(int argc, char** argv) {
         std::shared_ptr<strata::core::RadixConvCache> radix_cache;
         std::shared_ptr<strata::core::ContextSwitcher> context_switcher;
         strata::core::RadixConvCacheConfig radix_cfg;
+        size_t radix_cap_tokens = 0;   // the head a conversation keeps in T1 (persist measures it; the park log prints it)
+        bool radix_parked_any = false; // the last park fed T1 (the park log picks its verb with it)
 
         if (o.exp_tiered_kv) {
             std::fprintf(stderr, "[strata] EXPERIMENTAL: Tiered KV Cache is ENABLED (--exp-tiered-kv)\n");
@@ -11586,6 +11614,7 @@ int main(int argc, char** argv) {
             radix_cfg.num_layers = static_cast<uint32_t>(g.n_layers);
             radix_cfg.num_heads = static_cast<uint32_t>(g.n_head_kv);
             radix_cfg.head_dim = static_cast<uint32_t>(g.head_dim);
+            radix_cfg.max_branches = static_cast<size_t>(std::max<int64_t>(0, o.tiered_kv_slots));
             radix_cache = std::make_shared<strata::core::RadixConvCache>(radix_cfg);
 
             strata::core::ContextSwitcherConfig cs_cfg;
@@ -11611,9 +11640,31 @@ int main(int argc, char** argv) {
             const size_t total_tokens = img.live.ids.size();
             uint64_t prev_hash = 0;
 
+            // the T1 slot budget: one slot holds at most cap_tokens tokens.  A longer conversation keeps
+            // its head - the prefix the next turn still matches - and the tail past the cap never enters
+            // T1 (T2 still takes every block).  The cap prices one token from the first block actually
+            // built, not from a formula.
+            size_t slot_bytes = 0, bytes_per_token = 0, cap_tokens = SIZE_MAX;
+            if (radix_cache && radix_cfg.max_branches > 0) {
+                slot_bytes = radix_cfg.host_ram_budget_bytes / radix_cfg.max_branches;
+            }
+            uint64_t tip_node_id = 0;
+            size_t cached_tokens = 0;
+
             for (size_t offset = 0; offset < total_tokens; offset += strata::core::kKvBlockTokens) {
                 const size_t count = std::min<size_t>(strata::core::kKvBlockTokens, total_tokens - offset);
-                strata::core::KvBlock block;
+                // rebuild into a dropped block when the pool has one: its payload vectors keep their
+                // capacity, so a full slot budget holds its pages instead of giving them back
+                std::shared_ptr<strata::core::KvBlock> block_ptr;
+                if (radix_cache) block_ptr = radix_cache->take_recycled_block();
+                if (!block_ptr) block_ptr = std::make_shared<strata::core::KvBlock>();
+                strata::core::KvBlock& block = *block_ptr;
+                block.payload.token_ids.clear();
+                block.payload.k_data.clear();
+                block.payload.v_data.clear();
+                block.payload.k_scale.clear();
+                block.payload.v_scale.clear();
+                block.payload.recurrence.clear();
                 block.header.format = radix_cfg.format;
                 block.header.num_layers = radix_cfg.num_layers;
                 block.header.num_heads = radix_cfg.num_heads;
@@ -11684,11 +11735,21 @@ int main(int argc, char** argv) {
                 prev_hash = block.header.block_hash;
                 block.payload.shrink_to_fit();
 
+                // the cap prices one token from the first block built (the same accounting the cache
+                // charges: the payload, token ids included)
+                if (bytes_per_token == 0 && count > 0) {
+                    const size_t payload = block.payload.total_payload_bytes();
+                    if (payload > 0) bytes_per_token = payload / count;
+                }
+                if (slot_bytes > 0 && bytes_per_token > 0) {
+                    cap_tokens = std::max<size_t>(strata::core::kKvBlockTokens, slot_bytes / bytes_per_token);
+                    radix_cap_tokens = cap_tokens;
+                }
+
                 // a block is pinned when it starts inside the pin: the block holding the cut counts, so
                 // pins shorter than one block still keep their block (over-pin at most one block of tail)
                 const bool in_pin = offset < pin_len;
-                auto block_ptr = std::make_shared<strata::core::KvBlock>(std::move(block));
-                if (radix_cache) {
+                if (radix_cache && offset + count <= cap_tokens) {
                     auto node = radix_cache->insert_sequence(
                         img.live.ids.data(), offset + count, false, false);
                     if (node) {
@@ -11701,11 +11762,20 @@ int main(int argc, char** argv) {
                             radix_cache->mark_system_prompt(node->node_id, true);
                         }
                         radix_cache->set_kv_block(node->node_id, block_ptr);
+                        tip_node_id = node->node_id;
+                        cached_tokens = offset + count;
                     }
                 }
                 if (nvme_cache) {
                     nvme_cache->write_block_async(*block_ptr, in_pin);
                 }
+            }
+
+            // the conversation's slot: refreshed when it extends a branch already in a slot, taken from
+            // the least recently used branch when the slots are full
+            radix_parked_any = tip_node_id != 0;
+            if (radix_cache && tip_node_id != 0) {
+                radix_cache->note_branch_tip(tip_node_id, cached_tokens);
             }
         };
 
@@ -13634,12 +13704,13 @@ int main(int argc, char** argv) {
                 const size_t snapshot_bytes = image.bytes();
                 const bool stored = conversations.enabled() ? conversations.put(std::move(image), held) : false;
                 const auto rs = radix_cache ? radix_cache->get_stats() : strata::core::RadixConvCacheStats{};
-                std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu radix_bytes=%zu radix_nodes=%zu radix_evictions=%zu radix_pinned=%zu\n",
-                             stored ? "parked" : "skipped", src.ids.size(), src.what.c_str(),
+                std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu radix_bytes=%zu radix_nodes=%zu radix_evictions=%zu radix_pinned=%zu radix_slots=%zu/%zu radix_cap_tokens=%zu\n",
+                             stored ? "parked" : (radix_parked_any ? "tiered" : "skipped"), src.ids.size(), src.what.c_str(),
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes, reused_bytes,
                              static_cast<size_t>(rs.total_ram_bytes), static_cast<size_t>(rs.total_nodes),
-                             static_cast<size_t>(rs.evictions), static_cast<size_t>(rs.pinned_nodes));
+                             static_cast<size_t>(rs.evictions), static_cast<size_t>(rs.pinned_nodes),
+                             static_cast<size_t>(rs.slots_used), radix_cfg.max_branches, radix_cap_tokens);
                 if (segpool != nullptr) {
                     segpool_kick();   // what this park freed or the pool gave back is topped up again in the background
                     if (std::getenv("STRATA_PARK_TRACE"))

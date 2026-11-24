@@ -31,6 +31,7 @@ size_t RadixKvNode::compute_ram_bytes() const noexcept {
 RadixConvCache::RadixConvCache() : RadixConvCache(RadixConvCacheConfig{}) {}
 
 RadixConvCache::RadixConvCache(RadixConvCacheConfig config) : config_(std::move(config)) {
+    if (config_.max_branches > 0) slots_.resize(config_.max_branches);
     init_root();
 }
 
@@ -175,9 +176,7 @@ std::shared_ptr<RadixKvNode> RadixConvCache::insert_sequence(
             node_map_[new_node->node_id] = new_node;
             total_ram_bytes_ += new_node->ram_bytes;
 
-            if (config_.auto_evict_on_insert) {
-                evict_to_budget_locked(0);
-            }
+            enforce_block_budget_locked(new_node);
             return new_node;
         }
 
@@ -204,9 +203,7 @@ std::shared_ptr<RadixKvNode> RadixConvCache::insert_sequence(
                     matched_child->ram_bytes = matched_child->compute_ram_bytes();
                     total_ram_bytes_ += matched_child->ram_bytes;
                 }
-                if (config_.auto_evict_on_insert) {
-                    evict_to_budget_locked(0);
-                }
+                enforce_block_budget_locked(matched_child);
                 return matched_child;
             }
             // More tokens remaining: traverse down
@@ -284,9 +281,7 @@ std::shared_ptr<RadixKvNode> RadixConvCache::insert_sequence(
             split_node->ram_bytes = split_node->compute_ram_bytes();
             total_ram_bytes_ += split_node->ram_bytes;
 
-            if (config_.auto_evict_on_insert) {
-                evict_to_budget_locked(0);
-            }
+            enforce_block_budget_locked(split_node);
             return split_node;
         }
 
@@ -318,9 +313,7 @@ std::shared_ptr<RadixKvNode> RadixConvCache::insert_sequence(
         node_map_[new_node->node_id] = new_node;
         total_ram_bytes_ += new_node->ram_bytes;
 
-        if (config_.auto_evict_on_insert) {
-            evict_to_budget_locked(0);
-        }
+        enforce_block_budget_locked(new_node);
         return new_node;
     }
 
@@ -436,31 +429,9 @@ size_t RadixConvCache::evict_bytes(size_t bytes_to_free) {
 
         if (!oldest_leaf) break;
 
-        auto parent = oldest_leaf->parent.lock();
-        if (parent) {
-            total_ram_bytes_ -= parent->ram_bytes;
-            auto& p_children = parent->children;
-            for (auto it = p_children.begin(); it != p_children.end(); ++it) {
-                if (*it == oldest_leaf) {
-                    p_children.erase(it);
-                    break;
-                }
-            }
-            parent->ram_bytes = parent->compute_ram_bytes();
-            total_ram_bytes_ += parent->ram_bytes;
-        }
-
-        size_t leaf_bytes = oldest_leaf->ram_bytes;
+        const size_t leaf_bytes = oldest_leaf->ram_bytes;
+        detach_leaf_locked(oldest_leaf);
         freed += leaf_bytes;
-        if (total_ram_bytes_ >= leaf_bytes) {
-            total_ram_bytes_ -= leaf_bytes;
-        } else {
-            total_ram_bytes_ = 0;
-        }
-
-        bytes_evicted_ += leaf_bytes;
-        evictions_++;
-        node_map_.erase(oldest_leaf->node_id);
         evicted_count++;
     }
 
@@ -470,6 +441,172 @@ size_t RadixConvCache::evict_bytes(size_t bytes_to_free) {
 size_t RadixConvCache::evict_to_budget(size_t additional_bytes) {
     std::unique_lock<std::shared_mutex> lock(rw_mu_);
     return evict_to_budget_locked(additional_bytes);
+}
+
+void RadixConvCache::detach_leaf_locked(const std::shared_ptr<RadixKvNode>& leaf, bool count_eviction) {
+    auto parent = leaf->parent.lock();
+    if (parent) {
+        total_ram_bytes_ -= parent->ram_bytes;
+        auto& p_children = parent->children;
+        for (auto it = p_children.begin(); it != p_children.end(); ++it) {
+            if (*it == leaf) {
+                p_children.erase(it);
+                break;
+            }
+        }
+        parent->ram_bytes = parent->compute_ram_bytes();
+        total_ram_bytes_ += parent->ram_bytes;
+    }
+
+    // the payload goes to the pool, not back to the OS: the next park rebuilds into it, so a full
+    // slot budget holds its pages instead of shrinking and re-faulting them park after park
+    drop_block_to_pool(std::move(leaf->kv_block));
+
+    size_t leaf_bytes = leaf->ram_bytes;
+    if (total_ram_bytes_ >= leaf_bytes) {
+        total_ram_bytes_ -= leaf_bytes;
+    } else {
+        total_ram_bytes_ = 0;
+    }
+
+    if (count_eviction) {
+        bytes_evicted_ += leaf_bytes;
+        evictions_++;
+    }
+    // a leaf that was a registered branch tip frees its slot with it
+    auto slot_it = tip_to_slot_.find(leaf->node_id);
+    if (slot_it != tip_to_slot_.end()) {
+        slots_[slot_it->second] = BranchSlot{};
+        tip_to_slot_.erase(slot_it);
+    }
+    node_map_.erase(leaf->node_id);
+}
+
+void RadixConvCache::evict_branch_locked(size_t slot_idx) {
+    if (slot_idx >= slots_.size()) return;
+    auto tip_it = node_map_.find(slots_[slot_idx].tip_node_id);
+    if (tip_it == node_map_.end()) {
+        slots_[slot_idx] = BranchSlot{};
+        return;
+    }
+    // the branch's own chain: from the tip up while nothing else leans on the node.  The tip itself
+    // must be a leaf (a tip with children is a strict prefix of a longer branch - nothing of its own
+    // left to free); the nodes above it must have no second child; a pinned, a system-prompt or a
+    // foreign-tip node stays (the shared prefix survives the branch).
+    std::vector<std::shared_ptr<RadixKvNode>> chain;
+    auto cur = tip_it->second;
+    while (cur && cur != root_) {
+        const size_t max_children = chain.empty() ? 0 : 1;
+        if (cur->children.size() > max_children) break;
+        if (cur->is_pinned.load(std::memory_order_relaxed)) break;
+        if (cur->is_system_prompt.load(std::memory_order_relaxed)) break;
+        auto other = tip_to_slot_.find(cur->node_id);
+        if (other != tip_to_slot_.end() && other->second != slot_idx) break;
+        chain.push_back(cur);
+        cur = cur->get_parent();
+    }
+    for (auto& node : chain) {
+        detach_leaf_locked(node);
+    }
+    slots_[slot_idx] = BranchSlot{};
+    if (!chain.empty()) branch_evictions_++;
+}
+
+size_t RadixConvCache::note_branch_tip(uint64_t tip_node_id, size_t cached_tokens) {
+    std::unique_lock<std::shared_mutex> lock(rw_mu_);
+    return note_branch_tip_locked(tip_node_id, cached_tokens);
+}
+
+size_t RadixConvCache::note_branch_tip_locked(uint64_t tip_node_id, size_t cached_tokens) {
+    if (config_.max_branches == 0 || tip_node_id == 0) return SIZE_MAX;
+    if (slots_.size() != config_.max_branches) slots_.resize(config_.max_branches);
+    auto node_it = node_map_.find(tip_node_id);
+    if (node_it == node_map_.end()) return SIZE_MAX;
+    const uint64_t now = current_time_us();
+    node_it->second->last_accessed_us.store(now, std::memory_order_relaxed);
+
+    // this exact tip - or an ancestor tip the conversation just grew past - owns the branch already
+    size_t slot_idx = SIZE_MAX;
+    auto known = tip_to_slot_.find(tip_node_id);
+    if (known != tip_to_slot_.end()) {
+        slot_idx = known->second;
+    } else {
+        for (auto anc = node_it->second->get_parent(); anc; anc = anc->get_parent()) {
+            auto owned = tip_to_slot_.find(anc->node_id);
+            if (owned != tip_to_slot_.end()) {
+                slot_idx = owned->second;
+                tip_to_slot_.erase(owned);
+                break;
+            }
+        }
+    }
+    if (slot_idx != SIZE_MAX) {
+        slots_[slot_idx] = BranchSlot{tip_node_id, cached_tokens, now};
+        tip_to_slot_[tip_node_id] = slot_idx;
+        return slot_idx;
+    }
+
+    // a new branch: a free slot, else the least recently used branch goes whole
+    size_t free_idx = SIZE_MAX;
+    for (size_t i = 0; i < slots_.size(); ++i) {
+        if (slots_[i].tip_node_id == 0) {
+            free_idx = i;
+            break;
+        }
+    }
+    if (free_idx == SIZE_MAX) {
+        size_t lru = 0;
+        for (size_t i = 1; i < slots_.size(); ++i) {
+            if (slots_[i].last_access_us < slots_[lru].last_access_us) lru = i;
+        }
+        evict_branch_locked(lru);
+        free_idx = lru;
+    }
+    slots_[free_idx] = BranchSlot{tip_node_id, cached_tokens, now};
+    tip_to_slot_[tip_node_id] = free_idx;
+    return free_idx;
+}
+
+void RadixConvCache::drop_block_to_pool(std::shared_ptr<KvBlock> block) {
+    if (!block) return;
+    const size_t payload = block->payload.total_payload_bytes();
+    // at most one budget's worth is held: the pool exists so the slot budget's pages stay resident,
+    // not to grow past it
+    if (payload + block_pool_bytes_ > config_.host_ram_budget_bytes) return;
+    block_pool_bytes_ += payload;
+    block_pool_.push_back(std::move(block));
+}
+
+std::shared_ptr<KvBlock> RadixConvCache::take_recycled_block() {
+    std::unique_lock<std::shared_mutex> lock(rw_mu_);
+    if (block_pool_.empty()) return nullptr;
+    auto block = std::move(block_pool_.back());
+    block_pool_.pop_back();
+    block_pool_bytes_ -= block->payload.total_payload_bytes();
+    return block;
+}
+
+size_t RadixConvCache::slots_used() const {
+    std::shared_lock<std::shared_mutex> lock(rw_mu_);
+    size_t used = 0;
+    for (const auto& slot : slots_) {
+        if (slot.tip_node_id != 0) ++used;
+    }
+    return used;
+}
+
+void RadixConvCache::enforce_block_budget_locked(const std::shared_ptr<RadixKvNode>& node) {
+    if (config_.auto_evict_on_insert) {
+        evict_to_budget_locked(0);
+    }
+    if (config_.host_ram_budget_bytes == 0 || !node->kv_block) return;
+    if (total_ram_bytes_ > config_.host_ram_budget_bytes) {
+        // the budget is hard - a block that still does not fit is given back rather than held over it
+        total_ram_bytes_ -= node->ram_bytes;
+        node->kv_block.reset();
+        node->ram_bytes = node->compute_ram_bytes();
+        total_ram_bytes_ += node->ram_bytes;
+    }
 }
 
 size_t RadixConvCache::evict_to_budget_locked(size_t additional_bytes) {
@@ -483,53 +620,37 @@ size_t RadixConvCache::evict_to_budget_locked(size_t additional_bytes) {
         return ram_over || nodes_over;
     };
 
-    while (over_budget()) {
-        std::shared_ptr<RadixKvNode> oldest_leaf = nullptr;
+    auto oldest_evictable = [&](bool include_protected) -> std::shared_ptr<RadixKvNode> {
+        std::shared_ptr<RadixKvNode> oldest_leaf;
         uint64_t oldest_time = UINT64_MAX;
-
         for (const auto& [id, node] : node_map_) {
             if (node == root_) continue;
             if (!node->children.empty()) continue; // Only evict leaf nodes
-            if (node->is_pinned.load(std::memory_order_relaxed)) continue; // Protected
-            if (node->is_system_prompt.load(std::memory_order_relaxed)) continue; // Protected
-
+            if (!include_protected) {
+                if (node->is_pinned.load(std::memory_order_relaxed)) continue; // Protected
+                if (node->is_system_prompt.load(std::memory_order_relaxed)) continue; // Protected
+            }
             uint64_t access_time = node->last_accessed_us.load(std::memory_order_relaxed);
             if (access_time < oldest_time) {
                 oldest_time = access_time;
                 oldest_leaf = node;
             }
         }
+        return oldest_leaf;
+    };
 
-        if (!oldest_leaf) {
-            // No evictable leaf nodes available
-            break;
-        }
-
-        // Remove oldest_leaf from parent's children
-        auto parent = oldest_leaf->parent.lock();
-        if (parent) {
-            total_ram_bytes_ -= parent->ram_bytes;
-            auto& p_children = parent->children;
-            for (auto it = p_children.begin(); it != p_children.end(); ++it) {
-                if (*it == oldest_leaf) {
-                    p_children.erase(it);
-                    break;
-                }
-            }
-            parent->ram_bytes = parent->compute_ram_bytes();
-            total_ram_bytes_ += parent->ram_bytes;
-        }
-
-        size_t leaf_bytes = oldest_leaf->ram_bytes;
-        if (total_ram_bytes_ >= leaf_bytes) {
-            total_ram_bytes_ -= leaf_bytes;
-        } else {
-            total_ram_bytes_ = 0;
-        }
-
-        bytes_evicted_ += leaf_bytes;
-        evictions_++;
-        node_map_.erase(oldest_leaf->node_id);
+    while (over_budget()) {
+        auto oldest_leaf = oldest_evictable(false);
+        if (!oldest_leaf) break;
+        detach_leaf_locked(oldest_leaf);
+        evicted_count++;
+    }
+    // the slot budget is hard: when only pinned or system-prompt leaves are left, the oldest one
+    // gives way too rather than the budget being exceeded
+    while (over_budget()) {
+        auto oldest_leaf = oldest_evictable(true);
+        if (!oldest_leaf) break;
+        detach_leaf_locked(oldest_leaf);
         evicted_count++;
     }
 
@@ -663,10 +784,9 @@ bool RadixConvCache::set_kv_block(uint64_t node_id, std::shared_ptr<KvBlock> blo
     node->ram_bytes = node->compute_ram_bytes();
     total_ram_bytes_ += node->ram_bytes;
 
-    if (config_.auto_evict_on_insert) {
-        evict_to_budget_locked(0);
-    }
-    return true;
+    enforce_block_budget_locked(node);
+    // false when the hard budget gave the block back
+    return node->kv_block != nullptr;
 }
 
 std::shared_ptr<KvBlock> RadixConvCache::get_kv_block(uint64_t node_id) const {
@@ -689,27 +809,7 @@ bool RadixConvCache::remove_node(uint64_t node_id, bool force) {
         if (node->is_system_prompt.load(std::memory_order_relaxed)) return false;
     }
 
-    auto parent = node->parent.lock();
-    if (parent) {
-        total_ram_bytes_ -= parent->ram_bytes;
-        auto& p_children = parent->children;
-        for (auto cit = p_children.begin(); cit != p_children.end(); ++cit) {
-            if (*cit == node) {
-                p_children.erase(cit);
-                break;
-            }
-        }
-        parent->ram_bytes = parent->compute_ram_bytes();
-        total_ram_bytes_ += parent->ram_bytes;
-    }
-
-    if (total_ram_bytes_ >= node->ram_bytes) {
-        total_ram_bytes_ -= node->ram_bytes;
-    } else {
-        total_ram_bytes_ = 0;
-    }
-
-    node_map_.erase(it);
+    detach_leaf_locked(node, /*count_eviction=*/false);
     return true;
 }
 
@@ -725,6 +825,8 @@ void RadixConvCache::clear() {
     node_map_[0] = root_;
     total_ram_bytes_ = root_->ram_bytes;
     next_node_id_ = 1;
+    for (auto& slot : slots_) slot = BranchSlot{};
+    tip_to_slot_.clear();   // (the block pool keeps its payloads: the budget's pages stay resident)
 }
 
 RadixConvCacheStats RadixConvCache::get_stats() const {
@@ -750,6 +852,10 @@ RadixConvCacheStats RadixConvCache::get_stats() const {
     }
     stats.system_prompt_nodes = sys_count;
     stats.pinned_nodes = pin_count;
+    stats.branch_evictions = branch_evictions_;
+    for (const auto& slot : slots_) {
+        if (slot.tip_node_id != 0) ++stats.slots_used;
+    }
     return stats;
 }
 
@@ -760,6 +866,7 @@ void RadixConvCache::reset_stats() {
     std::unique_lock<std::shared_mutex> lock(rw_mu_);
     evictions_ = 0;
     bytes_evicted_ = 0;
+    branch_evictions_ = 0;
 }
 
 size_t RadixConvCache::total_ram_bytes() const {

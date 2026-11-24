@@ -80,13 +80,19 @@ The Persistent Tiered KV Cache addresses this:
 - **Dynamic edge splitting**: Splits existing edges cleanly when new prompts diverge from an existing prefix,
   updating CAS hashes throughout the subtree.
 - **0 VRAM penalty**: Branches are held in host RAM; GPU VRAM only maps the currently active execution context.
-- **RAM budget enforcement**: Prunes least-recently-used unpinned leaf nodes when host memory budget is reached.
-  The budget is the radix tree's own (`--tiered-kv-ram-mib`, default 2048 MiB), not shared with the parked
-  conversation cache.
+- **Slot budget (hard)**: The tree holds at most `--tiered-kv-slots` conversation branches (default 2), inside a
+  hard RAM budget (`--tiered-kv-ram-mib`, default 1024 MiB, its own — not shared with the parked conversation
+  cache). Each slot keeps at most budget/slots tokens: a longer conversation keeps its head — the prefix the
+  next turn still matches — and the tail past that is pruned from Tier 1 (Tier 2 still takes it). Nothing is
+  held over the budget: pinned and system-prompt nodes go too when they are the oldest thing left, and a
+  block that still does not fit is given back. Evicted payloads stay in a reuse pool, so a full budget's
+  pages do not go back to the OS park after park. When a new conversation needs a taken slot, the least
+  recently used branch is dropped whole; its shared prefix stays.
 - **Pin scope**: A `pin=N` request key pins only the radix blocks covering the first N tokens of the
   conversation (128-token blocks; a block straddling the cut counts). The tail past the pin stays evictable.
   Pins are set, never cleared: a shared prefix node may carry another parked conversation's pin, so one
   conversation's park cannot take it away. A stale pin only holds the old prefix blocks, never the tail.
+  A pin keeps its blocks as long as the budget allows; the budget wins over the pins.
 
 ### 4. PCIe DMA Context Switcher & Stream Link (`include/strata/core/context_switcher.hpp`)
 
@@ -107,11 +113,18 @@ The Persistent Tiered KV Cache addresses this:
   - `--exp-tiered-kv [DIR]`: Enables experimental persistent tiered KV cache. If `DIR` is specified, blocks are persisted to SSD via Direct I/O; if omitted, runs in RAM-only mode (Tier 1 Radix tree in host RAM) and logs a warning that cached sessions are volatile and will be lost on engine restart. Tier 1 (RAM-only) is recommended for most workloads to prevent SSD wear.
   - `--kv-disk-cache DIR`: Persistent disk KV cache directory (implies `--exp-tiered-kv`).
   - `--kv-disk-budget N`: Maximum disk budget in MiB (default: 10240, 10 GiB).
-  - `--tiered-kv-ram-mib N`: Host RAM budget for the radix tree in MiB (default: 2048, 2 GiB). Its own budget:
-    the parked conversation cache (`--conversation-cache-mib`) and the radix tree each get their own, so the
-    two together can hold up to the sum. Earlier builds sized the radix tree after `--conversation-cache-mib`
-    (4096 with `--exp-tiered-kv`); pass `--tiered-kv-ram-mib 4096` to keep that size.
+  - `--tiered-kv-ram-mib N`: The tiered KV slot budget in MiB (default: 1024, 1 GiB). A hard budget: pinned
+    blocks included, nothing is held over it. Its own budget: the parked conversation cache
+    (`--conversation-cache-mib`) and the radix tree each get their own.
+  - `--tiered-kv-slots N`: At most N conversation branches in the tiered KV slot budget (default: 2). Each
+    slot holds at most budget/N tokens; a longer conversation keeps its head and the tail past that is
+    pruned from Tier 1. `0` = unlimited branches (the tail is never pruned, only the budget still binds).
   - `--kv-multi-system-prompt`: Enables multi-branch radix tree cache in resident `--serve` mode. Part of the experimental tiered KV cache suite (activates `--exp-tiered-kv`).
+- **Conversation parking**: With `--exp-tiered-kv` the parked conversation cache (`--conversation-cache-mib`,
+  default 4096 MiB) stays off unless it is set explicitly — the tiered slot budget is the cache, so the same
+  K/V bytes are not held twice. Turning both on explicitly logs a line that says so. The park still runs to
+  feed the tiered cache; its log line reads `tiered` instead of `parked` or `skipped` when the parking itself
+  is off.
 - **Signal handling**: `SIGINT` and `SIGTERM` handlers flush dirty blocks and synchronize manifest index to disk.
 - **Server integration**: `serve/server.py` recognizes system prompt switches, hashes system prompt prefixes,
   passes `kv_branch=<id>` and `kv_multi_sys=1` to the engine, and tracks hit telemetry under `/metrics`.
@@ -146,12 +159,15 @@ strata --pack <pack_dir> --native <model.gguf> --serve \
 Every park logs the radix tree's state so RAM growth is visible in the engine log:
 
 ```
-strata serve: conversation cache: parked N tokens in T ms; parked=... bytes=... evictions=... snapshot_bytes=...
+strata serve: conversation cache: tiered N tokens in T ms; parked=... bytes=... evictions=... snapshot_bytes=...
               reused_kv_bytes=... radix_bytes=... radix_nodes=... radix_evictions=... radix_pinned=...
+              radix_slots=.../... radix_cap_tokens=...
 ```
 
 `radix_bytes` stops at the `--tiered-kv-ram-mib` budget and `radix_evictions` starts climbing once it is full;
-`radix_pinned` is the number of pinned nodes (the pinned prefixes).
+`radix_pinned` is the number of pinned nodes (the pinned prefixes). `radix_slots` is the occupied branch slots
+over `--tiered-kv-slots`, and `radix_cap_tokens` is the token head one slot keeps (0 until the first park
+measured it).
 
 ### 3. Configuring via `serve/server.py`
 

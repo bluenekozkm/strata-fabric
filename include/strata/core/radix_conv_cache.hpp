@@ -23,8 +23,9 @@ struct RadixKvNode;
 
 /// Configuration for RadixConvCache.
 struct RadixConvCacheConfig {
-    size_t host_ram_budget_bytes = 2ULL * 1024 * 1024 * 1024; // 2 GiB host RAM budget
+    size_t host_ram_budget_bytes = 1024ULL * 1024 * 1024; // 1 GiB host RAM budget (hard: pins included)
     size_t max_nodes = 0;                                     // 0 = unlimited
+    size_t max_branches = 0;                                  // conversation slots (0 = unlimited branches)
     int format = kKvInt8;                                     // KV tensor format for CAS block hashing
     uint32_t num_layers = 1;
     uint32_t num_heads = 2;
@@ -43,6 +44,8 @@ struct RadixConvCacheStats {
     uint64_t prefix_misses = 0;
     uint64_t evictions = 0;
     uint64_t bytes_evicted = 0;
+    uint64_t branch_evictions = 0;   // whole branches dropped to free a conversation slot
+    uint64_t slots_used = 0;         // conversation slots occupied right now
 
     bool operator==(const RadixConvCacheStats& o) const = default;
 };
@@ -173,6 +176,22 @@ public:
     bool set_kv_block(uint64_t node_id, std::shared_ptr<KvBlock> block);
     std::shared_ptr<KvBlock> get_kv_block(uint64_t node_id) const;
 
+    // ---- Conversation Slots (the T1 slot budget) ----
+
+    /// Register the branch a parked conversation ended at.  A tip that already holds a slot - or extends
+    /// past one - refreshes it; a new branch takes a free slot, and with none free the least recently
+    /// used branch is dropped whole (its shared prefix stays).  Returns the slot index, SIZE_MAX when
+    /// slots are off (max_branches == 0) or the tip is not in the tree.
+    size_t note_branch_tip(uint64_t tip_node_id, size_t cached_tokens);
+
+    size_t slots_used() const;
+
+    // ---- Block Recycling ----
+
+    /// Take a dropped block back for rebuild (its payload vectors keep their capacity, so a full
+    /// slot budget's pages never go back to the OS).  Null when the pool is empty.
+    std::shared_ptr<KvBlock> take_recycled_block();
+
     // ---- Node Removal & Reset ----
 
     bool remove_node(uint64_t node_id, bool force = false);
@@ -187,11 +206,30 @@ public:
     size_t total_nodes() const;
 
 private:
+    /// One conversation slot: the branch's deepest cached node, its cached token count, its LRU stamp.
+    struct BranchSlot {
+        uint64_t tip_node_id = 0;   // 0 = the slot is free
+        size_t tokens = 0;
+        uint64_t last_access_us = 0;
+    };
+
     void init_root();
     size_t evict_to_budget_locked(size_t additional_bytes);
     void update_subtree_hashes_locked(const std::shared_ptr<RadixKvNode>& node);
     std::vector<std::shared_ptr<RadixKvNode>> get_branch_nodes_locked(
         const std::shared_ptr<RadixKvNode>& node) const;
+    size_t note_branch_tip_locked(uint64_t tip_node_id, size_t cached_tokens);
+    /// Unlink a leaf from its parent, hand its block to the pool, free its slot if it was a tip,
+    /// and take its bytes out of the accounting.  The caller holds the write lock.
+    void detach_leaf_locked(const std::shared_ptr<RadixKvNode>& leaf, bool count_eviction = true);
+    /// Drop the branch of `slot_idx` whole: the tip's own chain up to the first shared, pinned
+    /// or foreign-tip node goes, the shared prefix stays.
+    void evict_branch_locked(size_t slot_idx);
+    /// After the auto-evict, a block that still pushes the tree over the budget is given back -
+    /// the budget is hard, pins included.
+    void enforce_block_budget_locked(const std::shared_ptr<RadixKvNode>& node);
+    /// Park a dropped block's payload for reuse; at most one budget's worth is held, the rest frees.
+    void drop_block_to_pool(std::shared_ptr<KvBlock> block);
 
     RadixConvCacheConfig config_;
     mutable std::shared_mutex rw_mu_;
@@ -201,11 +239,17 @@ private:
     uint64_t next_node_id_ = 1;
     size_t total_ram_bytes_ = 0;
 
+    std::vector<BranchSlot> slots_;                        // sized max_branches when slots are on
+    std::unordered_map<uint64_t, size_t> tip_to_slot_;     // tip node id -> slot index
+    std::vector<std::shared_ptr<KvBlock>> block_pool_;     // dropped payloads for rebuild
+    size_t block_pool_bytes_ = 0;
+
     mutable std::atomic<uint64_t> prefix_lookups_{0};
     mutable std::atomic<uint64_t> prefix_hits_{0};
     mutable std::atomic<uint64_t> prefix_misses_{0};
     uint64_t evictions_ = 0;
     uint64_t bytes_evicted_ = 0;
+    uint64_t branch_evictions_ = 0;
 };
 
 } // namespace strata::core

@@ -470,10 +470,18 @@ void test_explicit_pin_scope_and_convergence() {
     CHECK(!cache.is_pinned(shared_tail->node_id));
     CHECK(cache.is_pinned(pinned->node_id)); // the shared node keeps its pin
 
-    cache.set_host_ram_budget_bytes(protected_bytes);
+    // the children vector the second conversation gave the shared node grew its byte count a little;
+    // a margin keeps the pin a fit, and the second tail still goes first
+    cache.set_host_ram_budget_bytes(protected_bytes + 64);
     CHECK(cache.evict_to_budget(0) >= 1);
     CHECK(cache.find_node(shared_tail->node_id) == nullptr); // the second tail goes
     CHECK(cache.find_node(pinned->node_id) != nullptr);      // the shared pin survives
+
+    // the budget wins over the pins: a budget the pin itself cannot fit is still a budget
+    cache.set_host_ram_budget_bytes(cache.root()->ram_bytes);
+    CHECK(cache.evict_to_budget(0) >= 1);
+    CHECK(cache.find_node(pinned->node_id) == nullptr);
+    CHECK(cache.total_ram_bytes() <= cache.root()->ram_bytes);
 }
 
 // -----------------------------------------------------------------------------
@@ -589,6 +597,175 @@ void test_branch_retrieval_concurrency_no_deadlock() {
     CHECK(read_ops.load() > 50);
 }
 
+// -----------------------------------------------------------------------------
+// Test 12: The hard slot budget - pinned nodes give way rather than the budget
+// -----------------------------------------------------------------------------
+void test_hard_budget_beats_pins() {
+    std::printf("[Test 12] Hard slot budget: pinned nodes give way rather than the budget...\n");
+
+    RadixConvCacheConfig cfg;
+    cfg.host_ram_budget_bytes = 1024; // a few small nodes at most
+    cfg.max_branches = 0;             // slots off; this is the budget's own enforcement
+    RadixConvCache cache(cfg);
+
+    // everything pinned and marked system prompt: the old eviction stopped here and the budget
+    // was silently exceeded
+    std::vector<uint64_t> ids;
+    for (int i = 0; i < 8; ++i) {
+        auto n = cache.insert_sequence({100 + i, 200 + i, 300 + i, 400 + i},
+                                       /*is_system_prompt=*/true, /*is_pinned=*/true);
+        ids.push_back(n->node_id);
+        std::this_thread::sleep_for(std::chrono::microseconds(10));
+    }
+
+    // the budget is hard: pinned or not, the tree never holds more than it
+    CHECK(cache.total_ram_bytes() <= cfg.host_ram_budget_bytes);
+    // the oldest branches went first; a recent one still lives
+    CHECK(cache.find_node(ids[0]) == nullptr);
+    CHECK(cache.root()->children.size() >= 1);
+}
+
+// -----------------------------------------------------------------------------
+// Test 13: Conversation slots - the LRU branch goes whole, the shared prefix stays
+// -----------------------------------------------------------------------------
+void test_conversation_slots_lru_eviction() {
+    std::printf("[Test 13] Conversation slots: the LRU branch goes whole, the shared prefix stays...\n");
+
+    RadixConvCacheConfig cfg;
+    cfg.host_ram_budget_bytes = 100 * 1024 * 1024; // the budget stays out of this: the slots decide
+    cfg.max_branches = 2;
+    RadixConvCache cache(cfg);
+
+    const std::vector<int32_t> prefix = {1, 2, 3, 4, 5};
+    const std::vector<int32_t> chat_a = {1, 2, 3, 4, 5, 10, 11};
+    const std::vector<int32_t> chat_b = {1, 2, 3, 4, 5, 20, 21};
+    const std::vector<int32_t> chat_c = {1, 2, 3, 4, 5, 30, 31};
+
+    auto tip_a = cache.insert_sequence(chat_a);
+    auto slot_a = cache.note_branch_tip(tip_a->node_id, chat_a.size());
+    CHECK(slot_a != SIZE_MAX);
+    std::this_thread::sleep_for(std::chrono::microseconds(10));
+    auto tip_b = cache.insert_sequence(chat_b);
+    auto slot_b = cache.note_branch_tip(tip_b->node_id, chat_b.size());
+    CHECK(slot_b != SIZE_MAX);
+    CHECK(slot_b != slot_a);
+    std::this_thread::sleep_for(std::chrono::microseconds(10));
+
+    // the third branch takes the LRU slot: a's own nodes go, the shared prefix and b stay
+    auto tip_c = cache.insert_sequence(chat_c);
+    auto slot_c = cache.note_branch_tip(tip_c->node_id, chat_c.size());
+    CHECK(slot_c == slot_a);
+    CHECK(cache.find_node(tip_a->node_id) == nullptr);
+    CHECK(cache.find_node(tip_b->node_id) != nullptr);
+    CHECK(cache.find_node(tip_c->node_id) != nullptr);
+    CHECK(cache.slots_used() == 2);
+
+    auto match_a = cache.match_longest_prefix(chat_a);
+    CHECK(match_a.matched_tokens == prefix.size()); // only the shared prefix is left of a
+    CHECK(match_a.is_exact == false);
+    auto match_b = cache.match_longest_prefix(chat_b);
+    CHECK(match_b.is_exact == true);
+    auto match_c = cache.match_longest_prefix(chat_c);
+    CHECK(match_c.is_exact == true);
+    CHECK(cache.root()->children.size() == 1); // the shared prefix is one node
+    CHECK(cache.get_stats().branch_evictions == 1);
+}
+
+// -----------------------------------------------------------------------------
+// Test 14: A conversation that extends its branch keeps its slot
+// -----------------------------------------------------------------------------
+void test_slot_refresh_on_extension() {
+    std::printf("[Test 14] A conversation that extends its branch keeps its slot...\n");
+
+    RadixConvCacheConfig cfg;
+    cfg.host_ram_budget_bytes = 100 * 1024 * 1024;
+    cfg.max_branches = 1;
+    RadixConvCache cache(cfg);
+
+    std::vector<int32_t> chat = {1, 2, 3};
+    auto tip1 = cache.insert_sequence(chat);
+    auto slot1 = cache.note_branch_tip(tip1->node_id, chat.size());
+    CHECK(slot1 != SIZE_MAX);
+    std::this_thread::sleep_for(std::chrono::microseconds(10));
+
+    chat.push_back(4); // the next turn grew the conversation past the old tip
+    chat.push_back(5);
+    auto tip2 = cache.insert_sequence(chat);
+    auto slot2 = cache.note_branch_tip(tip2->node_id, chat.size());
+    CHECK(slot2 == slot1);
+    CHECK(cache.slots_used() == 1);
+    CHECK(cache.get_stats().branch_evictions == 0);
+    CHECK(cache.total_nodes() == 3); // root + {1,2,3} + {4,5}
+}
+
+// -----------------------------------------------------------------------------
+// Test 15: A dropped block is rebuilt into, not re-allocated
+// -----------------------------------------------------------------------------
+void test_block_recycling() {
+    std::printf("[Test 15] A dropped block is rebuilt into, not re-allocated...\n");
+
+    RadixConvCacheConfig cfg;
+    cfg.host_ram_budget_bytes = 64 * 1024;
+    RadixConvCache cache(cfg);
+
+    const std::vector<int32_t> tokens = {7, 8, 9, 10};
+    auto node = cache.insert_sequence(tokens);
+    auto block = std::make_shared<KvBlock>();
+    block->payload.token_ids = tokens;
+    block->payload.k_data.assign(64, 0xAB);
+    block->payload.v_data.assign(64, 0xCD);
+    const KvBlock* const block_ptr = block.get();
+    CHECK(cache.set_kv_block(node->node_id, block));
+
+    // forcing the node out puts its block in the pool, not back to the OS (the pool holds up to one
+    // budget's worth, and 64 KiB is far above this block)
+    CHECK(cache.evict_bytes(1 << 20) == 1);
+    CHECK(cache.find_node(node->node_id) == nullptr);
+    auto recycled = cache.take_recycled_block();
+    CHECK(recycled != nullptr);
+    CHECK(recycled.get() == block_ptr); // the same block, its payload alive
+    CHECK(recycled->payload.k_data.capacity() >= 64);
+
+    // and it builds again cleanly
+    auto node2 = cache.insert_sequence({11, 12, 13});
+    CHECK(cache.set_kv_block(node2->node_id, recycled));
+    CHECK(cache.get_kv_block(node2->node_id) == recycled);
+}
+
+// -----------------------------------------------------------------------------
+// Test 16: A slot tip at the cap boundary (a strict prefix) frees its slot without
+// touching the tree - the persist_tiered_kv pattern
+// -----------------------------------------------------------------------------
+void test_prefix_tip_slot_holds_tree() {
+    std::printf("[Test 16] A cap-boundary slot tip frees its slot without touching the tree...\n");
+
+    RadixConvCacheConfig cfg;
+    cfg.host_ram_budget_bytes = 100 * 1024 * 1024;
+    cfg.max_branches = 1;
+    RadixConvCache cache(cfg);
+
+    // the cap boundary is in the tree and registered, then the conversation grows past it without
+    // re-registering - so the slot's tip is a strict prefix and has a child
+    const std::vector<int32_t> head = {1, 2, 3, 4, 5, 6};
+    const std::vector<int32_t> chat = {1, 2, 3, 4, 5, 6, 7, 8};
+    auto head_tip = cache.insert_sequence(head);
+    auto slot = cache.note_branch_tip(head_tip->node_id, head.size()); // only the head fits the slot
+    CHECK(slot != SIZE_MAX);
+    auto full_tip = cache.insert_sequence(chat); // the tail past the cap: head_tip now has a child
+    CHECK(full_tip != head_tip);
+    std::this_thread::sleep_for(std::chrono::microseconds(10));
+
+    // a new branch takes the slot; the boundary tip with children is freed, nothing else moves
+    std::vector<int32_t> other = {9, 9, 9};
+    auto other_tip = cache.insert_sequence(other);
+    auto slot2 = cache.note_branch_tip(other_tip->node_id, other.size());
+    CHECK(slot2 == slot);
+    CHECK(cache.find_node(head_tip->node_id) != nullptr); // the tree is untouched
+    CHECK(cache.find_node(full_tip->node_id) != nullptr);
+    CHECK(cache.match_longest_prefix(chat).is_exact == true);
+    CHECK(cache.slots_used() == 1);
+}
+
 } // namespace
 
 int main() {
@@ -605,6 +782,11 @@ int main() {
     test_node_split_with_kv_block_invalidation();
     test_system_prompts_with_common_prefix();
     test_branch_retrieval_concurrency_no_deadlock();
+    test_hard_budget_beats_pins();
+    test_conversation_slots_lru_eviction();
+    test_slot_refresh_on_extension();
+    test_block_recycling();
+    test_prefix_tip_slot_holds_tree();
 
     if (fails == 0) {
         std::printf("ALL RADIX CONV CACHE TESTS PASSED cleanly.\n");

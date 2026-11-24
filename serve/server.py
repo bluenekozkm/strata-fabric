@@ -4050,6 +4050,10 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args += ["--kv-disk-budget", str(cfg["kv_disk_budget"])]
         elif cfg.get("kv_disk_budget_mib") is not None and "--kv-disk-budget" not in args:
             args += ["--kv-disk-budget", str(cfg["kv_disk_budget_mib"])]
+        if cfg.get("tiered_kv_ram_mib") is not None and "--tiered-kv-ram-mib" not in args:
+            args += ["--tiered-kv-ram-mib", str(cfg["tiered_kv_ram_mib"])]
+        if cfg.get("tiered_kv_slots") is not None and "--tiered-kv-slots" not in args:
+            args += ["--tiered-kv-slots", str(cfg["tiered_kv_slots"])]
         if cfg.get("kv_multi_system_prompt") is True and "--kv-multi-system-prompt" not in args:
             args.append("--kv-multi-system-prompt")
     args += parallel_args(cfg, args)
@@ -10380,6 +10384,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                          "otherwise runs in volatile RAM-only mode (also \"exp_tiered_kv\" in config)")
     ap.add_argument("--exp-tiered-kv-cache", nargs="?", const=True, default=None, dest="exp_tiered_kv",
                     help=argparse.SUPPRESS)
+    ap.add_argument("--tiered-kv-ram-mib", type=int, default=None, metavar="N",
+                    help="the tiered KV slot budget in MiB with --exp-tiered-kv (default 1024; a hard budget, "
+                         "pinned blocks included; also \"tiered_kv_ram_mib\" in config)")
+    ap.add_argument("--tiered-kv-slots", type=int, default=None, metavar="N",
+                    help="at most N conversation branches in the tiered KV slot budget (default 2; each holds at "
+                         "most budget/N tokens, a longer chat keeps its head; 0 = unlimited; "
+                         "also \"tiered_kv_slots\" in config)")
     ap.add_argument("--split-serve", default=None, metavar="PREFILL,DECODE",
                     help="split serving (opt-in): one engine on card PREFILL reads the prompt, a second on card DECODE makes "
                          "the answer, the session handed over in RAM (also \"split_serve\" in the config: "
@@ -10470,6 +10481,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
     if a.exp_tiered_kv is not None:
         cfg["exp_tiered_kv"] = a.exp_tiered_kv
+    if a.tiered_kv_ram_mib is not None:
+        cfg["tiered_kv_ram_mib"] = a.tiered_kv_ram_mib
+    if a.tiered_kv_slots is not None:
+        cfg["tiered_kv_slots"] = a.tiered_kv_slots
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
     supplied_args = argv if argv is not None else sys.argv[1:]
     if ("STRATA_API_KEY" in os.environ and not os.environ["STRATA_API_KEY"].strip()) or \

@@ -270,10 +270,10 @@ def launch_server(
             # Tier 1: Host RAM Radix tree only (no disk cache)
             args.append("--exp-tiered-kv")
 
-        # In Tiered KV mode, host RAM conversation parking is enabled (Tier 1)
+        # Tier 1 (the tiered slot budget) is the cache: conversation parking would hold the same K/V
+        # bytes twice, so it stays off - the engine's own default with --exp-tiered-kv.  This workload
+        # is two system prompts, which is exactly the default slot budget (1024 MiB, 2 slots).
         for flag, val in [
-            ("--conversation-cache-mib", "4096"),
-            ("--conversation-cache-slots", "8"),
             ("--prompt-cache-root", "256"),
             ("--prompt-cache", "8"),
         ]:

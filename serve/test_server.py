@@ -6848,6 +6848,34 @@ class Cluster5TieredKvCache(unittest.TestCase):
         self.assertEqual(args_idem[args_idem.index("--exp-tiered-kv") + 1], "/custom/path")
         self.assertEqual(args_idem.count("--kv-multi-system-prompt"), 1)
 
+    def test_tiered_slot_budget_args(self):
+        base_cfg = {"args": ["--native", "shard1.gguf"]}
+
+        # 1. The slot budget keys pass through to the engine
+        args = engine_args({
+            **base_cfg,
+            "exp_tiered_kv": True,
+            "tiered_kv_ram_mib": 1024,
+            "tiered_kv_slots": 2,
+        })
+        self.assertIn("--tiered-kv-ram-mib", args)
+        self.assertEqual(args[args.index("--tiered-kv-ram-mib") + 1], "1024")
+        self.assertIn("--tiered-kv-slots", args)
+        self.assertEqual(args[args.index("--tiered-kv-slots") + 1], "2")
+
+        # 2. Without tiered KV enabled, neither flag appears
+        args_off = engine_args(base_cfg)
+        self.assertNotIn("--tiered-kv-ram-mib", args_off)
+        self.assertNotIn("--tiered-kv-slots", args_off)
+
+        # 3. Idempotence: an explicit engine arg wins, the key does not duplicate it
+        args_explicit = engine_args({
+            "args": ["--exp-tiered-kv", "--tiered-kv-slots", "4"],
+            "tiered_kv_slots": 2,
+        })
+        self.assertEqual(args_explicit.count("--tiered-kv-slots"), 1)
+        self.assertEqual(args_explicit[args_explicit.index("--tiered-kv-slots") + 1], "4")
+
     def test_cli_flags_parsing(self):
         # 1. Verify CLI flag parsing for --exp-tiered-kv and --exp-tiered-kv-cache
         import argparse
