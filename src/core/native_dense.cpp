@@ -437,7 +437,9 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors()) {
-                // a fused tensor serves its two halves, neither of which exists in the file under that name
+                // a fused tensor serves its two halves, neither of which exists in the file under that name;
+                // no canonical-table check here: this runs before the table exists (these names are the skip
+                // list that builds it), and load expands the same fused pair and refuses a half the table lacks
                 if (const FusedPair* f = fused_of(tensor.name)) {
                     if (in_trunk(tensor.name) && tensor.shape.size() == 2 &&
                         strata::kernels::native_mmvq_supported(tensor.type)) {

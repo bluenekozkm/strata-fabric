@@ -315,8 +315,16 @@ def main(argv: list[str] | None = None) -> int:
         print("dry run: nothing written")
         return 0
 
-    copy(args, plan, out)
-    check_result(out, plan)
+    # The copy lands on a .tmp beside the output and moves into place only once it is checked: an interrupted
+    # copy (a full disk, Ctrl-C) would otherwise leave a corrupt file that looks complete.
+    tmp = out.with_name(out.name + ".tmp")
+    try:
+        copy(args, plan, tmp)
+        check_result(tmp, plan)
+    except BaseException:                       # fail() exits with SystemExit; a Ctrl-C lands here too
+        tmp.unlink(missing_ok=True)
+        raise
+    os.replace(tmp, out)
     print(f"done: {out} ({gb(plan.out_size)}, {len(plan.jobs)} tensors); run the engine with --no-ple "
           f"(the PLE table is not in this file)")
     return 0

@@ -712,7 +712,7 @@ def main() -> int:
         print("the model's metadata has no usable block_count / nextn_predict_layers")
         return 1
     if geo["nextn"]:
-        print("trunk: %d of the file's %d blocks; %d MTP block(s) after it stay out of this pack (a --mtp pack runs them)"
+        print("trunk: %d of the file's %d blocks; %d MTP block(s) after it stay out of this pack (the engine's --mtp runs them)"
               % (geo["layers"], geo["blocks"], geo["nextn"]))
     else:
         print("trunk: %d layers" % geo["layers"])

@@ -349,3 +349,26 @@ class EmptyConversation(unittest.TestCase):
         with self.assertRaises(ValueError):
             require_messages(openai_to_messages({})[0])
         require_messages(openai_to_messages({"messages": [{"role": "user", "content": "hi"}]})[0])
+
+
+class GenerationTag(unittest.TestCase):
+    """Qwen4's chat template wraps every assistant message in {% generation %}...{% endgeneration %},
+    transformers' assistant-span marker: stock Jinja2 rejects an unknown tag at load time, so a single bug
+    in ChatTemplate's GenerationTag breaks every Qwen4 request.  The body must render where the tag
+    stands, and the markers must carry no text."""
+
+    SOURCE = ("{% for m in messages %}{% generation %}{{ m.role }}: {{ m.content }}\n"
+              "{% endgeneration %}{% endfor %}")
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "chat_template.jinja"
+        self.path.write_text(self.SOURCE, encoding="utf-8")
+        self.template = ChatTemplate(self.path)        # stock Jinja2 raises TemplateSyntaxError here
+
+    def test_the_wrapped_body_renders_and_the_markers_carry_no_text(self):
+        prompt = self.template.render([{"role": "user", "content": "hi"},
+                                       {"role": "assistant", "content": "hello"}])
+        self.assertEqual(prompt, "user: hi\nassistant: hello\n")

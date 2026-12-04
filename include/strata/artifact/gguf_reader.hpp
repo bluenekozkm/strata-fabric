@@ -807,6 +807,9 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
             }
             return {};
         }
+        // The trunk's ratio is the pool's: every MTP block is full attention and pools with the trunk's
+        // ratio, so the check below refuses one that carries its own.  If a future model ever gives an MTP
+        // block its own ratio, this check must be relaxed together with the pooling design.
         int64_t block = 0;
         for (int64_t l = 0; l < block_count; ++l) {
             const int64_t r = (int64_t) v->items[(size_t) l].u;

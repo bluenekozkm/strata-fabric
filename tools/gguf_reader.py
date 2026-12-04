@@ -137,6 +137,8 @@ class GGUFFile:
         for _ in range(self._count(fh, n_kv, 12, "metadata entries")):      # key length (8) + value type (4)
             start = self._pos
             key = self._str(fh)
+            if key in self.metadata:   # GGUF does not allow duplicate keys: a second one would clobber the first's kv_span
+                raise ValueError(f"duplicate metadata key {key!r}")
             self.metadata[key] = self._value(fh)
             self.kv_spans[key] = (start, self._pos)
         for _ in range(self._count(fh, n_tensors, 24, "tensors")):           # name length, n_dims, type, offset
