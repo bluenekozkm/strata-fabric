@@ -180,14 +180,6 @@ HIP compiler the engine build uses, target `strata-vision-hip` (CPU-only without
 `mmproj-BF16.gguf`, and add a `vision` section to the config (`exe`, `mmproj`, `model` = shard 1, `gpu`,
 `max_tokens`, `threads`). The measured GPU tower uses 1014 MiB.
 
-## Measured performance
-
-Radeon RX 9070 XT (gfx1201), 16 GiB VRAM, HIP build, UD-Q3_K_XL, `--kv k8v4`, `--spec 4`, context 262144:
-
-- decode 35.5–72.1 tok/s; prefill up to 1424.6 tok/s (an 8926-token prompt)
-- a 77-token prompt: 48 tokens in 1.0 s (47.3 tok/s); the same prompt on `--kv fp16` answers at 8.1 tok/s
-- tool calls, `/v1/messages`, 640×400 and 1600×1000 images, and the 8926-token prompt: all green
-
 ## Known limits
 
 - `--kv int8`: NaN — see the warning above. Use `k8v4` or `fp16`.
