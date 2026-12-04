@@ -47,7 +47,28 @@ class ChatTemplate:
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+        from jinja2 import nodes
+        from jinja2.ext import Extension
+
+        class GenerationTag(Extension):
+            """`{% generation %}...{% endgeneration %}`: transformers' assistant-span marker (`apply_chat_template`'s
+            return_assistant_tokens_mask), whose body renders where it stands.  Qwen4's chat template wraps every
+            assistant message in it, and stock Jinja2 rejects an unknown tag at load time - the server could not
+            render a single request.  The markers carry no text, so rendering the body is the whole effect for
+            inference."""
+
+            tags = {"generation"}
+
+            def parse(self, parser):
+                lineno = next(parser.stream).lineno
+                body = parser.parse_statements(("name:endgeneration",), drop_needle=True)
+                return nodes.CallBlock(self.call_method("_render"), [], [], body).set_lineno(lineno)
+
+            def _render(self, caller):
+                return caller()
+
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
+                                            extensions=["jinja2.ext.loopcontrols", GenerationTag])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")

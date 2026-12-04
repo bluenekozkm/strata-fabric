@@ -103,9 +103,14 @@ class UnknownPreTokenizer(ValueError):
 
 def pre_tokenizer_kind(pre) -> str | None:
     """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "deepseek3", or
-    None for a type this file does not know.  An empty or missing value is the qwen35 default, as it always was."""
+    None for a type this file does not know.  An empty or missing value is the qwen35 default, as it always was.
+
+    `qwen4` is the qwen35 rule: the Qwen4-35B-A3B preview's vocabulary and merge list are byte-identical to
+    Qwen3.8-Flash-Next's (tools/qwen4_intake.py checks the sha256 of both), and a gpt2 BPE whose vocabulary and merges
+    are the same tokenizes the same text only if its pre-tokenizer is the same one.  A different rule would show up as
+    a chat prompt cut into pieces the template's own ids do not name, which the round-trip check reports."""
     p = "qwen35" if pre is None or pre == "" else str(pre)
-    if p == "qwen35":
+    if p in ("qwen35", "qwen4"):
         return "qwen35"
     if p.startswith("deepseek"):
         return "deepseek3"

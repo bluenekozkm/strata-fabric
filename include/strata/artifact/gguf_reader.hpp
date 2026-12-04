@@ -705,7 +705,6 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         bool required;
     };
     const Key keys[] = {
-        {"block_count", &core::ModelGeometry::n_layers, true},
         {"embedding_length", &core::ModelGeometry::n_embd, true},
         {"expert_count", &core::ModelGeometry::n_expert, true},
         {"expert_used_count", &core::ModelGeometry::n_expert_used, true},
@@ -728,6 +727,27 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     };
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
+
+    // ---- the trunk, and an MTP block inside the file.  `block_count` counts every block the file carries; the
+    // blocks after the trunk are MTP drafter blocks (qwen4exp.nextn_predict_layers, the Qwen4-35B-A3B preview's
+    // blk.40), which this path does not run: the trunk is `block_count - nextn_predict_layers`.  An optional key,
+    // absent or 0 in every earlier file, so those read exactly as before.
+    int64_t block_count = 0, mtp = 0;
+    if (!read_int("block_count", block_count, true)) return err;
+    if (const MetaValue* v = f.get(p + "nextn_predict_layers")) {
+        if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->type == MetaType::BOOL)
+            return p + "nextn_predict_layers is not an integer";
+        mtp = (int64_t) v->u;
+    }
+    if (mtp < 0 || mtp >= block_count)
+        return p + "nextn_predict_layers = " + std::to_string(mtp) + " is not smaller than block_count = " +
+               std::to_string(block_count);
+    g.n_mtp_layers = mtp;
+    g.n_layers = block_count - mtp;
+    if (g.n_layers <= 0 || g.n_layers % g.qsa_interval)
+        return "block_count = " + std::to_string(block_count) + " with nextn_predict_layers = " + std::to_string(mtp) +
+               " is a trunk of " + std::to_string(g.n_layers) + " layers, not a multiple of full_attention_interval = " +
+               std::to_string(g.qsa_interval);
 
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
@@ -764,16 +784,19 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         return p + "rope.dimension_count = " + std::to_string(g.n_rot) + " is not an even slice of the head widths";
 
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
-    // block) exactly on the full-attention layers.
+    // block) exactly on the full-attention layers.  The list has one entry per BLOCK: the trunk's, and then one
+    // per MTP block, which is full attention (the Qwen4-35B-A3B preview carries compress_ratios[40] = 4 after 40
+    // trunk layers).
+    auto full_attention = [&](int64_t l) { return l >= g.n_layers || core::is_qsa_layer(g, l); };
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
-            return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
-                   " layers";
+        if (v->type != MetaType::ARRAY || v->count != (uint64_t) block_count || v->items.size() != v->count)
+            return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(block_count) +
+                   " blocks";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
         // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros; 0.1.43 never read the key): it is treated as absent
         // and the compiled pooling block is used.  A list with any non-zero entry is checked in full below.
         bool given = false;
-        for (int64_t l = 0; l < g.n_layers && !given; ++l) given = v->items[(size_t) l].u != 0;
+        for (int64_t l = 0; l < block_count && !given; ++l) given = v->items[(size_t) l].u != 0;
         if (!given) {
             static bool said = false;   // the guard runs several times in one process: one line
             if (!said) {
@@ -785,12 +808,12 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
             return {};
         }
         int64_t block = 0;
-        for (int64_t l = 0; l < g.n_layers; ++l) {
+        for (int64_t l = 0; l < block_count; ++l) {
             const int64_t r = (int64_t) v->items[(size_t) l].u;
-            if ((r != 0) != core::is_qsa_layer(g, l) || r < 0 || (block && r && r != block))
+            if ((r != 0) != full_attention(l) || r < 0 || (block && r && r != block))
                 return p + "attention.compress_ratios[" + std::to_string(l) + "] = " + std::to_string(r) +
                        ", but full_attention_interval = " + std::to_string(g.qsa_interval) + " makes layer " +
-                       std::to_string(l) + (core::is_qsa_layer(g, l) ? " full attention" : " linear attention") +
+                       std::to_string(l) + (full_attention(l) ? " full attention" : " linear attention") +
                        (block && r ? " (and the other full-attention layers pool " + std::to_string(block) + ")" : "");
             if (r) block = r;
         }

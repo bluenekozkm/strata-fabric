@@ -89,6 +89,57 @@ FORM = {
 NATIVE_PLE_KEY = {"Q2_0", "Q8_0", "IQ3_XXS", "IQ4_XS"}
 KIND = {"BF16": "4", "F16": "5", "F32": "2"}
 
+# A file that stores two matrices the engine keeps apart as ONE row-major tensor: a row is `ne0` contiguous values
+# (GGUF order) and the rows are [first | second].  Unsloth's Qwen4-35B-A3B does this for attn_qkv_gate (the qkv rows,
+# then the gate's), hc_{attn,ffn}_down_inject (the down rows, then the 4 inject rows) and ssm_beta_alpha (the beta
+# rows, then alpha).  The pack carries the split names the engine's layout requires (src/core/layout.cpp):
+#   * a quantized part the engine serves natively (attn_qkv / attn_gate) becomes a shape-only row, and NativeDense
+#     serves it from the fused tensor's rows (a row offset, no copy);
+#   * a part the engine reads as a float (hc_*_ / ssm_a[l]pha) is dequantized here, sliced, and written in its FORM -
+#     which needs --compat-bf16 when the fused tensor is quantized (the rounding is recorded in conversions.json).
+# The row counts come from the model's own geometry keys, and are checked against the tensor's shape.
+FUSED = {
+    "attn_qkv_gate.weight": ("attn_qkv.weight", "attn_gate.weight"),
+    "hc_attn_down_inject.weight": ("hc_attn_down.weight", "hc_attn_inject.weight"),
+    "hc_ffn_down_inject.weight": ("hc_ffn_down.weight", "hc_ffn_inject.weight"),
+    "ssm_beta_alpha.weight": ("ssm_beta.weight", "ssm_alpha.weight"),
+}
+
+
+def trunk_geometry(meta: dict) -> dict:
+    """The widths a fused tensor's row split needs, and the trunk's layer count, from the model's own keys.  A block
+    after the trunk is an MTP drafter (nextn_predict_layers; Qwen4's blk.40): not this pack, not its expert table."""
+    arch = str(meta.get("general.architecture", "")) + "."
+
+    def n(key):
+        v = meta.get(arch + key)
+        return 0 if v is None else int(v)
+
+    state, kh, vh = n("ssm.state_size"), n("ssm.group_count"), n("ssm.time_step_rank")
+    return {"n_embd": n("embedding_length"), "conv": 2 * state * kh + state * vh, "value": state * vh,
+            "v_heads": vh, "hc": n("hyper_connection.count"), "hc_lr": n("hyper_connection.low_rank"),
+            "layers": n("block_count") - n("nextn_predict_layers"), "nextn": n("nextn_predict_layers"),
+            "blocks": n("block_count")}
+
+
+def fused_rows(suffix: str, geo: dict):
+    """[(part suffix, first row, rows)] for a fused tensor's two halves - the shapes src/core/layout.cpp requires."""
+    e = FUSED.get(suffix)
+    if e is None:
+        return None
+    if suffix == "attn_qkv_gate.weight":
+        w = (geo["conv"], geo["value"])
+    elif suffix == "ssm_beta_alpha.weight":
+        w = (geo["v_heads"], geo["v_heads"])
+    else:
+        w = (geo["hc_lr"], geo["hc"])
+    return [(e[0], 0, w[0]), (e[1], w[0], w[1])]
+
+
+def blk_layer(name: str) -> int:
+    """The layer of a blk.<l>. tensor, -1 for a global one."""
+    return int(name.split(".")[1]) if name.startswith("blk.") else -1
+
 
 def form_of(name: str):
     return FORM.get(re.sub(r"^blk\.\d+\.", "", name))
@@ -271,16 +322,58 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     return "2", data, len(data), rec
 
 
-def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
-    """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
-    reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
-    todo, problems = [], []
+def index_standalone(src, out, model: Model, geo: dict, compat_bf16: bool = False) -> int:
+    """Every non-expert tensor of the TRUNK: the floats the engine reads from the pack into dense.bin in the form it
+    reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF.  A
+    tensor the file fuses (FUSED) becomes its two split names.  Blocks after the trunk (an in-file MTP drafter) are
+    not packed: the trunk is what the engine runs, and native_experts.txt must name exactly the trunk's layers."""
+    # One entry per OUTPUT tensor: (out name, ne0, ne1, native, kind, data, dst bytes, record, source bytes, type)
+    items, problems = [], []
+
+    def queue(out_name, ne0, ne1, native, kind="0", data=b"", dst=0, rec=None, src_raw=b"", src_type="", shard=""):
+        items.append((out_name, ne0, ne1, native, kind, data, dst, rec, src_raw, src_type, shard))
+
     for name, (g, t, mm, p) in model.where.items():
         if is_expert(t.name) or t.name in NOT_IN_PACK:
             continue
         if len(t.shape) > 2:
             print("tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape)))
             return 1
+        if blk_layer(t.name) >= geo["layers"]:
+            continue                                   # an in-file MTP block: a separate --mtp pack
+        ne0 = int(t.shape[0])
+        ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
+        suffix = re.sub(r"^blk\.\d+\.", "", name)
+        fused = fused_rows(suffix, geo)
+        if fused is not None:
+            if len(t.shape) != 2 or sum(rows for _, _, rows in fused) != ne1:
+                print("%s is [%d, %d], but the geometry's fused split is %s: not the layout this packer knows"
+                      % (t.name, ne0, ne1, " + ".join(str(rows) for _, _, rows in fused)))
+                return 1
+            raw = tensor_bytes(mm, g, t)
+            values = None
+            prefix = name[:len(name) - len(suffix)]
+            for part, row0, rows in fused:
+                if form_of(part) is None and t.type_name not in FLOAT:
+                    # the engine serves it from the fused tensor's rows (NativeDense): a shape-only row
+                    queue(prefix + part, ne0, rows, True, src_raw=raw, src_type=t.type_name, shard=p.name)
+                    continue
+                if values is None:
+                    try:
+                        values = dequantize(raw, t.type_name).reshape(ne1, ne0)
+                    except Exception as e:                      # noqa: BLE001 - reported, not raised
+                        problems.append("%s: %s" % (t.name, e))
+                        break
+                part_values = np.ascontiguousarray(values[row0:row0 + rows]).astype("<f4")
+                got = convert(prefix + part, "F32", part_values.reshape(-1).view(np.uint8), compat_bf16)
+                if isinstance(got, str):
+                    problems.append(got)
+                    break
+                kind, data, dst, rec = got
+                if rec is not None:                             # the record names the file's real type
+                    rec.update(src_type=t.type_name, method="split from " + t.name + ", " + rec["method"])
+                queue(prefix + part, ne0, rows, False, kind, data, dst, rec, raw, t.type_name, p.name)
+            continue
         # quantized: served from the GGUF unless the engine reads it from the pack (FORM), which takes
         # --compat-bf16 to dequantize - except the native PLE key encodings
         form = form_of(name)
@@ -288,7 +381,20 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
             name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
         if t.type_name not in FLOAT and not native and not compat_bf16:
             problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
-        todo.append((name, g, t, mm, p, native))
+            continue
+        if native:
+            queue(name, ne0, ne1, True, shard=p.name)
+            continue
+        raw = tensor_bytes(mm, g, t)
+        try:
+            got = convert(name, t.type_name, raw, compat_bf16)
+        except ValueError as e:
+            got = str(e)
+        if isinstance(got, str):
+            problems.append(got)
+            continue
+        kind, data, dst, rec = got
+        queue(name, ne0, ne1, False, kind, data, dst, rec, raw, t.type_name, p.name)
     # refused before anything is written: the previous pack stays as it was
     if problems:
         for m in problems[:8]:
@@ -300,31 +406,18 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     served = 0
     converted, records = [], []
     with open(out / "dense.bin.tmp", "wb") as fo:
-        for name, g, t, mm, p, native in todo:
-            ne0 = int(t.shape[0])
-            ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
+        for out_name, ne0, ne1, native, kind, data, dst, rec, src_raw, src_type, shard in items:
             if native:
                 served += 1
-                rows.append([t.name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
+                rows.append([out_name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
                 continue
-            raw = tensor_bytes(mm, g, t)
-            try:
-                got = convert(name, t.type_name, raw, compat_bf16)
-            except ValueError as e:
-                got = str(e)
-            if isinstance(got, str):
-                print(got)
-                fo.close()
-                (out / "dense.bin.tmp").unlink(missing_ok=True)
-                return 1
-            kind, data, dst_bytes, rec = got
             if rec is not None:
-                rec = {"name": name, "shard": p.name, **rec,
-                       "source_sha256": hashlib.sha256(raw.tobytes()).hexdigest()}
+                rec = {"name": out_name, "shard": shard, **rec,
+                       "source_sha256": hashlib.sha256(src_raw).hexdigest()}
                 records.append(rec)
                 if "--compat-bf16" in rec["method"]:          # the rounding the flag allowed
-                    converted.append({"name": name, "source_type": t.type_name, "bytes": len(data)})
-            rows.append([t.name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
+                    converted.append({"name": out_name, "source_type": src_type, "bytes": len(data)})
+            rows.append([out_name, "0", kind, str(at), str(len(data)), "0", str(dst), str(ne0), str(ne1),
                          "0", "0", "1"] + ["0"] * 7)
             fo.write(data)
             pad = (-len(data)) % ALIGN
@@ -426,7 +519,7 @@ def index_from_base(a, src, base, out, g, T, mm) -> int:
     return 0
 
 
-def expert_layout(model: Model, src: pathlib.Path):
+def expert_layout(model: Model, src: pathlib.Path, trunk_layers: int):
     """The pack's expert table: (layout rows, native_experts.txt text, n_expert, total bytes), or an error string.
     Each role is resolved by name in whichever shard holds it, and its offset is absolute in THAT shard: two
     shards do not start their data section at the same byte, so one role's data_start must not be used for
@@ -436,6 +529,8 @@ def expert_layout(model: Model, src: pathlib.Path):
     if not exps:
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
     n_layers = 1 + max(int(n.split(".")[1]) for n in exps)
+    if trunk_layers and n_layers > trunk_layers:
+        n_layers = trunk_layers   # the block(s) after the trunk are an MTP drafter: not the engine's expert table
     n_expert = int(T["blk.0.ffn_gate_inp.weight"].shape[1])   # router rows = experts kept (pruned models ship < 512)
     if any(int(T["blk.%d.ffn_gate_inp.weight" % l].shape[1]) != n_expert for l in range(n_layers)):
         return "the routers disagree on the expert count; a per-layer pruned model cannot be packed"
@@ -612,12 +707,21 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
 
     g = G.GGUFFile(src)
+    geo = trunk_geometry(g.metadata)
+    if geo["layers"] <= 0:
+        print("the model's metadata has no usable block_count / nextn_predict_layers")
+        return 1
+    if geo["nextn"]:
+        print("trunk: %d of the file's %d blocks; %d MTP block(s) after it stay out of this pack (a --mtp pack runs them)"
+              % (geo["layers"], geo["blocks"], geo["nextn"]))
+    else:
+        print("trunk: %d layers" % geo["layers"])
     mm = np.memmap(src, dtype=np.uint8, mode="r")
     model = Model(src)
     if len(model.paths) > 1:
         print("model shards: " + ", ".join(p.name for p in model.paths))
     # ---- the expert table first: a model that cannot be packed is refused before any file of the pack changes
-    got = expert_layout(model, src)
+    got = expert_layout(model, src, geo["layers"])
     if isinstance(got, str):
         print(got)
         return 1
@@ -699,7 +803,7 @@ def main() -> int:
         (out / "native_experts.txt").unlink(missing_ok=True)
         rc = index_from_base(a, src, base, out, g, {t.name: t for t in g.tensors}, mm)
     else:
-        rc = index_standalone(src, out, model, a.compat_bf16)
+        rc = index_standalone(src, out, model, geo, a.compat_bf16)
     if rc:
         return rc
     if not (out / "tokenizer" / "vocab.json").exists() or not (out / "tokenizer" / "chat_template.jinja").exists():

@@ -5,7 +5,8 @@ enum has no member for type 42 (`Q2_0`), which is newer than the library. That i
 finding - the format this engine is specialized for is ahead of the standard tooling.
 
 This is the reference implementation for `src/artifact/` (architecture §15: "GGUF v3 reader (mmap,
-no ggml dependency)"). It parses the header only; tensor data is never read.
+no ggml dependency)"). It parses the header only; tensor data is never read. `kv_spans` records each
+metadata entry's raw byte range for callers that copy a KV section verbatim (tools/strip_ple.py).
 """
 from __future__ import annotations
 
@@ -92,6 +93,9 @@ class GGUFFile:
     def __init__(self, path: pathlib.Path):
         self.path = pathlib.Path(path)
         self.metadata: dict[str, Any] = {}
+        # raw file span (start, end) of each metadata entry, key bytes included, so a caller can copy
+        # the KV section byte for byte without re-serializing it
+        self.kv_spans: dict[str, tuple[int, int]] = {}
         self.tensors: list[TensorInfo] = []
         self.version = 0
         self.alignment = 32
@@ -131,8 +135,10 @@ class GGUFFile:
         if self.version != 3:
             raise ValueError(f"GGUF v{self.version}, this reader handles v3")
         for _ in range(self._count(fh, n_kv, 12, "metadata entries")):      # key length (8) + value type (4)
+            start = self._pos
             key = self._str(fh)
             self.metadata[key] = self._value(fh)
+            self.kv_spans[key] = (start, self._pos)
         for _ in range(self._count(fh, n_tensors, 24, "tensors")):           # name length, n_dims, type, offset
             name = self._str(fh)
             (n_dims,) = self._unpack(fh, "<I")
