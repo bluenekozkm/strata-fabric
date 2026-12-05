@@ -251,6 +251,15 @@ private:
     /// The rest for row 0 at step row `step_row`: the attention from the q projection, the MLP, the final mixer,
     /// the head, the draft and its probability.  Needs row 0's R_, inj_ and mixed_ (its q8_1 rows in xq_).
     bool record_rest(int step_row, cudaStream_t cs, std::string& err);
+    /// The qwen4exp GGUF sources' forward (qwen4_gguf_): record_front/record_rest's qwen4 branches.  They mirror
+    /// the model's own blk.<N> graph - tools/mtp_fixture.py is the golden - with the file's quantization read
+    /// by the native kernels and the hyper-connection weights dequantized to bf16 at load.
+    bool qwen4_record_front(int T, int row0, cudaStream_t cs, std::string& err);
+    bool qwen4_record_rest(int step_row, cudaStream_t cs, std::string& err);
+    /// The tail both forwards end with: the coupled sampler when coupled (coupled_rec_), else argmax or greedy
+    /// sampling, the draft's probability, and the subset head's id map.  `nv`: the head's vocabulary width
+    /// (n_dvocab_ under a subset head).  `step_row`: the row's step record (the coupled sampler's counter).
+    bool draft_tail(int T, int step_row, bool sub, int64_t nv, cudaStream_t cs, std::string& err);
     void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
@@ -275,6 +284,9 @@ private:
     /// A projection in the file's own quantization (the GGUF sources): its bytes and the ggml type; nullptr
     /// when the name is not a quantized tensor of this drafter.
     const void* quant_w(const char* name, int& type) const;
+    /// Any GGUF-source tensor's bytes (dense_ + its offset), or nullptr when the name is not one of this
+    /// drafter's; `type` out: the ggml type (0 F32, 30 BF16, else a quantization the kernels take as-is).
+    const void* gguf_w(const char* name, int& type) const;
     /// The weights load of load() (the rt/ directory): the dense blob, the expert blob, the required-tensor
     /// check and the STRATA_MTP_Q8_SM60 packing.  A shared drafter's store was borrowed before the call.
     bool load_weights_rt(const std::string& rt_dir, const ModelGeometry& g, std::string& err, const MtpDrafter* shared);
@@ -339,6 +351,19 @@ private:
     int ex_gu_type_ = -1, ex_d_type_ = -1;   ///< the experts' gate/up and down ggml types (-1: the rt/ blob)
     uint64_t ex_blob_bytes_ = 0;             ///< one expert's native blob (0: the rt/ blob's cpu::BLOB)
     uint64_t expert_block_bytes() const { return ex_blob_bytes_ != 0 ? ex_blob_bytes_ : strata::kernels::cpu::BLOB; }
+    // the GGUF sources' forward (P3): the file's hyper-connection weights dequantized to bf16 at load (the
+    // fused_gr / gr_read kernels take bf16), the two router gates as bf16 (gateq_: the router's n_expert * n_embd,
+    // then the shared expert's scalar gate), eh_proj's concatenated [e ; h] input + its q8_1 image, and the
+    // shared expert's gate/up scratch and q8_1.  hcq_'s eight slots, in ELEMENTS: attn down, attn inject, attn
+    // up, ffn down, ffn inject, ffn up, head down, head up - one mixer's down and inject adjacent (the file fuses
+    // them into one [hc_dim, hc_lr + hc] tensor whose dequantized rows are the down rows then the inject rows).
+    uint8_t* hcq_ = nullptr;
+    uint64_t hcq_off_[8] = {};
+    uint8_t* gateq_ = nullptr;
+    float* ehx_ = nullptr;
+    uint8_t* ehxq_ = nullptr;
+    float *she_gate_ = nullptr, *she_up_ = nullptr, *she_g_ = nullptr;
+    uint8_t* she_q8_ = nullptr;
     // the prompt room: the experts' pinned host snapshot, its size, and whether a prompt has taken their contents
     // (the block itself stays where it is - see experts_lend)
     void* experts_host_ = nullptr;

@@ -13,6 +13,7 @@
 #include "strata/platform/memory.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cpu/expert.hpp"
+#include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gr.hpp"
@@ -519,7 +520,12 @@ bool MtpDrafter::setup_state(const ModelGeometry& g, SessionState& ss, int64_t w
         grp_ptr_ = b.take<unsigned long long>(T * K); grp_start_ = b.take<int32_t>(T * K + 1);
         grp_counts_ = b.take<int32_t>(4);
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
-        hit_scratch_ = b.take<uint8_t>(strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff));
+        // the GGUF sources' experts run through native_expert_grouped (the file's own blocks), whose scratch is
+        // its own; the rt/ blob's grouped-hit scratch stays for the legacy path
+        hit_scratch_ = b.take<uint8_t>(qwen4_gguf_
+                                           ? strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)
+                                           : strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd,
+                                                                                             g.n_ff));
         sh_scratch_ = (float*) b.take<uint8_t>(strata::kernels::shared_expert_scratch_bytes(g.n_ff));
         x_bf16_ = b.take<uint16_t>(N);
         out_ids_ = b.take<int32_t>(T + 4);
@@ -527,6 +533,15 @@ bool MtpDrafter::setup_state(const ModelGeometry& g, SessionState& ss, int64_t w
         arg_scratch_ = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) T));
         top_scratch_ = b.take<uint8_t>(strata::kernels::row_top_prob_scratch_bytes((int) T));
         dummy_inj_ = b.take<float>(HC);
+        if (qwen4_gguf_) {   // the GGUF sources' forward: eh_proj's [e ; h] input + its q8_1 image (the mmvq
+                             // takes 1..8 columns, so T * HC of them), and the shared expert's scratch
+            ehx_ = b.take<float>((uint64_t) T * HC * 2 * N);
+            ehxq_ = b.take<uint8_t>((uint64_t) T * HC * (2 * N / 32) * 36);
+            she_gate_ = b.take<float>((uint64_t) T * g.n_ff);
+            she_up_ = b.take<float>((uint64_t) T * g.n_ff);
+            she_g_ = b.take<float>(T);
+            she_q8_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes((int) N, 1));
+        }
     };
     Bump count;
     carve(count);
@@ -615,6 +630,15 @@ bool MtpDrafter::setup_state(const ModelGeometry& g, SessionState& ss, int64_t w
 const void* MtpDrafter::quant_w(const char* name, int& type) const {
     for (const auto& t : tensors_)
         if (t.name == name && t.kind == "quant") {
+            type = t.type;
+            return dense_ + t.off;
+        }
+    return nullptr;
+}
+
+const void* MtpDrafter::gguf_w(const char* name, int& type) const {
+    for (const auto& t : tensors_)
+        if (t.name == name) {
             type = t.type;
             return dense_ + t.off;
         }
@@ -777,9 +801,89 @@ bool MtpDrafter::load_weights_gguf(const std::vector<std::string>& shards, int64
     ex_d_type_ = (int) td->type;
     ex_blob_bytes_ = L.bytes;
     vram_ += g.n_expert * L.bytes;
-    std::fprintf(stderr, "strata mtp: the GGUF MTP block: %zu dense tensors (%.1f MiB), %lld experts as %s/%s (%.1f MiB); read in %.2f s (dense %.2f, experts %.2f)\n",
+    // ---- the hyper-connection weights and the two router gates in the forms the forward's kernels take:
+    // fused_gr / gr_read read bf16 (the file's Q4_K / Q4_0 dequantized on the device), the router and the
+    // shared expert's scalar gate are bf16 GEMVs (F32 converted, BF16 copied).  GGUF's [in, out] flat order
+    // (in contiguous) IS the row-major [out][in] order these kernels want, so the fused down_inject tensor's
+    // dequantized rows are the down rows followed by the inject rows - one contiguous blob - and the up
+    // tensors need no transpose (a [256, 8192] GGUF tensor dequantizes to the [8192][256] bf16 w_up).
+    const int64_t hc_dim = g.hc * g.n_embd;
+    const uint64_t d_elems = (uint64_t) g.hc_lr * hc_dim, i_elems = (uint64_t) g.hc * hc_dim;
+    uint64_t hcq_off[8];
+    hcq_off[0] = 0;                       // attn down
+    hcq_off[1] = d_elems;                 // attn inject (adjacent: one dequantized [hc_lr + hc, hc_dim])
+    hcq_off[2] = d_elems + i_elems;       // attn up
+    hcq_off[3] = 2 * d_elems + i_elems;   // ffn down
+    hcq_off[4] = 3 * d_elems + i_elems;   // ffn inject
+    hcq_off[5] = 3 * d_elems + 2 * i_elems;   // ffn up
+    hcq_off[6] = 4 * d_elems + 2 * i_elems;   // head down
+    hcq_off[7] = 5 * d_elems + 2 * i_elems;   // head up
+    const uint64_t hcq_total = hcq_off[7] + d_elems;
+    const uint64_t gateq_total = (uint64_t) (g.n_expert + 1) * g.n_embd;
+    if (cudaMalloc((void**) &hcq_, (size_t) (hcq_total * sizeof(uint16_t))) != cudaSuccess ||
+        cudaMalloc((void**) &gateq_, (size_t) (gateq_total * sizeof(uint16_t))) != cudaSuccess) {
+        err = "mtp: the MTP block's bf16 hyper-connection weights do not fit";
+        return false;
+    }
+    for (int i = 0; i < 8; ++i) hcq_off_[i] = hcq_off[i];
+    vram_ += (hcq_total + gateq_total) * sizeof(uint16_t);
+    const auto find_t = [&](const char* name) -> const Tensor* {
+        for (const auto& t : tensors_)
+            if (t.name == name) return &t;
+        return nullptr;
+    };
+    // one Q4_K / Q4_0 tensor dequantized to bf16: `rows` x `cols` is the row-major view (rows = the GGUF
+    // shape's out dimension, cols = its in dimension, a multiple of the type's 256-value block)
+    auto dequant_hc = [&](const char* name, int64_t rows, int64_t cols, uint16_t* dst) -> bool {
+        const Tensor* t = find_t(name);
+        if (t == nullptr) { err = "mtp: " + std::string(name) + " is missing"; return false; }
+        if (t->kind != "quant" || !strata::kernels::dequant_bf16_supported(t->type)) {
+            err = "mtp: " + std::string(name) + " is not a type the bf16 dequantization takes";
+            return false;
+        }
+        if (t->cols != cols || t->rows != rows) {
+            err = "mtp: " + std::string(name) + " has the wrong shape for the geometry";
+            return false;
+        }
+        strata::kernels::dequant_bf16(t->type, dense_ + t->off, 0, rows, cols, dst, nullptr);
+        return true;
+    };
+    // the router's gate (bf16 [n_expert][n_embd]) and the shared expert's scalar gate (bf16 [n_embd])
+    auto gate_bf16 = [&](const char* name, uint16_t* dst, int64_t rows, int64_t cols) -> bool {
+        const Tensor* t = find_t(name);
+        if (t == nullptr) { err = "mtp: " + std::string(name) + " is missing"; return false; }
+        if (t->cols != cols || t->rows != rows) {
+            err = "mtp: " + std::string(name) + " has the wrong shape for the geometry";
+            return false;
+        }
+        if (t->kind == "f32")
+            strata::kernels::f32_to_bf16_bulk((const float*) (dense_ + t->off), dst, (int64_t) rows * cols, nullptr);
+        else if (t->kind == "bf16") {
+            if (cudaMemcpy(dst, dense_ + t->off, (size_t) rows * cols * sizeof(uint16_t), cudaMemcpyDeviceToDevice) !=
+                cudaSuccess) {
+                err = "mtp: copying " + std::string(name) + " to the GPU failed";
+                return false;
+            }
+        } else {
+            err = "mtp: " + std::string(name) + " is not f32 or bf16";
+            return false;
+        }
+        return true;
+    };
+    if (!dequant_hc("hc_attn_down_inject.weight", g.hc_lr + g.hc, hc_dim, (uint16_t*) (hcq_ + 2 * hcq_off[0])) ||
+        !dequant_hc("hc_attn_up.weight", hc_dim, g.hc_lr, (uint16_t*) (hcq_ + 2 * hcq_off[2])) ||
+        !dequant_hc("hc_ffn_down_inject.weight", g.hc_lr + g.hc, hc_dim, (uint16_t*) (hcq_ + 2 * hcq_off[3])) ||
+        !dequant_hc("hc_ffn_up.weight", hc_dim, g.hc_lr, (uint16_t*) (hcq_ + 2 * hcq_off[5])) ||
+        !dequant_hc("nextn.hc_head_down.weight", g.hc_lr, hc_dim, (uint16_t*) (hcq_ + 2 * hcq_off[6])) ||
+        !dequant_hc("nextn.hc_head_up.weight", hc_dim, g.hc_lr, (uint16_t*) (hcq_ + 2 * hcq_off[7])) ||
+        !gate_bf16("ffn_gate_inp.weight", (uint16_t*) gateq_, g.n_expert, g.n_embd) ||
+        !gate_bf16("ffn_gate_inp_shexp.weight", (uint16_t*) (gateq_ + 2 * (uint64_t) g.n_expert * g.n_embd), 1, g.n_embd))
+        return false;
+    std::fprintf(stderr, "strata mtp: the GGUF MTP block: %zu dense tensors (%.1f MiB), %lld experts as %s/%s (%.1f MiB), "
+                 "%.1f MiB bf16 hyper-connection; read in %.2f s (dense %.2f, experts %.2f)\n",
                  plan.size(), (double) total / 1048576.0, (long long) g.n_expert, tg->type_name(), td->type_name(),
-                 (double) (g.n_expert * L.bytes) / 1048576.0, dense_s + exp_s, dense_s, exp_s);
+                 (double) (g.n_expert * L.bytes) / 1048576.0, (double) (hcq_total + gateq_total) * 2 / 1048576.0,
+                 dense_s + exp_s, dense_s, exp_s);
     return true;
 }
 
@@ -799,6 +903,11 @@ bool MtpDrafter::load_gguf(const std::vector<std::string>& shards, int64_t block
     if (ple_ss_ == nullptr) ple_ss_ = &ss;
     max_t_ = max_t;
     if (max_t < 1 || max_t > strata::kernels::kVerifyNarrowT) { err = "mtp: max_t out of range"; return false; }
+    if (ss.k != (int) g.n_expert_used) {   // the block routes the model's own top-k; the buffers are sized for it
+        err = "mtp: the GGUF MTP block routes the model's top-" + std::to_string(g.n_expert_used) +
+              " experts, but the session's k is " + std::to_string(ss.k);
+        return false;
+    }
     const auto t_files = std::chrono::steady_clock::now();
     if (!load_weights_gguf(shards, block, g, err)) return false;
     qwen4_gguf_ = true;
@@ -1291,10 +1400,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
 }
 
 bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err) {
-    if (qwen4_gguf_) {
-        err = "mtp: the qwen4exp GGUF MTP weights are loaded; the forward that runs them is not wired yet";
-        return false;
-    }
+    if (qwen4_gguf_) return qwen4_record_front(T, row0, cs, err);
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
@@ -1424,6 +1530,7 @@ void MtpDrafter::norm_rope(float* data, const float* gamma, int rows, int cols, 
 
 bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     using namespace strata::kernels;
+    if (qwen4_gguf_) return qwen4_record_rest(step_row, cs, err);
     if (!decode_ready(err)) return false;   // this is the 512 experts' only reader
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -1626,6 +1733,21 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
                     (int) nv, T, cs);
         g_mp.stamp(14, cs);
+        if (!draft_tail(T, step_row, sub, nv, cs, err)) return false;
+    } catch (const std::exception& e) {
+        err = std::string("mtp: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
+// The tail both forwards end with (record_rest's and qwen4_record_rest's): the coupled sampler when the
+// request's sampling is coupled, else argmax or greedy sampling, the draft's probability, and the subset
+// head's id map.  The coupled branch returns without stamp(15), as it always has.
+bool MtpDrafter::draft_tail(int T, int step_row, bool sub, int64_t nv, cudaStream_t cs, std::string& err) {
+    using namespace strata::kernels;
+    const int32_t* step = step_ + (int64_t) step_row * 4;
+    try {
         if (coupled_rec_) {
             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
             // (counter = this cell + 1, from its step record), penalties over the ring; T == 1 (full layer)
@@ -1650,6 +1772,273 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         else row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
         if (sub) map_ids(out_ids_, dvocab_, T, cs);
         g_mp.stamp(15, cs);
+    } catch (const std::exception& e) {
+        err = std::string("mtp: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
+// The qwen4exp GGUF sources' front (record_front's qwen4 branch): the model's own blk.<N> graph up to the
+// K/V append - tools/mtp_fixture.py is the golden.  T rows: the decode's full layer runs T == 1, the
+// prompt's K/V pass runs its window in batches of max_t (Prefill::draft_kv declines for these sources -
+// its tensors are the rt/ directory's - so mtp.prefill() lands here).
+bool MtpDrafter::qwen4_record_front(int T, int row0, cudaStream_t cs, std::string& err) {
+    using namespace strata::kernels;
+    const ModelGeometry& g = *g_;
+    const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
+    const QsaShapes s = shapes_of(g);
+    const int32_t* step = step_ + row0 * 4;
+    const int32_t* pos = pos_ + row0 * NH;
+    try {
+        // ---- the token embedding (the main model's own table: the MTP block ships none), RMS'd by enorm
+        const WeightRef* we = wt_->find("token_embd.weight");
+        if (!we) { err = "mtp: token_embd.weight is missing"; return false; }
+        g_mp.stamp(0, cs);
+        if (const NativeEmbed* ne = native_embed()) {   // plan v0.3 P6: the GGUF-form table
+            ne->gather_dev(tok_, T, emb_, cs);
+        } else {
+            const auto* codes = (const uint8_t*) we->data;
+            const auto* scales = (const float*) (codes + we->codes_bytes);
+            const auto* offsets = we->has_offset ? (const float*) (codes + we->codes_bytes + we->scales_bytes) : nullptr;
+            embedding_gather_dev(codes, scales, offsets, tok_, T, we->ne0, we->code_bits, we->code_bias, we->group_elems,
+                                 (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), emb_, cs);
+        }
+        int ty = -1;
+        const void* pen = gguf_w("nextn.enorm.weight", ty);
+        if (pen == nullptr || ty != 0) { err = "mtp: nextn.enorm.weight is missing or not f32"; return false; }
+        native_qsa_rms_norm_weighted(emb_, (const float*) pen, en_, (int) N, T, EPS, cs);
+        // ---- the hidden state: one RMS per stream over the file's hnorm gamma (stream-major), then eh_proj
+        // over [e_norm ; h_norm[s]] - the file fuses the two input projections into one [2N, N] matrix
+        const void* phn = gguf_w("nextn.hnorm.weight", ty);
+        if (phn == nullptr || ty != 0) { err = "mtp: nextn.hnorm.weight is missing or not f32"; return false; }
+        native_qsa_rms_norm_grouped(Rin_, (const float*) phn, hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
+        const void* eh = gguf_w("nextn.eh_proj.weight", ty);
+        if (eh == nullptr) { err = "mtp: nextn.eh_proj.weight is missing"; return false; }
+        const int eh_ty = ty;
+        for (int c = 0; c < T * (int) HC; ++c) {
+            cudaMemcpyAsync(ehx_ + (size_t) c * 2 * N, en_ + (size_t) (c / HC) * N, (size_t) N * sizeof(float),
+                            cudaMemcpyDeviceToDevice, cs);
+            cudaMemcpyAsync(ehx_ + (size_t) c * 2 * N + N, hn_ + (size_t) c * N, (size_t) N * sizeof(float),
+                            cudaMemcpyDeviceToDevice, cs);
+        }
+        for (int c0 = 0; c0 < T * (int) HC; c0 += 8) {   // the mmvq takes 1..8 columns at a time
+            const int nc = (int) std::min<int64_t>(8, (int64_t) T * HC - c0);
+            native_quantize_q8_1(ehx_ + (size_t) c0 * 2 * N, ehxq_ + (size_t) c0 * (2 * N / 32) * 36, (int) (2 * N), nc, cs);
+            native_mmvq(eh_ty, eh, ehxq_ + (size_t) c0 * (2 * N / 32) * 36, R_ + (size_t) c0 * N, (int) (2 * N), (int) N,
+                        nc, cs);
+        }
+        g_mp.stamp(1, cs);
+        // ---- the attention hyper-connection read (the file's hc_attn_*): mixed_ + inj_, R_ untouched
+        const bool qfuse_hc = mtp_qfuse_hc_on();
+        bool q8_attn = false;
+        {
+            const void* pn = gguf_w("hc_attn_norm.weight", ty);
+            if (pn == nullptr || ty != 0) { err = "mtp: hc_attn_norm.weight is missing or not f32"; return false; }
+            FusedGrArgs fa[kFusedGrMaxT];
+            for (int t = 0; t < T; ++t) {
+                fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
+                fa[t].w_norm = (const float*) pn;
+                fa[t].w_down = (const uint16_t*) (hcq_ + 2 * hcq_off_[0]);
+                fa[t].w_up = (const uint16_t*) (hcq_ + 2 * hcq_off_[2]);
+                fa[t].w_inject = (const uint16_t*) (hcq_ + 2 * hcq_off_[1]);
+                fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
+                fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
+                if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
+            }
+            q8_attn = fused_gr_read_multi(fa, T, xn_, cs);
+        }
+        g_mp.stamp(3, cs);
+        // ---- attention: K and V into the layer's own cache (the file's attn_k / attn_v, the per-head k
+        // norm, the NEOX rope over the draft's own positions)
+        if (!q8_attn) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
+        const void* pk = gguf_w("attn_k.weight", ty);
+        const int k_ty = ty;
+        const void* pv = gguf_w("attn_v.weight", ty);
+        const int v_ty = ty;
+        if (pk == nullptr || pv == nullptr) { err = "mtp: attn_k / attn_v.weight missing"; return false; }
+        native_mmvq(k_ty, pk, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
+        native_mmvq(v_ty, pv, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+        const void* pkn = gguf_w("attn_k_norm.weight", ty);
+        if (pkn == nullptr || ty != 0) { err = "mtp: attn_k_norm.weight is missing or not f32"; return false; }
+        const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);
+        if (T == 1 && fuse_nr) {
+            native_qsa_rms_norm_rope(kcur_, (int) HD, (const float*) pkn, kcur_, (int) NKV, (int) HD,
+                                     (int) s.n_rot, EPS, rope_scaling(), pos, cs);
+        } else {
+            native_qsa_rms_norm_weighted(kcur_, (const float*) pkn, kcur_, (int) HD, (int) (T * NKV), EPS, cs);
+            for (int t = 0; t < T; ++t) {
+                float* kc = kcur_ + t * NKV * HD;
+                if (native_rope_enabled()) native_rope_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, rope_scaling(), pos + t * NH, cs);
+                else rope_neox_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, st_.cos_tab, st_.sin_tab, pos + t * NH, cs);
+            }
+        }
+        if (st_.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0 and q4s, and INT8 with STRATA_KV_ROT=1
+            fwht256_inplace_cuda(kcur_, (int64_t) T * NKV, cs);
+            fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
+        }
+        // the state's own format (the same appends the legacy front makes; #293: rotated INT8 K/V as Q4_0)
+        static const bool no_batch_kv = [] {
+            const char* v = std::getenv("STRATA_NO_BATCH_KV_STEP");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        if (!no_batch_kv && st_.kv_q4)
+            kv_append_q4_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, T, kcur_, vcur_, s, cs, &st_.host);
+        else if (!no_batch_kv && st_.kv_q4s)
+            kv_append_q4s_steps(st_.k_q4s, st_.v_q4s, st_.page_table, step, 4, T, kcur_, vcur_, s, cs, &st_.host);
+        else if (!no_batch_kv && st_.kv_int8)
+            kv_append_q8_steps(st_.k_q, st_.v_q, st_.k_scale, st_.v_scale, st_.page_table, step, 4, kcur_, vcur_,
+                               (int) (NKV * HD), T, s, cs, &st_.host);
+        else
+            for (int t = 0; t < T; ++t) {
+                if (st_.kv_q4)
+                    kv_append_q4_step(st_.k_q4, st_.v_q4, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
+                                      vcur_ + t * NKV * HD, s, cs, &st_.host);
+                else if (st_.kv_q4s)
+                    kv_append_q4s_step(st_.k_q4s, st_.v_q4s, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
+                                       vcur_ + t * NKV * HD, s, cs, &st_.host);
+                else if (st_.kv_int8)
+                    kv_append_q8_step(st_.k_q, st_.v_q, st_.k_scale, st_.v_scale, st_.page_table, step + t * 4,
+                                      kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st_.host);
+                else
+                    kv_append_step(st_.k_pool, st_.v_pool, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
+                                   vcur_ + t * NKV * HD, s, cs, &st_.host);
+            }
+        g_mp.stamp(4, cs);
+    } catch (const std::exception& e) {
+        err = std::string("mtp: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
+// The qwen4exp GGUF sources' rest (record_rest's qwen4 branch): attention over the draft's own K/V, the
+// FFN hyper-connection, the MoE (the file's own experts as their native blobs), the shared expert, the
+// final mixer and the main model's head.  T == 1, as the legacy full layer runs one row at a time.
+bool MtpDrafter::qwen4_record_rest(int step_row, cudaStream_t cs, std::string& err) {
+    using namespace strata::kernels;
+    if (!decode_ready(err)) return false;   // this is the experts' only reader
+    const ModelGeometry& g = *g_;
+    SessionState& ss = *ss_;
+    const int T = 1;
+    const int64_t N = g.n_embd, HC = g.hc, K = ss.k, NH = g.n_head, HD = g.head_dim;
+    const QsaShapes s = shapes_of(g);
+    const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
+    const int32_t* step = step_ + step_row * 4;
+    const int32_t* pos = pos_ + step_row * NH;
+    int ty = -1;
+    try {
+        // ---- dense attention over every cell the draft layer has seen (its own K/V; the block's indexer
+        // state is never read - mtp.hpp's contract).  xq_ holds the front's q8_1 image of mixed_ (the
+        // hyper-connection read's q8_mixed, or its own quantize)
+        const void* pq = gguf_w("attn_q.weight", ty);
+        if (pq == nullptr) { err = "mtp: attn_q.weight is missing"; return false; }
+        const int q_ty = ty;
+        native_mmvq(q_ty, pq, xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
+        const void* pqn = gguf_w("attn_q_norm.weight", ty);
+        if (pqn == nullptr || ty != 0) { err = "mtp: attn_q_norm.weight is missing or not f32"; return false; }
+        // the q rows out of the q|gate rows (the file's attn_q outputs [q ; gate] per head), the per-head
+        // RMS over the q half, then the rope
+        const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);
+        if (fuse_nr) {
+            native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), (const float*) pqn, qcur_, (int) (T * NH),
+                                     (int) HD, (int) s.n_rot, EPS, rope_scaling(), pos, cs);
+        } else {
+            if (cudaMemcpy2DAsync(qcur_, (size_t) HD * 4, qfull_, (size_t) HD * 2 * 4, (size_t) HD * 4,
+                                  (size_t) (T * NH), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                err = "mtp: q split failed";
+                return false;
+            }
+            norm_rope(qcur_, (const float*) pqn, (int) (T * NH), (int) HD, pos, cs);
+        }
+        if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);
+        g_mp.stamp(5, cs);
+        const QsaAttnPools pools = qsa_attn_pools(st_);
+        if (floor_on_ && m_floor_ != nullptr)   // KVA: the window (or every cell) from the first real draft cell on
+            window_ids_floor(const_cast<int32_t*>(step), T, window_ > 0 ? (int) window_ : 0x7fffffff, ident_, cap_, m_floor_, cs);
+        else if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
+        qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
+        if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
+        g_mp.stamp(6, cs);
+        // the gate is the SECOND half of each head's q block (the fixture's reading); then the o projection
+        native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
+        native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
+        const void* po = gguf_w("attn_output.weight", ty);
+        if (po == nullptr) { err = "mtp: attn_output.weight is missing"; return false; }
+        const int o_ty = ty;
+        native_mmvq(o_ty, po, xq_, bo_, (int) (NH * HD), (int) N, T, cs);
+        g_mp.stamp(7, cs);
+        // ---- the FFN hyper-connection (the attention write folded in: apply reads R_ + bo_prev *
+        // 2 sigmoid(inj_prev) - the fixture's hc_combine then hc_mix)
+        const bool qfuse_hc = mtp_qfuse_hc_on();
+        bool q8_mlp = false;
+        {
+            const void* pn = gguf_w("hc_ffn_norm.weight", ty);
+            if (pn == nullptr || ty != 0) { err = "mtp: hc_ffn_norm.weight is missing or not f32"; return false; }
+            FusedGrArgs fa[kFusedGrMaxT];
+            for (int t = 0; t < T; ++t) {
+                fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
+                fa[t].bo_prev = bo_ + t * N; fa[t].inj_prev = inj_ + t * HC;
+                fa[t].w_norm = (const float*) pn;
+                fa[t].w_down = (const uint16_t*) (hcq_ + 2 * hcq_off_[3]);
+                fa[t].w_up = (const uint16_t*) (hcq_ + 2 * hcq_off_[5]);
+                fa[t].w_inject = (const uint16_t*) (hcq_ + 2 * hcq_off_[4]);
+                fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
+                fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
+                if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
+            }
+            q8_mlp = fused_gr_read_multi(fa, T, xn_, cs);
+        }
+        g_mp.stamp(8, cs);
+        // ---- the MoE: the router over the file's ffn_gate_inp (bf16), softmax-top-K over ALL the experts
+        // (router_top10's contract, the fixture's topk_renorm), the experts as their native blobs, the
+        // shared expert, the combine, the residual write
+        bf16_gemv_fp32_mmvf(mixed_, (const uint16_t*) gateq_, logits_, (int) N, (int) g.n_expert, cs);
+        router_top10(logits_, 1, (int) g.n_expert, (int) K, ids_, w_, cs);
+        g_mp.stamp(9, cs);
+        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) ex_blob_bytes_, grp_ptr_,
+                           grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+        // the experts' q8_1 image of the FFN's mixed_: the hyper-connection read's, when it fused the
+        // quantize (q8_mixed), else its own
+        if (!q8_mlp) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
+        const NativeExpertLayout L = native_expert_layout(ex_gu_type_, ex_d_type_, g.n_embd, g.n_ff);
+        native_expert_grouped(L, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K,
+                              (int64_t) T * K, xq_, hit_scratch_, parts_, cs, 0);
+        g_mp.stamp(10, cs);
+        NativeSharedWeights nsw;
+        nsw.gate_data = gguf_w("ffn_gate_shexp.weight", nsw.gate_type);
+        nsw.up_data = gguf_w("ffn_up_shexp.weight", nsw.up_type);
+        nsw.down_data = gguf_w("ffn_down_shexp.weight", nsw.down_type);
+        if (nsw.gate_data == nullptr || nsw.up_data == nullptr || nsw.down_data == nullptr) {
+            err = "mtp: the shared expert's weights are missing";
+            return false;
+        }
+        nsw.q8_1 = she_q8_;
+        const bool need_bf16_x = !shared_expert_native_bf16_enabled();
+        if (need_bf16_x) f32_to_bf16_bulk(mixed_, x_bf16_, N, cs);
+        shared_expert_multi(T, mixed_, need_bf16_x ? (const uint16_t*) x_bf16_ : nullptr, nsw,
+                            (const uint16_t*) (gateq_ + 2 * (uint64_t) g.n_expert * g.n_embd), she_gate_, she_up_,
+                            she_g_, shared_, N, g.n_ff, cs, q8_mlp ? (const void*) xq_ : nullptr, 0);
+        g_mp.stamp(11, cs);
+        if (native_moe_combine_enabled())
+            native_moe_combine(parts_, w_, shared_, y_, N, K, cs);
+        else
+            moe_combine(parts_, w_, shared_, y_, N, K, cs);
+        gr_write_multi(R_, y_, inj2_, gs, R_, T, cs);
+        g_mp.stamp(12, cs);
+        // ---- the final mixer (nextn.hc_head_*, no inject: the fixture's head_mix) and the main model's head
+        const void* phn = gguf_w("nextn.hc_head_norm.weight", ty);
+        if (phn == nullptr || ty != 0) { err = "mtp: nextn.hc_head_norm.weight is missing or not f32"; return false; }
+        gr_read(R_, (const float*) phn, (const uint16_t*) (hcq_ + 2 * hcq_off_[6]),
+                (const uint16_t*) (hcq_ + 2 * hcq_off_[7]), nullptr, EPS, gs, own_gr_, sample_, dummy_inj_, cs);
+        g_mp.stamp(13, cs);
+        native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
+        const bool sub = dhead_ != nullptr;
+        const int64_t nv = sub ? n_dvocab_ : n_vocab_;
+        native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
+                    (int) nv, T, cs);
+        g_mp.stamp(14, cs);
+        if (!draft_tail(T, step_row, sub, nv, cs, err)) return false;
     } catch (const std::exception& e) {
         err = std::string("mtp: ") + e.what();
         return false;
