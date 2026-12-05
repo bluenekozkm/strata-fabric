@@ -174,6 +174,23 @@ def geometry_qwen4(md: dict, arch: str, ntokens: int | None) -> tuple[Geometry, 
     g, problems, p = Geometry(), [], arch + "."
     for key, field, required in QWEN4_KEYS:
         setattr(g, field, _int_key(md, p + key, required, getattr(g, field), problems))
+    # The trunk, and the MTP blocks the file carries (gguf_reader.hpp read_geometry): block_count counts every
+    # block; the blocks after the trunk are MTP drafter blocks (qwen4exp.nextn_predict_layers, the Qwen4-35B-A3B
+    # preview's blk.40), which the engine's trunk path does not run.  Optional, absent or 0 in every earlier
+    # file, so those read exactly as before.  kind() classifies layer >= n_layers as "mtp".
+    block_count = g.n_layers
+    mtp = md.get(p + "nextn_predict_layers")
+    if mtp is not None:
+        if not isinstance(mtp, int) or isinstance(mtp, bool):
+            problems.append(p + "nextn_predict_layers is not an integer")
+        elif mtp < 0 or mtp >= block_count:
+            problems.append("%snextn_predict_layers = %d is not smaller than block_count = %d" % (p, mtp, block_count))
+        else:
+            g.n_mtp_layers, g.n_layers = mtp, block_count - mtp
+            if g.n_layers <= 0 or g.n_layers % g.qsa_interval:
+                problems.append("%sblock_count = %d with nextn_predict_layers = %d is a trunk of %d layers, "
+                                "not a multiple of full_attention_interval = %d"
+                                % (p, block_count, mtp, g.n_layers, g.qsa_interval))
     vlen = _int_key(md, p + "attention.value_length", False, g.head_dim, problems)
     shexp = _int_key(md, p + "expert_shared_feed_forward_length", False, g.n_ff, problems)
     if problems:
@@ -206,14 +223,17 @@ def geometry_qwen4(md: dict, arch: str, ntokens: int | None) -> tuple[Geometry, 
         problems.append("%srope.dimension_count = %d is not an even slice of the head widths" % (p, g.n_rot))
     ratios = md.get(p + "attention.compress_ratios")
     if ratios is not None:
-        if not isinstance(ratios, list) or len(ratios) != g.n_layers:
-            problems.append("%sattention.compress_ratios must list one entry for each of the %d layers" % (p, g.n_layers))
+        # one entry per BLOCK: the trunk's, then one per MTP block, which is full attention
+        # (gguf_reader.hpp: "the Qwen4-35B-A3B preview carries compress_ratios[40] = 4 after 40 trunk layers")
+        if not isinstance(ratios, list) or len(ratios) != block_count:
+            problems.append("%sattention.compress_ratios must list one entry for each of the %d blocks" % (p, block_count))
         elif any(ratios):                       # an all-zero list is a converter's placeholder (#2396): treated as absent
             block = 0
             for l, r in enumerate(ratios):
-                if (r != 0) != g.is_qsa(l) or r < 0 or (block and r and r != block):
+                full = l >= g.n_layers or g.is_qsa(l)
+                if (r != 0) != full or r < 0 or (block and r and r != block):
                     problems.append("%sattention.compress_ratios[%d] = %d, but full_attention_interval = %d makes layer %d %s"
-                                    % (p, l, r, g.qsa_interval, l, "full attention" if g.is_qsa(l) else "linear attention"))
+                                    % (p, l, r, g.qsa_interval, l, "full attention" if full else "linear attention"))
                     break
                 if r:
                     block = r
@@ -305,6 +325,8 @@ def layer_tensors(g: Geometry, layer: int) -> list[tuple[str, list[int]]]:
          ("ffn_up_shexp.weight", [N, FS]), ("ffn_down_shexp.weight", [FS, N]), ("ffn_gate_exps.weight", [N, FF, NE]),
          ("ffn_up_exps.weight", [N, FF, NE]), ("ffn_down_exps.weight", [FF, N, NE])]
     if g.has_hc:
+        # SPLIT names, the pack's form (family_layout.hpp's note): a raw Qwen4-35B file fuses down+inject
+        # into hc_*_down_inject [hc_dim, hc_lr+hc], which iq_pack.py splits at pack time.
         H = g.hc_dim
         t += [("hc_attn_down.weight", [H, g.hc_lr]), ("hc_attn_up.weight", [g.hc_lr, H]), ("hc_attn_inject.weight", [H, g.hc]),
               ("hc_attn_norm.weight", [H]), ("hc_ffn_down.weight", [H, g.hc_lr]), ("hc_ffn_up.weight", [g.hc_lr, H]),
@@ -320,12 +342,22 @@ def layer_tensors(g: Geometry, layer: int) -> list[tuple[str, list[int]]]:
         t += [("attn_q.weight", [N, 2 * g.n_head * g.head_dim]), ("attn_k.weight", [N, g.n_head_kv * g.head_dim]),
               ("attn_v.weight", [N, g.n_head_kv * g.head_dim]), ("attn_output.weight", [g.n_head * g.head_dim, N]),
               ("attn_q_norm.weight", [g.head_dim]), ("attn_k_norm.weight", [g.head_dim])]
-        if g.has_indexer and kind == "attention":
+        if g.has_indexer and kind != "gdn":
+            # the MTP block carries them too (Qwen4's blk.40 has indexer tensors; the draft attention
+            # runs dense over its own cells, mtp.hpp's contract, so the drafter never reads them)
             t += [("indexer.q_proj.weight", [N, g.idx_q_heads * g.idx_key_dim]), ("indexer.k_proj.weight", [N, g.idx_key_dim]),
                   ("indexer.q_norm.weight", [g.idx_key_dim]), ("indexer.k_norm.weight", [g.idx_key_dim])]
     if kind == "mtp":
-        t += [("nextn.eh_proj.weight", [2 * N, N]), ("nextn.enorm.weight", [N]), ("nextn.hnorm.weight", [N]),
-              ("nextn.shared_head_norm.weight", [N])]
+        if g.has_hc:
+            # Qwen4-35B-A3B's blk.40: hnorm is per stream [hc_dim] like the mixer norms, and the output
+            # is an hc_head mixer of its own - there is no shared_head_norm
+            H = g.hc_dim
+            t += [("nextn.eh_proj.weight", [2 * N, N]), ("nextn.enorm.weight", [N]), ("nextn.hnorm.weight", [H]),
+                  ("nextn.hc_head_norm.weight", [H]), ("nextn.hc_head_down.weight", [H, g.hc_lr]),
+                  ("nextn.hc_head_up.weight", [g.hc_lr, H])]
+        else:
+            t += [("nextn.eh_proj.weight", [2 * N, N]), ("nextn.enorm.weight", [N]), ("nextn.hnorm.weight", [N]),
+                  ("nextn.shared_head_norm.weight", [N])]
     return t
 
 

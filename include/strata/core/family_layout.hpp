@@ -9,7 +9,12 @@
 //   * compiled_geometry_mismatch: the first field where a geometry differs from the shapes this engine's kernels
 //     are built for (the expert count and top-k are run-time values and are not compared).
 //   * layer_tensors / global_tensors: the layout tables.  Names are GGUF names (blk.N.<suffix>), shapes are in
-//     GGUF order (dim 0 contiguous), as tools/gguf_reader.py prints them.
+//     GGUF order (dim 0 contiguous), as tools/gguf_reader.py prints them.  The tables carry the SPLIT form of the
+//     pairs older qwen4exp files store apart (hc_*_down / hc_*_inject, attn_qkv / attn_gate, ssm_beta / ssm_alpha -
+//     the form the pack carries, and what layout.cpp checks); Unsloth's Qwen4-35B-A3B files fuse each pair into one
+//     row-major tensor (hc_*_down_inject, attn_qkv_gate, ssm_beta_alpha) and tools/iq_pack.py splits them at pack
+//     time, so check_gguf_layout over a raw Qwen4-35B file reports those fused names as missing - its MTP block is
+//     checked where it is loaded, tensor by tensor.
 //   * check_gguf_layout: every table entry present with its shape, inside its file, of a type with a known block
 //     size; and, for a family whose table is complete (qwen35moe), no blk.* tensor the table does not name.
 #pragma once
@@ -169,7 +174,9 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
     add("ffn_up_exps.weight", {N, FF, NE});
     add("ffn_down_exps.weight", {FF, N, NE});
     if (g.has_hyper_connections()) {
-        // gated residual (Flash-Next): `gr_read` transposes, so the file's orientation is [hc_dim, hc_lr] / [hc_lr, hc_dim]
+        // gated residual (Flash-Next): `gr_read` transposes, so the file's orientation is [hc_dim, hc_lr] / [hc_lr, hc_dim].
+        // SPLIT names, the pack's form - a raw Qwen4-35B file fuses down+inject into hc_*_down_inject [hc_dim, hc_lr+hc]
+        // (the header's note); the MTP loader checks that block's fused names where it loads them.
         const int64_t H = g.hc_dim();
         add("hc_attn_down.weight", {H, g.hc_lr});
         add("hc_attn_up.weight", {g.hc_lr, H});
@@ -202,8 +209,10 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
         add("attn_output.weight", {g.n_head * g.head_dim, N});
         add("attn_q_norm.weight", {g.head_dim});
         add("attn_k_norm.weight", {g.head_dim});
-        if (g.has_indexer() && kind == LayerKind::Attention) {
-            // `q_proj` is the QUERY count, `k_proj` the KEY width (round 194: they are different numbers)
+        if (g.has_indexer() && kind != LayerKind::Gdn) {
+            // `q_proj` is the QUERY count, `k_proj` the KEY width (round 194: they are different numbers).
+            // The MTP block carries them too (Qwen4's blk.40 has indexer tensors; the draft attention runs
+            // dense over its own cells, mtp.hpp's contract, so the drafter never reads them).
             add("indexer.q_proj.weight", {N, g.idx_q_heads * g.idx_key_dim});
             add("indexer.k_proj.weight", {N, g.idx_key_dim});
             add("indexer.q_norm.weight", {g.idx_key_dim});
@@ -211,11 +220,24 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
         }
     }
     if (kind == LayerKind::Mtp) {
-        // the GGUF-native MTP block: eh_proj over concat(enorm(embedding), hnorm(hidden))
-        add("nextn.eh_proj.weight", {2 * N, N});
-        add("nextn.enorm.weight", {N});
-        add("nextn.hnorm.weight", {N});
-        add("nextn.shared_head_norm.weight", {N});
+        // the GGUF-native MTP block: eh_proj over concat(enorm(embedding), hnorm(hidden)) per stream.
+        if (g.has_hyper_connections()) {
+            // Qwen4-35B-A3B's blk.40 (qwen4exp, hc streams): hnorm is per stream, so its gamma is [hc_dim]
+            // like the mixer norms, and the output is an hc_head mixer of its own - there is no shared_head_norm.
+            const int64_t H = g.hc_dim();
+            add("nextn.eh_proj.weight", {2 * N, N});
+            add("nextn.enorm.weight", {N});
+            add("nextn.hnorm.weight", {H});
+            add("nextn.hc_head_norm.weight", {H});
+            add("nextn.hc_head_down.weight", {H, g.hc_lr});
+            add("nextn.hc_head_up.weight", {g.hc_lr, H});
+        } else {
+            // qwen35moe's MTP block: a plain pre-norm residual, one shared head norm
+            add("nextn.eh_proj.weight", {2 * N, N});
+            add("nextn.enorm.weight", {N});
+            add("nextn.hnorm.weight", {N});
+            add("nextn.shared_head_norm.weight", {N});
+        }
     }
     return t;
 }

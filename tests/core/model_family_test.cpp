@@ -52,9 +52,10 @@ struct Dims {
 // Qwen3.6-35B-A3B (unsloth/Qwen3.6-35B-A3B-MTP-GGUF, every quant) and Qwen3.8-Flash-Next, as their files say
 const Dims kQwen36 = {41, 2048, 16, 2, 256, 256, 8, 512, 512, 4, 128, 16, 32, 4096, 4, 1, 0, 0, 0, 0};
 const Dims kFlashNext = {48, 2560, 24, 2, 256, 512, 10, 640, 640, 4, 128, 16, 48, 6144, 4, 0, 4, 320, 4, 128};
-// tiny models of each family for the layout checks (every tensor F32, a few KB)
+// tiny models of each family for the layout checks (every tensor F32, a few KB).  kTinyFlash carries an MTP
+// block (block_count 5 = trunk 4 + 1), so the qwen4exp layout case exercises the hc Mtp table too.
 const Dims kTiny36 = {5, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 1, 0, 0, 0, 0};
-const Dims kTinyFlash = {8, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 0, 2, 8, 2, 8};
+const Dims kTinyFlash = {5, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 1, 2, 8, 2, 8};
 
 std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
     const std::string p = std::string(arch) + ".";
@@ -75,9 +76,9 @@ std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
                           fixture::u32(p + "ssm.time_step_rank", d.v_heads),
                           fixture::u32(p + "ssm.inner_size", d.inner),
                           fixture::u32(p + "full_attention_interval", d.interval)};
-    if (std::string(arch) == "qwen35moe") {
-        kv.push_back(fixture::u32(p + "nextn_predict_layers", d.nextn));
-    } else {
+    // both families can carry in-file MTP blocks (qwen4exp: Qwen4-35B-A3B's blk.40; 0 or absent: none)
+    kv.push_back(fixture::u32(p + "nextn_predict_layers", d.nextn));
+    if (std::string(arch) != "qwen35moe") {
         kv.push_back(fixture::u32(p + "hyper_connection.count", d.hc));
         kv.push_back(fixture::u32(p + "hyper_connection.low_rank", d.hc_lr));
         kv.push_back(fixture::u32(p + "attention.indexer.head_count", d.idx_heads));
@@ -119,7 +120,8 @@ std::string layout_error(const fs::path& dir, const char* arch, const Dims& d, u
         if (!geometry_of(meta, g, k, err)) return "geometry: " + err;
     } else {
         // the qwen4exp guard pins Flash-Next's own block count and widths, so the tiny model's geometry is set here
-        g.n_layers = (int64_t) d.block_count;
+        g.n_mtp_layers = (int64_t) d.nextn;
+        g.n_layers = (int64_t) d.block_count - g.n_mtp_layers;
         g.n_embd = (int64_t) d.embd;
         g.n_head = (int64_t) d.heads;
         g.n_head_kv = (int64_t) d.heads_kv;
@@ -263,7 +265,7 @@ int main(int argc, char** argv) {
         check(layout_error(d.path, "qwen35moe", kTiny36, 16, nullptr).empty(),
               "a complete qwen35moe file passes its layout (incl. the nextn MTP block)");
         const std::string ef = layout_error(d.path, "qwen4exp", kTinyFlash, 16, nullptr);
-        check(ef.empty(), "a complete qwen4exp file passes its layout (hyper-connections, indexer)" +
+        check(ef.empty(), "a complete qwen4exp file passes its layout (hyper-connections, indexer, the hc MTP block)" +
                               (ef.empty() ? std::string() : ": " + ef));
         std::string e = layout_error(d.path, "qwen35moe", kTiny36, 16, [](std::vector<Tensor>& ts) {
             for (auto& t : ts)
@@ -276,6 +278,12 @@ int main(int argc, char** argv) {
                 if (it->name == "blk.4.nextn.eh_proj.weight") { ts.erase(it); break; }
         });
         check(e == "missing blk.4.nextn.eh_proj.weight", "a missing MTP tensor is refused");
+        e = layout_error(d.path, "qwen4exp", kTinyFlash, 16, [](std::vector<Tensor>& ts) {
+            for (auto it = ts.begin(); it != ts.end(); ++it)
+                if (it->name == "blk.4.nextn.hc_head_norm.weight") { ts.erase(it); break; }
+        });
+        check(e == "missing blk.4.nextn.hc_head_norm.weight",
+              "qwen4exp: the MTP block's hc_head_norm is refused when missing (" + e + ")");
         e = layout_error(d.path, "qwen35moe", kTiny36, 16, [](std::vector<Tensor>& ts) {
             ts.push_back({"blk.0.hc_attn_norm.weight", {64}, F32, 99});
         });
