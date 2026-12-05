@@ -55,6 +55,12 @@ bool conversation_kv_part_sizes(const QsaState& state, const ModelGeometry& g, i
 bool conversation_session_read_limits(SessionReadLimits& limits, const SessionState& session, const ModelGeometry& g,
                                       const QsaState& draft, uint64_t max_tokens, uint64_t max_checkpoints,
                                       std::string& error);
+// The same with `draft == nullptr`: a run without --mtp has no draft K/V, so the limits hold the session's own
+// layers only and a file carrying a draft K/V part is refused as an excess K/V layer count (the same-kind
+// contract the validate/restore passes express with null).
+bool conversation_session_read_limits(SessionReadLimits& limits, const SessionState& session, const ModelGeometry& g,
+                                      const QsaState* draft, uint64_t max_tokens, uint64_t max_checkpoints,
+                                      std::string& error);
 
 struct ConversationStateSizes {
     size_t gdn = 0, ple = 0, tail = 0, dead = 0, block_pos = 0;
@@ -162,6 +168,11 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
 // only).  A layer split's later stages park this way; the draft ring is saved once, with the first stage's image.
 // An image is validated and restored with the same kind of call it was saved with (a K/V layer count mismatch is
 // rejected as invalid).
+// For `conversation_snapshot_sources` `draft == nullptr` writes no draft part: a run without --mtp has no draft
+// K/V to save, and its session files restore where no drafter is loaded (the same null the park path passes).
+bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
+                                   const ConversationView& view, const SessionState& session,
+                                   const ModelGeometry& g, const QsaState* draft, std::string& error);
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& session, const ModelGeometry& g,
                                  const QsaState* draft, size_t& bytes, std::string& error);
 bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const ConversationView& view,

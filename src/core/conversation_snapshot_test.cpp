@@ -338,6 +338,39 @@ void full_session(int fmt, int mode, int experts) {
     cuda_check(cudaMemcpy(spare.data(),main.state.idx_pooled,sizes.dead,cudaMemcpyDeviceToHost));
     check(spare==a.checkpoints[0].dead,"checkpoint rebuilds spare row over a later completed block");
     check(ss.ple_prev[0]==2 && ss.ple_prev[1]==3,"checkpoint PLE token window");
+    {
+        // no --mtp: the engine has no draft K/V - MtpDrafter::kv_state() is a default-constructed QsaState
+        // (max_cells == 0).  The session-file save writes the session's own layers only, and the file validates
+        // and restores where no drafter is loaded (the in-memory draft == nullptr contract, as the park path's).
+        QsaState uninitialised;   // what a no --mtp run's mtp.kv_state() returns
+        SavedConversation nd_meta;
+        std::vector<SessionKvSource> nd_sources;
+        check(!conversation_snapshot_sources(nd_meta,nd_sources,view,ss,g,uninitialised,err),
+              "the reference form still demands a real draft K/V");
+        check(conversation_snapshot_sources(nd_meta,nd_sources,view,ss,g,nullptr,err),
+              "session-file sources without a draft");
+        check(nd_meta.kv.empty() && nd_sources.size()==b.kv.size()-1,
+              "one source per owned main layer, no draft part");
+        const SessionFileIdentity id{3,4};
+        namespace fs=std::filesystem;
+        const fs::path dir=fs::temp_directory_path()/("strata-snap-nodraft-"+std::to_string(experts)+"-"+
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(dir);
+        const std::string p=(dir/"no-draft.bin").string();
+        size_t n=0;
+        check(session_file_write(p,nd_meta,nd_sources,id,n,err),"no-draft session write");
+        SavedConversation back;
+        size_t n2=0;
+        check(session_file_read(p,id,back,n2,err) && n2==n,"no-draft session read");
+        check(back.live.ids==view.ids && back.kv.size()==nd_sources.size(),"the file holds the layers only");
+        check(conversation_snapshot_validate(back,ss,g,nullptr,err),"validate a no-draft image");
+        check(!conversation_snapshot_validate(back,ss,g,draft.state,err),
+              "a no-draft image is refused where a draft is expected");
+        check(conversation_snapshot_restore(back,ss,g,nullptr,err)==ConversationRestore::restored,
+              "restore a no-draft image");
+        std::error_code ec;
+        fs::remove_all(dir,ec);
+    }
 }
 }
 

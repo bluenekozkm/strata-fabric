@@ -189,7 +189,7 @@ const ConversationCheckpoint* session_deepest_checkpoint(const std::vector<Conve
 struct SessionSaveLive {
     uint64_t state_bytes = 0;   // the live running state (gdn + ple + every owned QSA layer's tail, dead, block_pos)
     uint64_t tokens = 0, images = 0;
-    uint64_t kv_layers = 0;     // K/V sources (owned QSA layers + the draft)
+    uint64_t kv_layers = 0;     // K/V sources (owned QSA layers, plus the draft under --mtp)
 };
 // The peak, with saturating arithmetic: two copies of the deepest checkpoint (the list handed to the capture and the
 // one inside the captured image), the copied live state with its token and image lists, the K/V source directory,
