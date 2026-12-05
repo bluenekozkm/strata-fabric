@@ -6,6 +6,7 @@
 cd "$(dirname "$0")" || exit 1
 if [ -x .venv/bin/python ]; then
   echo "Quick speed check. For results other people can compare with (the standard benchmark, a few minutes), run: .venv/bin/python strata.py bench run"
+  echo "MTP / speculative-draft stats (drafts accepted, tokens per round) are printed with the results and written to the report."
   echo
   exec .venv/bin/python tools/strata_bench.py "$@"
 fi

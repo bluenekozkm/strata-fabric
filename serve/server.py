@@ -835,6 +835,24 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
 
     say("weights", "[strata] starting the engine: reading the model's weights ...")
     pos = offset
+
+    def note(line):
+        if "PLE on" in line or "expert arena:" in line or "experts via mmap" in line:   # #505: mapped
+            say("arena", f"[strata] {loading}\n"
+                         "         YOUR PC CAN BE SLOW OR STOP RESPONDING FOR 1-3 MINUTES NOW - this is normal.\n"
+                         "         Please wait and don't close this window"
+                         + "; the server says when it is ready.")
+        elif " loaded " in line and "GiB at" in line:
+            say("loaded", "[strata] experts loaded: " + line.split(" loaded ", 1)[1].strip() +
+                f" ({time.time() - t0:.0f} s so far)")
+        elif "expert cache " in line and " slots, " in line and "auto" not in line:
+            n = line.split("expert cache ", 1)[1].split(";")[0].replace(" slots,", " experts,").strip()
+            say("cache", f"[strata] filling the GPU's expert cache ({n}) ...")
+        elif "draft layer loaded" in line:
+            say("mtp", "[strata] MTP drafter ready: " + line.split("strata mtp: ", 1)[-1].strip())
+        elif "session is up" in line:
+            say("up", "[strata] almost ready ...")
+
     while not done.wait(0.5):
         try:
             with open(log_path, "rb") as f:
@@ -846,22 +864,24 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             cut = chunk.rfind(b"\n") + 1
             pos += cut
             for line in chunk[:cut].decode("utf-8", "replace").splitlines():
-                if "PLE on" in line or "expert arena:" in line or "experts via mmap" in line:   # #505: mapped
-                    say("arena", f"[strata] {loading}\n"
-                                 "         YOUR PC CAN BE SLOW OR STOP RESPONDING FOR 1-3 MINUTES NOW - this is normal.\n"
-                                 "         Please wait and don't close this window"
-                                 + "; the server says when it is ready.")
-                elif " loaded " in line and "GiB at" in line:
-                    say("loaded", "[strata] experts loaded: " + line.split(" loaded ", 1)[1].strip() +
-                        f" ({time.time() - t0:.0f} s so far)")
-                elif "expert cache " in line and " slots, " in line and "auto" not in line:
-                    n = line.split("expert cache ", 1)[1].split(";")[0].replace(" slots,", " experts,").strip()
-                    say("cache", f"[strata] filling the GPU's expert cache ({n}) ...")
-                elif "session is up" in line:
-                    say("up", "[strata] almost ready ...")
+                note(line)
         if time.time() - last > heartbeat:
             last = time.time()
             print(f"[strata] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
+    # one last drain: the chunk that carried READY can carry the engine's last lines as well
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(pos)
+            tail = f.read()
+    except OSError:
+        tail = b""
+    if tail.count(b"\n"):
+        for line in tail[:tail.rfind(b"\n") + 1].decode("utf-8", "replace").splitlines():
+            note(line)
+    if "--mtp" not in args:
+        say("nomtp", "[strata] MTP drafting: off (no --mtp) - drafts, if any, come from the suffix / prompt-lookup drafter")
+    elif "mtp" not in said:
+        say("mtpwarn", "[strata] WARNING: --mtp is set but the engine never reported its draft layer loading")
 
 
 class ConvCacheLog:
@@ -7091,6 +7111,9 @@ class Service:
                                 rate_txt += f", prefill {prefill:.1f} tok/s"
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
                                   f"({finish}, cancel={cancel.is_set()}){hit_msg}{warm_msg}", flush=True)
+                            mtp_line = draft_summary_line(self.engine, last, n)
+                            if mtp_line:
+                                print(f"[strata] {mtp_line}", flush=True)
                             if finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
@@ -7215,6 +7238,27 @@ def answer_speed(last: dict, generated: int, wall_s: float | None = None) -> flo
     if generated and wall_s is not None and wall_s >= RATE_MIN_SPAN_S:
         return round(generated / wall_s, 1)
     return None
+
+
+def draft_summary_line(engine, last: dict, generated: int) -> str | None:
+    """One clear line for a finished request's speculative drafts, from the engine's DONE counters
+    (drafts_offered / drafts_accepted, #457).  The counters cover every drafter's proposals; the label
+    names the drafter the engine was started with (--mtp -> MTP, otherwise the suffix / lookup drafters).
+    None when nothing was drafted and no MTP drafter was asked for - a server without --mtp has nothing
+    to say.  Every decode round emits its accepted drafts plus one bonus token, so the rounds are
+    generated - accepted and the tokens per round are generated / rounds."""
+    off = last.get("drafts_offered") or 0
+    acc = last.get("drafts_accepted") or 0
+    args = (getattr(engine, "spawn", None) or (None, []))[1] or []
+    mtp = "--mtp" in args
+    word = "MTP" if mtp else "spec"
+    if not off:
+        return (f"{word}: 0 drafts offered for this request - the drafter is idle; check that it loaded"
+                if mtp else None)
+    gen = generated or last.get("generated") or 0
+    rounds = gen - acc
+    per = f", {gen / rounds:.2f} tokens per round" if rounds >= 1 else ""
+    return f"{word}: {acc} of {off} drafts accepted ({100.0 * acc / off:.1f}%){per}"
 
 
 def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | None:

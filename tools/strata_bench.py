@@ -452,6 +452,42 @@ def summary_metrics(out: dict) -> dict:
     c = out["clients"]
     if c:
         m[f"{c['clients']} clients total tok/s"] = c.get("total_tps")
+    accs = [100.0 * r["drafts_accepted"] / r["drafts_offered"] for r in request_rows(out)
+            if (r.get("drafts_offered") or 0) > 0]
+    if accs:
+        m["MTP accept %"] = stat(accs)
+    return m
+
+
+def request_rows(out: dict) -> list[dict]:
+    """Every measured request of the suite that returned a token, with its drafts (draft_n /
+    draft_n_accepted in the timings; None when the engine did not report them)."""
+    rows = []
+    ch = out.get("chat") or {}
+    rows += [r for r in ch.get("requests") or [] if r.get("ok")]
+    for v in (out.get("prompts") or {}).values():
+        rows += [r for r in v.get("requests") or [] if r.get("ok")]
+    for s in (out.get("agent") or {}).get("sessions") or []:
+        rows += [r for r in s if r.get("ok")]
+    return rows
+
+
+def mtp_summary(out: dict) -> dict | None:
+    """The suite's speculative-draft numbers, summed over the measured requests.  None when the suite
+    collected no request at all; offered == 0 then means no request drafted (the drafter off or idle).
+    rounds = generated - accepted: every decode round emits its accepted drafts plus one bonus token."""
+    rows = request_rows(out)
+    if not rows:
+        return None
+    off = sum(r.get("drafts_offered") or 0 for r in rows)
+    acc = sum(r.get("drafts_accepted") or 0 for r in rows)
+    gen = sum(r.get("generated_tokens") or 0 for r in rows)
+    m = {"offered": off, "accepted": acc, "requests": len(rows),
+         "active_requests": sum(1 for r in rows if (r.get("drafts_offered") or 0) > 0)}
+    if off:
+        rounds = gen - acc
+        m["accept_pct"] = 100.0 * acc / off
+        m["tok_per_round"] = gen / rounds if rounds >= 1 else None
     return m
 
 
@@ -961,6 +997,15 @@ def render_readme(res: dict) -> str:
           "## Results", ""]
     L += results_table(out)
     L += ["", "Ranges are the lowest and highest of the runs; `Runs` counts requests that returned a token."]
+    ms = mtp_summary(out)
+    if ms and ms["offered"]:
+        L += ["", "### Speculative decoding (MTP)", "",
+              f"Drafts accepted: {ms['accepted']} of {ms['offered']} ({ms['accept_pct']:.1f}%); "
+              f"{ms['tok_per_round']:.2f} tokens per round; {ms['active_requests']} of {ms['requests']} "
+              f"measured requests drafted."]
+    elif ms:
+        L += ["", "### Speculative decoding", "",
+              "No request offered a draft (the drafter was off or idle)."]
     ag = out["agent"]
     if ag and ag.get("sessions"):
         L += ["", "### Agent session (conversation cache)", "",
@@ -1138,6 +1183,15 @@ def main(argv=None) -> int:
         d = write_results(res, parent, red, log_excerpt(log_path) if log_path else [])
         say("\nResults (median, range over the runs):")
         say(red(short_table(res)))
+        ms = mtp_summary(out)
+        if ms:
+            word = "MTP" if "--mtp" in ((cfg or {}).get("args") or []) else "Speculative drafts"
+            if ms["offered"]:
+                say(f"{word}: {ms['accepted']} of {ms['offered']} drafts accepted ({ms['accept_pct']:.1f}%), "
+                    f"{ms['tok_per_round']:.2f} tokens per round, {ms['active_requests']} of {ms['requests']} "
+                    f"requests drafted")
+            else:
+                say(f"{word}: no request offered a draft - the drafter is off or idle (check --mtp)")
         if out["failures"] or out["skipped"]:
             say(f"  ({len(out['failures'])} failed request(s), {len(out['skipped'])} skipped test(s): see the report)")
         if a.compare:
