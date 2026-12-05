@@ -13509,7 +13509,12 @@ int main(int argc, char** argv) {
                 in.embedding = o.embd_gguf;
                 in.ple = o.ple_gguf;
                 in.pack = o.pack;
-                in.mtp = o.mtp.empty() ? std::string() : o.mtp + "/dense.bin";
+                // what the drafter actually loads, by source kind: the rt/ directory's dense.bin, the
+                // standalone GGUF itself, or nothing extra for auto - its MTP block is read from the
+                // native shards above, which are sampled already
+                in.mtp = o.mtp.empty() ? std::string()
+                        : (mtp_src.rt_dir() ? o.mtp + "/dense.bin"
+                           : (mtp_src.kind == MtpSource::GGUF_FILE ? o.mtp : std::string()));
                 if (srcp != nullptr) in.experts = srcp->model_inputs();
                 std::vector<strata::core::SessionModelFile> files = strata::core::session_model_inputs(in);
                 // the pack's other files the loader reads (weights.cpp, expert_layout.cpp)
@@ -13519,7 +13524,7 @@ int main(int argc, char** argv) {
                         files.push_back({std::string("pack ") + n, o.pack + "/" + n, true});
                     if (srcp == nullptr) files.push_back({"pack experts.bin", o.pack + "/experts.bin", true});
                 }
-                if (!o.mtp.empty()) {
+                if (mtp_src.rt_dir() && !o.mtp.empty()) {   // the rt/ directory's own files; auto and a GGUF source load none of them
                     for (const char* n : {"dense.txt", "experts.bin"}) files.push_back({std::string("mtp ") + n, o.mtp + "/" + n});
                     files.push_back({"mtp draft_vocab.bin", o.mtp + "/draft_vocab.bin", true});
                 }
