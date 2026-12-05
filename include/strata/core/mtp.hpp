@@ -22,6 +22,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
+#include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
@@ -47,6 +48,13 @@ public:
     /// Call before the VRAM expert tier is sized: this takes ~0.9 GB.
     bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
               int64_t window = 32768, const MtpDrafter* shared = nullptr);
+    /// The qwen4exp GGUF sources (--mtp FILE | auto): the MTP block's weights come from the model's own GGUF -
+    /// the dense projections in the file's quantization (Q4_K etc., read by the native MMVQ as-is), the routed
+    /// experts in their native [gate | up | down] layout - and everything after the weights (the K/V state, the
+    /// buffers) is load()'s.  `shards` are the model's shards (the metadata shard first); `block` is the MTP
+    /// block's index (its tensors are blk.<block>.*).  One card, one request: no shared drafter.
+    bool load_gguf(const std::vector<std::string>& shards, int64_t block, const ModelGeometry& g, SessionState& ss,
+                   int max_t, std::string& err, int64_t window = 32768);
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
     /// STRATA_ROUTE_RESIDENT_MTP=1 (EXPERIMENTAL, opt-in, changes the output): the draft layer's router is biased like
@@ -264,6 +272,17 @@ private:
     const float* f32(const char* name) const;
     const uint16_t* bf16(const char* name) const;
     const void* q8(const char* name) const;
+    /// A projection in the file's own quantization (the GGUF sources): its bytes and the ggml type; nullptr
+    /// when the name is not a quantized tensor of this drafter.
+    const void* quant_w(const char* name, int& type) const;
+    /// The weights load of load() (the rt/ directory): the dense blob, the expert blob, the required-tensor
+    /// check and the STRATA_MTP_Q8_SM60 packing.  A shared drafter's store was borrowed before the call.
+    bool load_weights_rt(const std::string& rt_dir, const ModelGeometry& g, std::string& err, const MtpDrafter* shared);
+    /// The weights load of load_gguf() (the GGUF sources): see load_gguf.
+    bool load_weights_gguf(const std::vector<std::string>& shards, int64_t block, const ModelGeometry& g, std::string& err);
+    /// Everything after the weights, shared by load() and load_gguf(): the layer's K/V state and its buffers.
+    bool setup_state(const ModelGeometry& g, SessionState& ss, int64_t window, double files_s, const MtpDrafter* shared,
+                     std::string& err);
 
     const ModelGeometry* g_ = nullptr;
     SessionState* ss_ = nullptr;
@@ -310,10 +329,16 @@ private:
     cudaEvent_t sh_fork_ = nullptr, sh_join_ = nullptr;
     cudaGraphExec_t round_exec_[9] = {};
 
-    struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
+    struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; int type = -1; };   ///< type: the ggml type of a "quant" kind (the GGUF sources)
     std::vector<Tensor> tensors_;
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;
+    // the GGUF sources (load_gguf): the qwen4exp forward reads these weights (P3), and the routed experts'
+    // native layout replaces the rt/ directory's Q2_0 blob
+    bool qwen4_gguf_ = false;
+    int ex_gu_type_ = -1, ex_d_type_ = -1;   ///< the experts' gate/up and down ggml types (-1: the rt/ blob)
+    uint64_t ex_blob_bytes_ = 0;             ///< one expert's native blob (0: the rt/ blob's cpu::BLOB)
+    uint64_t expert_block_bytes() const { return ex_blob_bytes_ != 0 ? ex_blob_bytes_ : strata::kernels::cpu::BLOB; }
     // the prompt room: the experts' pinned host snapshot, its size, and whether a prompt has taken their contents
     // (the block itself stays where it is - see experts_lend)
     void* experts_host_ = nullptr;

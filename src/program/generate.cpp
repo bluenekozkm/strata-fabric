@@ -3636,6 +3636,7 @@ static std::string resolve_mtp_source(const Options& o, MtpSource& out) {
         if (!nextn) return "holds no nextn.* tensors (the MTP block's projections)";
         out.kind = MtpSource::GGUF_FILE;
         out.path = o.mtp;
+        out.shards = {o.mtp};
         out.block = block;
     } catch (const std::exception& e) {
         return std::string("cannot open the file: ") + e.what();
@@ -7948,10 +7949,10 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: --mtp %s: a GGUF MTP source runs on one card and one request at a time (no layer split)\n", o.mtp.c_str());
                     return 2;
                 }
-                std::fprintf(stderr, "strata generate: --mtp %s: the GGUF MTP source is not wired yet (P2 loads it, P3 runs it)\n", o.mtp.c_str());
-                return 1;
+                if (!mtp.load_gguf(mtp_src.shards, mtp_src.block, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str()); return 1; }
+            } else {
+                if (!mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str()); return 1; }
             }
-            if (!mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str()); return 1; }
         }
         if (!o.mtp.empty()) mtp.set_ple_session(&ss);
 #if defined(STRATA_HAVE_DFLASH2)

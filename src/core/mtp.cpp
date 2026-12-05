@@ -7,6 +7,7 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/progress.hpp"
 
+#include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/platform/memory.hpp"
@@ -18,6 +19,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q4s.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_qsa.hpp"
@@ -37,6 +39,10 @@
 
 #include <algorithm>
 #include <atomic>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -163,6 +169,32 @@ bool read_file(const std::string& path, std::vector<uint8_t>& out) {
 #endif
     out.resize((size_t) n);
     return n == 0 || std::fread(out.data(), 1, (size_t) n, f) == (size_t) n;
+}
+
+// A GGUF payload by pread, into `dst` (the GGUF sources' loader reads them this way): the reader's mmap is a
+// page-fault storm under the engine's own page-locked memory (the resident expert copy and the pinned KV take
+// what the file cache would keep, and the faults reclaim and re-read at a few MiB/s - measured on the RX 9070
+// XT host, 432 MiB of MTP experts in 147-365 s while a plain dd of the same range runs at 3.7 GB/s).  pread
+// keeps the kernel's read-ahead and touches no user page; Windows has no pread here, so it keeps the mmap.
+bool pread_all(const std::string& path, uint64_t off, void* dst, size_t bytes, std::string& err) {
+#if defined(_WIN32)
+    (void) path; (void) off; (void) dst; (void) bytes; (void) err;
+    return false;
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) { err = "cannot open " + path; return false; }
+    struct Closer {
+        int fd;
+        ~Closer() { ::close(fd); }
+    } closer{fd};
+    size_t done = 0;
+    while (done < bytes) {
+        const ssize_t n = ::pread(fd, (uint8_t*) dst + done, bytes - done, (off_t) (off + done));
+        if (n <= 0) { err = "reading " + path + " failed"; return false; }
+        done += (size_t) n;
+    }
+    return true;
+#endif
 }
 
 }  // namespace
@@ -322,6 +354,14 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // Loader fix (0.1.15+loaderfix.2): the two reads below are the whole “drafter files” cost; reporting
     // them apart from the rest of the stage is what makes the next regression visible.
     const auto t_files = std::chrono::steady_clock::now();
+    if (!load_weights_rt(rt_dir, g, err, shared)) return false;
+    return setup_state(g, ss, window, ms_since(t_files), shared, err);
+}
+
+// load()'s weights half: the rt/ directory's index, dense blob and expert blob, the required-tensor check and
+// the STRATA_MTP_Q8_SM60 packing.  A shared drafter's store was borrowed in load() before the call.
+bool MtpDrafter::load_weights_rt(const std::string& rt_dir, const ModelGeometry& g, std::string& err,
+                                 const MtpDrafter* shared) {
     // ---- the index and the dense weights
     if (shared == nullptr) {
         std::ifstream idx(rt_dir + "/dense.txt");
@@ -398,14 +438,19 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                                  "MiB more VRAM)\n", packed, sizeof(required) / sizeof(required[0]),
                          (double) packed_bytes / 1048576.0);
     }
+    return true;
+}
 
+// Everything after the weights, shared by load() and load_gguf(): the layer's K/V state and its buffers.
+bool MtpDrafter::setup_state(const ModelGeometry& g, SessionState& ss, int64_t window, double files_s,
+                             const MtpDrafter* shared, std::string& err) {
     // ---- the layer's own K/V (dense attention: no indexer state is read)
     const strata::kernels::QsaShapes s = shapes_of(g);
     const int64_t max_cells = ss.qsa_states[ss.qsa_primary()].max_cells;
     // KV streaming: the drafter only reads its last `window` cells, so with streaming on its K/V is a ring of the
     // window (plus the cells a round writes ahead of its queries) over a host copy, refilled on a resume. The host copy
     // is pinned after the expert arena has pinned what it could: if it does not fit, the K/V stays whole in VRAM.
-    int64_t ring = (window > 0 && window < max_cells) ? window + 4 * (int64_t) max_t + 64 : 0;
+    int64_t ring = (window > 0 && window < max_cells) ? window + 4 * (int64_t) max_t_ + 64 : 0;
     // K8V4 never applies to the drafter: its own attention paths (below, and verify.cpp) handle whole formats
     // only, whatever ring shape it takes (0, a window, or the -1 fully-resident fallback).
     const bool kv_hybrid_was = qsa_kv_hybrid();
@@ -436,7 +481,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     if (floor_on_ && !mapped(64, (void**) &h_floor_, (void**) &m_floor_)) { err = "mtp: the window floor does not fit"; return false; }
     cap_ = (((window_ > 0 ? window_ : max_cells) + 63) / 64) * 64;
     attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
-    const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
+    const uint64_t T = (uint64_t) max_t_, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t R2 = 2 * T;   // step/pos rows: T catch-up rows + up to T-2 chain steps
     bool ok = mapped(T * 4 + 64, (void**) &h_tok_, (void**) &m_tok_) &&
@@ -554,18 +599,211 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         }
     }
 #endif
-    const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
     if (shared != nullptr) {
         std::fprintf(stderr, "strata mtp: shared draft weights, %.0f MiB of private state and buffers\n",
                      (double) vram_ / 1048576.0);
     } else {
+        const uint64_t exp_b = (uint64_t) g.n_expert * expert_block_bytes();
         std::fprintf(stderr, "strata mtp: draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)\n",
-                     (double) vram_ / 1048576.0, (double) g.n_expert * strata::kernels::cpu::BLOB / 1048576.0,
+                     (double) vram_ / 1048576.0, (double) exp_b / 1048576.0,
                      (double) tensors_.back().off / 1048576.0, files_s,
-                     files_s > 0 ? ((double) g.n_expert * strata::kernels::cpu::BLOB + (double) tensors_.back().off) /
-                                       1048576.0 / files_s : 0.0);
+                     files_s > 0 ? ((double) exp_b + (double) tensors_.back().off) / 1048576.0 / files_s : 0.0);
     }
     return true;
+}
+
+const void* MtpDrafter::quant_w(const char* name, int& type) const {
+    for (const auto& t : tensors_)
+        if (t.name == name && t.kind == "quant") {
+            type = t.type;
+            return dense_ + t.off;
+        }
+    return nullptr;
+}
+
+namespace {
+// The qwen4exp MTP block's dense tensors (the blk.<block>. prefix stripped), in the order the forward reads
+// them; the file's own quantization is kept (Q4_K etc. - the native MMVQ takes them as they are).  The
+// indexer.* tensors are not here: the draft layer's attention is dense (mtp.hpp), so the block's indexer
+// state is never read.  The three ffn_*_exps tensors are the routed experts and load separately.
+const char* const kQwen4Dense[] = {
+    "nextn.eh_proj.weight", "nextn.enorm.weight", "nextn.hnorm.weight",
+    "nextn.hc_head_norm.weight", "nextn.hc_head_down.weight", "nextn.hc_head_up.weight",
+    "hc_attn_norm.weight", "hc_attn_down_inject.weight", "hc_attn_up.weight",
+    "hc_ffn_norm.weight", "hc_ffn_down_inject.weight", "hc_ffn_up.weight",
+    "attn_q.weight", "attn_q_norm.weight", "attn_k.weight", "attn_k_norm.weight",
+    "attn_v.weight", "attn_output.weight",
+    "ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight",
+    "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight",
+};
+}  // namespace
+
+// load_gguf()'s weights half: the MTP block's dense tensors in the file's own quantization (one device
+// blob, 256-byte steps so the f32 accessors stay aligned), and the routed experts as one native
+// [gate | up | down] blob each - the GGUF's own blocks, no repack (the grouped expert kernels read them).
+bool MtpDrafter::load_weights_gguf(const std::vector<std::string>& shards, int64_t block, const ModelGeometry& g,
+                                   std::string& err) {
+    std::unique_ptr<strata::GgufModel> gm;
+    try {
+        gm = std::make_unique<strata::GgufModel>(shards);
+    } catch (const std::exception& e) {
+        err = std::string("mtp: cannot read the GGUF MTP source: ") + e.what();
+        return false;
+    }
+    if (strata::model_family(gm->meta()) != strata::ModelFamily::Qwen4Exp) {
+        err = "mtp: the GGUF MTP source is not a qwen4exp model";
+        return false;
+    }
+    const std::string pre = "blk." + std::to_string(block) + ".";
+    // ---- the dense tensors
+    uint64_t total = 0;
+    struct Plan { std::string name; const strata::TensorInfo* t; size_t shard; uint64_t bytes; };
+    std::vector<Plan> plan;
+    for (const char* sfx : kQwen4Dense) {
+        size_t sh = 0;
+        const strata::TensorInfo* t = gm->find(pre + sfx, &sh);
+        if (t == nullptr) { err = "mtp: " + pre + sfx + " is missing"; return false; }
+        const uint64_t bytes = strata::tensor_payload_bytes(*t);
+        if (bytes == 0 || !gm->in_bounds(*t, sh)) { err = "mtp: " + pre + sfx + " has no known size inside its shard"; return false; }
+        plan.push_back({std::string(sfx), t, sh, bytes});
+        total += (bytes + 255) & ~255ull;
+    }
+    if (cudaMalloc((void**) &dense_, total) != cudaSuccess) {
+        size_t free_bytes = 0, total_bytes = 0;
+        const cudaError_t info = cudaMemGetInfo(&free_bytes, &total_bytes);
+        err = "mtp: the MTP block's dense weights allocation failed (" + std::string(cudaGetErrorString(cudaGetLastError())) +
+              "), requested " + std::to_string(total >> 20) + " MiB, free " +
+              (info == cudaSuccess ? std::to_string(free_bytes >> 20) + " MiB" : "unknown");
+        return false;
+    }
+    // The reader's mmap is a page-fault storm under the engine's page-locked memory (pread_all's note): a
+    // staging buffer + pread reads the same bytes through the kernel's read-ahead.  Windows keeps the mmap.
+    auto read_payload = [&](const strata::TensorInfo& t, size_t sh, void* dst, size_t bytes) -> bool {
+#if defined(_WIN32)
+        std::memcpy(dst, gm->shard(sh).tensor_data(t), bytes);
+        return true;
+#else
+        return pread_all(gm->shard(sh).path(), gm->shard(sh).data_start() + t.offset, dst, bytes, err);
+#endif
+    };
+    uint64_t off = 0;
+    uint64_t max_dense = 0;
+    for (const auto& p : plan) max_dense = (std::max)(max_dense, p.bytes);
+    std::vector<uint8_t> stage((size_t) max_dense);
+    const auto t_dense = Clock::now();
+    for (const auto& p : plan) {
+        Tensor t;
+        t.name = p.name;
+        t.type = (int) p.t->type;
+        t.kind = p.t->type == 0 ? "f32" : (p.t->type == 30 ? "bf16" : "quant");
+        // the GGUF's 2-D shape is [in, out] with `in` the contiguous dimension; a 1-D norm is one row
+        t.cols = (int64_t) (p.t->shape.empty() ? 0 : p.t->shape[0]);
+        t.rows = p.t->shape.size() > 1 ? (int64_t) p.t->shape[1] : 1;
+        t.off = off;
+        t.bytes = p.bytes;
+        tensors_.push_back(t);
+        if (!read_payload(*p.t, p.shard, stage.data(), p.bytes)) return false;
+        if (cudaMemcpy(dense_ + off, stage.data(), p.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "mtp: copying " + p.name + " to the GPU failed";
+            return false;
+        }
+        off += (p.bytes + 255) & ~255ull;
+    }
+    const double dense_s = ms_since(t_dense);
+    vram_ += total;
+    // ---- the routed experts: one native [gate | up | down] blob each, the GGUF's own blocks
+    size_t sg = 0, su = 0, sd = 0;
+    const strata::TensorInfo* tg = gm->find(pre + "ffn_gate_exps.weight", &sg);
+    const strata::TensorInfo* tu = gm->find(pre + "ffn_up_exps.weight", &su);
+    const strata::TensorInfo* td = gm->find(pre + "ffn_down_exps.weight", &sd);
+    if (tg == nullptr || tu == nullptr || td == nullptr) {
+        err = "mtp: the routed experts (" + pre + "ffn_gate_exps / ffn_up_exps / ffn_down_exps.weight) are missing";
+        return false;
+    }
+    for (const auto& tp : std::vector<std::pair<const strata::TensorInfo*, size_t>>{{tg, sg}, {tu, su}, {td, sd}})
+        if (strata::tensor_payload_bytes(*tp.first) == 0 || !gm->in_bounds(*tp.first, tp.second)) {
+            err = "mtp: " + tp.first->name + " has no known size inside its shard";
+            return false;
+        }
+    if (tg->type != tu->type) { err = "mtp: " + pre + "ffn_gate_exps / ffn_up_exps differ in type"; return false; }
+    // the GGUF's 3-D shapes are [in, out, experts] with `in` the contiguous dimension
+    auto is_exp = [&](const strata::TensorInfo& t, int64_t d0, int64_t d1) {
+        return t.shape.size() == 3 && (int64_t) t.shape[0] == d0 && (int64_t) t.shape[1] == d1 &&
+               (int64_t) t.shape[2] == g.n_expert;
+    };
+    if (!is_exp(*tg, g.n_embd, g.n_ff) || !is_exp(*tu, g.n_embd, g.n_ff) || !is_exp(*td, g.n_ff, g.n_embd)) {
+        err = "mtp: the routed experts' shapes do not match the geometry (" + std::to_string(g.n_embd) + " / " +
+              std::to_string(g.n_ff) + " / " + std::to_string(g.n_expert) + ")";
+        return false;
+    }
+    if (!strata::kernels::native_expert_supported((int) tg->type, (int) td->type, g.n_embd, g.n_ff)) {
+        err = "mtp: the experts are " + std::string(tg->type_name()) + " / " + td->type_name() +
+              ", which the native expert kernels do not take";
+        return false;
+    }
+    const strata::kernels::NativeExpertLayout L =
+        strata::kernels::native_expert_layout((int) tg->type, (int) td->type, g.n_embd, g.n_ff);
+    const uint64_t gsz = strata::tensor_payload_bytes(*tg), dsz = strata::tensor_payload_bytes(*td);
+    if (gsz % g.n_expert != 0 || dsz % g.n_expert != 0 ||
+        gsz / g.n_expert != (uint64_t) g.n_ff * L.gu_row || dsz / g.n_expert != (uint64_t) g.n_embd * L.d_row) {
+        err = "mtp: the routed experts' sizes do not match the native layout";
+        return false;
+    }
+    if (cudaMalloc((void**) &experts_, (size_t) (g.n_expert * L.bytes)) != cudaSuccess) {
+        err = "mtp: the routed experts do not fit in VRAM";
+        return false;
+    }
+    // One tensor at a time: the staging buffer is that tensor's payload (144 MiB each on this model), and
+    // the 256 device copies come from it - the buffer is released before the next tensor.
+    const auto t_exp = Clock::now();
+    for (int part = 0; part < 3; ++part) {
+        const strata::TensorInfo* t = part == 0 ? tg : (part == 1 ? tu : td);
+        const size_t sh = part == 0 ? sg : (part == 1 ? su : sd);
+        const uint64_t tsz = part == 2 ? dsz : gsz;
+        const size_t part_off = part == 0 ? 0 : (part == 1 ? L.up_off : L.down_off);
+        std::vector<uint8_t> stage((size_t) tsz);
+        if (!read_payload(*t, sh, stage.data(), (size_t) tsz)) return false;
+        const uint64_t psz = tsz / g.n_expert;
+        for (int64_t e = 0; e < g.n_expert; ++e) {
+            if (cudaMemcpy(experts_ + (uint64_t) e * L.bytes + part_off, stage.data() + (uint64_t) e * psz,
+                           (size_t) psz, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "mtp: copying the routed experts to the GPU failed";
+                return false;
+            }
+        }
+    }
+    const double exp_s = ms_since(t_exp);
+    ex_gu_type_ = (int) tg->type;
+    ex_d_type_ = (int) td->type;
+    ex_blob_bytes_ = L.bytes;
+    vram_ += g.n_expert * L.bytes;
+    std::fprintf(stderr, "strata mtp: the GGUF MTP block: %zu dense tensors (%.1f MiB), %lld experts as %s/%s (%.1f MiB); read in %.2f s (dense %.2f, experts %.2f)\n",
+                 plan.size(), (double) total / 1048576.0, (long long) g.n_expert, tg->type_name(), td->type_name(),
+                 (double) (g.n_expert * L.bytes) / 1048576.0, dense_s + exp_s, dense_s, exp_s);
+    return true;
+}
+
+// --mtp FILE | auto: the qwen4exp MTP block from the model's own GGUF (see the header).  One card, one
+// request: no shared drafter, and the forward that runs these weights is the next phase's.
+bool MtpDrafter::load_gguf(const std::vector<std::string>& shards, int64_t block, const ModelGeometry& g,
+                           SessionState& ss, int max_t, std::string& err, int64_t window) {
+#if defined(STRATA_GPU_METAL)
+    (void) shards; (void) block; (void) g; (void) ss; (void) max_t; (void) err; (void) window;
+    err = "mtp: a GGUF MTP source needs the CUDA/HIP engine";
+    return false;
+#else
+    if (shards.empty()) { err = "mtp: a GGUF MTP source needs at least one shard"; return false; }
+    cudaGetDevice(&device_);
+    g_ = &g;
+    ss_ = &ss;
+    if (ple_ss_ == nullptr) ple_ss_ = &ss;
+    max_t_ = max_t;
+    if (max_t < 1 || max_t > strata::kernels::kVerifyNarrowT) { err = "mtp: max_t out of range"; return false; }
+    const auto t_files = std::chrono::steady_clock::now();
+    if (!load_weights_gguf(shards, block, g, err)) return false;
+    qwen4_gguf_ = true;
+    return setup_state(g, ss, window, ms_since(t_files), nullptr, err);
+#endif
 }
 
 namespace {
@@ -605,7 +843,7 @@ void MtpDrafter::record_top2(int j) {
 // ---- the prompt room (see the header): the 512 experts leave the device while a prompt is read, and come back
 uint64_t MtpDrafter::experts_bytes() const {
     if (!owns_weights_ || g_ == nullptr || experts_ == nullptr) return 0;   // a shared drafter's experts are the owner's
-    return (uint64_t) g_->n_expert * strata::kernels::cpu::BLOB;
+    return (uint64_t) g_->n_expert * expert_block_bytes();
 }
 
 bool MtpDrafter::experts_lend(std::string& err) {
@@ -1053,6 +1291,10 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
 }
 
 bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err) {
+    if (qwen4_gguf_) {
+        err = "mtp: the qwen4exp GGUF MTP weights are loaded; the forward that runs them is not wired yet";
+        return false;
+    }
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
