@@ -1336,6 +1336,9 @@ void usage() {
                  "                       then release prompt buffers and reload it before decode\n"
                  "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
                  "                       when it pays (default 3; 0 = MTP only)\n"
+                 "  --mtp DIR|FILE|auto  the draft layer's source: DIR is the legacy runtime directory (tools/mtp_rt.py);\n"
+                 "                       FILE.gguf a standalone MTP GGUF (Qwen4); auto the model's own in-file MTP block\n"
+                 "                       from --native (Qwen4; one card, one request: no --batch / --layer-split)\n"
                  "  --mtp-max-t M        cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)\n"
                  "  --lookup-max-t N     prompt-lookup windows up to N (<= 16) tokens (default 12 on one GPU in the 8-row CUDA build, not Metal; 0 = off);\n"
                  "                       copy-heavy edits gain, each extra window size costs a graph (~20-35 MiB of VRAM)\n"
@@ -1347,8 +1350,9 @@ void usage() {
                  "  --lookup-chain K     opt-in: after the MTP's drafts, add up to K prompt-lookup drafts that continue\n"
                  "                       them (the window grows to at most 8; default 0 = off)\n"
                  "  --lookup-chain-min M  the shortest context match --lookup-chain extends on (default 3)\n"
-                 "  --mtp-hnorm pooled|stream  the draft layer's hidden-input norm: one RMS over all four streams\n"
-                 "                       (default) or one per stream (llama.cpp's MTP graph)\n"
+                 "  --mtp-hnorm pooled|stream  the draft layer's hidden-input norm (--mtp DIR): one RMS over all four\n"
+                 "                       streams (default) or one per stream (llama.cpp's MTP graph); a Qwen4 GGUF MTP\n"
+                 "                       source always norms per stream (its gamma is per stream)\n"
                  "  --mtp-q4 all|proj|head  opt-in: the draft layer's projections and/or draft head as 4-bit copies\n"
                  "  --mtp-draft-vocab FILE  opt-in: the draft head's token subset (default <mtp>/draft_vocab.bin)\n"
                  "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK (tools/dflash2_pack.py)\n"
@@ -3529,6 +3533,116 @@ static void exit_if_gpu_fatal(const std::string& err) {
     }
 }
 
+// ---- --mtp: the draft layer's source (the Qwen4 MTP work, phase P1) ------------------------------
+//
+// One flag, three sources:
+//   --mtp DIR        the legacy runtime directory (tools/mtp_rt.py), Flash-Next's Q2_0 pack: unchanged.
+//   --mtp FILE.gguf  a standalone MTP GGUF: one block's tensors (blk.N.*) and the nextn.* of it.
+//   --mtp auto       the model's own in-file MTP block (blk.N, N = block_count - nextn_predict_layers),
+//                    read from the --native shards; needs --native.
+//
+// resolve_mtp_source() turns the flag into an MtpSource and runs the gates that belong to the contract
+// itself (batch, --draft, --mtp-q4 / --mtp-draft-vocab, the family, the block).  The layer-split gate
+// waits for the load site, where the stages are known.  A GGUF source is one card and one request: the
+// batch slot drafters and DFlash2's fallback both read a DIR, so they refuse a GGUF source here.
+struct MtpSource {
+    enum Kind { NONE = 0, RT_DIR, GGUF_FILE, AUTO };
+    Kind kind = NONE;
+    std::string path;                  ///< RT_DIR: the directory; GGUF_FILE: the file
+    std::vector<std::string> shards;   ///< AUTO: the model's shards, the metadata shard first
+    int64_t block = -1;                ///< GGUF_FILE / AUTO: the MTP block's index (its tensors are blk.<block>.*)
+    bool empty() const { return kind == NONE; }
+    bool rt_dir() const { return kind == RT_DIR; }
+};
+
+static std::string resolve_mtp_source(const Options& o, MtpSource& out) {
+    out = MtpSource{};
+    if (o.mtp.empty()) return {};
+    const bool want_auto = o.mtp == "auto";
+    std::error_code ec;
+    const bool is_dir = !want_auto && std::filesystem::is_directory(o.mtp, ec) && !ec;
+    const bool is_file = !want_auto && !is_dir && std::filesystem::is_regular_file(o.mtp, ec) && !ec;
+    if (!want_auto && !is_dir && !is_file) return "no such directory or file";
+    if (is_dir) {   // the legacy rt/ directory: everything below stays as it was
+        out.kind = MtpSource::RT_DIR;
+        out.path = o.mtp;
+        return {};
+    }
+    // ---- a GGUF source: the gates that belong to it, then the file's own validation
+    if (o.batch > 0)
+        return "--batch is not wired for a GGUF MTP source yet (the batch slot drafters read a DIR)";
+    if (o.draft == "dflash2")
+        return "--draft dflash2 needs --mtp DIR (its draft vocabulary lives in DIR/draft_vocab.bin)";
+    if (!o.mtp_q4.empty())
+        return "--mtp-q4 is a --mtp DIR concept (the rt/ directory's Q4_0 copies)";
+    if (!o.mtp_draft_vocab.empty())
+        return "--mtp-draft-vocab is a --mtp DIR concept (DIR/draft_vocab.bin)";
+    if (want_auto) {
+        if (o.native_shards.empty())
+            return "auto needs --native FILE (the model's own MTP block is read from the model's shards)";
+        try {
+            const strata::GgufModel model(o.native_shards);
+            if (strata::model_family(model.meta()) != strata::ModelFamily::Qwen4Exp)
+                return "auto reads a Qwen4 (qwen4exp) model's MTP block, and this is not one";
+            const strata::MetaValue* nb = model.meta().get("qwen4exp.block_count");
+            const strata::MetaValue* nn = model.meta().get("qwen4exp.nextn_predict_layers");
+            if (!nb || !nb->is_num() || !nn || !nn->is_num())
+                return "auto needs qwen4exp.block_count and qwen4exp.nextn_predict_layers in the model's metadata";
+            if (nn->u != 1)
+                return "auto runs one in-file MTP block; this model declares qwen4exp.nextn_predict_layers = " +
+                       std::to_string(nn->u);
+            const int64_t block = (int64_t) nb->u - (int64_t) nn->u;
+            const std::string probe = "blk." + std::to_string(block) + ".nextn.eh_proj.weight";
+            if (model.find(probe) == nullptr)
+                return "the model's shards hold no " + probe + " (blk." + std::to_string(block) +
+                       " is not an MTP block)";
+            out.kind = MtpSource::AUTO;
+            out.shards = o.native_shards;
+            out.block = block;
+        } catch (const std::exception& e) {
+            return std::string("cannot read the model's shards: ") + e.what();
+        }
+        return {};
+    }
+    // ---- a standalone MTP GGUF: one block, no trunk, the nextn.* of that block
+    try {
+        const strata::GgufFile f(o.mtp);
+        if (const strata::MetaValue* sc = f.get("split.count"); sc && sc->u > 1)
+            return "is shard 1 of " + std::to_string(sc->u) +
+                   "; --mtp takes one file (a split model's MTP block: --mtp auto with --native)";
+        if (strata::model_family(f) != strata::ModelFamily::Qwen4Exp)
+            return "is not a qwen4exp model (general.architecture)";
+        int64_t block = -1;
+        bool nextn = false;
+        for (const strata::TensorInfo& t : f.tensors()) {
+            const std::string& n = t.name;
+            if (n.rfind("blk.", 0) == 0) {
+                const size_t dot = n.find('.', 4);
+                if (dot == std::string::npos) continue;
+                const std::string bs = n.substr(4, dot - 4);
+                bool numeric = !bs.empty();
+                for (char c : bs) numeric = numeric && c >= '0' && c <= '9';
+                if (!numeric) continue;
+                const int64_t b = std::atoll(bs.c_str());
+                if (b == 0) return "holds blk.0.*: a trunk block; an MTP GGUF holds the MTP block only";
+                if (block < 0) block = b;
+                else if (b != block)
+                    return "holds blocks blk." + std::to_string(block) + " and blk." + std::to_string(b) +
+                           "; an MTP GGUF holds one block";
+            }
+            if (n.find(".nextn.") != std::string::npos) nextn = true;
+        }
+        if (block < 0) return "holds no blk.N.* tensors";
+        if (!nextn) return "holds no nextn.* tensors (the MTP block's projections)";
+        out.kind = MtpSource::GGUF_FILE;
+        out.path = o.mtp;
+        out.block = block;
+    } catch (const std::exception& e) {
+        return std::string("cannot open the file: ") + e.what();
+    }
+    return {};
+}
+
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
 static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
 #else
@@ -4947,6 +5061,13 @@ int main(int argc, char** argv) {
 #endif
         // Plan v0.3 (24 Sep): the CPU experts stay on the VNNI kernel.  The llama.cpp-CPU-exact q8_0 contract
         // cost 27.0 vs 17.2 ms/token of pool time and G-C does not need it; `--cpu-oracle-q8-0` still selects it.
+    }
+    // --mtp: the draft layer's source (a DIR, a GGUF file, or auto) and the gates of its contract
+    MtpSource mtp_src;
+    const std::string mtp_err = resolve_mtp_source(o, mtp_src);
+    if (!mtp_err.empty()) {
+        std::fprintf(stderr, "strata generate: --mtp %s: %s\n", o.mtp.c_str(), mtp_err.c_str());
+        return 2;
     }
     if (o.logits_stride > 1 && (o.max_new != 1 || o.dump_logits.empty())) {
         std::fprintf(stderr, "strata generate: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");
@@ -7752,7 +7873,7 @@ int main(int argc, char** argv) {
     // and head are in.  DFlash2 (its pack, its ring and buffers, its draft head) is dropped by the same rule on that card; the single card keeps it as before (its own block decides).
     {
         const bool split_walk_drafter = multi_gpu && !stages.empty() && std::getenv("STRATA_SPILL_OFF") == nullptr;
-        if (!o.mtp.empty() && !use_df2 && (split_walk_drafter || (!multi_gpu && stages.empty())) && std::getenv("STRATA_MTP_KEEP") == nullptr && spill_discrete_gpu()) {
+        if (mtp_src.rt_dir() && !use_df2 && (split_walk_drafter || (!multi_gpu && stages.empty())) && std::getenv("STRATA_MTP_KEEP") == nullptr && spill_discrete_gpu()) {
             std::error_code fec1, fec2;
             const uint64_t layer_b = (uint64_t) std::filesystem::file_size(std::filesystem::path(o.mtp) / "dense.bin", fec1) +
                                      (uint64_t) std::filesystem::file_size(std::filesystem::path(o.mtp) / "experts.bin", fec2);
@@ -7819,7 +7940,19 @@ int main(int argc, char** argv) {
         // longer window up in parts)
         const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyNarrowT : std::min(o.spec, (int) strata::kernels::kVerifyNarrowT);
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
-        if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str()); return 1; }
+        if (!o.mtp.empty()) {
+            if (!mtp_src.rt_dir()) {
+                // the layer-split gate waits here: the stages are known only now (the resolve-time gates above
+                // cover batch, --draft and the rt/ directory's knobs)
+                if (multi_gpu || !o.layer_split.empty()) {
+                    std::fprintf(stderr, "strata generate: --mtp %s: a GGUF MTP source runs on one card and one request at a time (no layer split)\n", o.mtp.c_str());
+                    return 2;
+                }
+                std::fprintf(stderr, "strata generate: --mtp %s: the GGUF MTP source is not wired yet (P2 loads it, P3 runs it)\n", o.mtp.c_str());
+                return 1;
+            }
+            if (!mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str()); return 1; }
+        }
         if (!o.mtp.empty()) mtp.set_ple_session(&ss);
 #if defined(STRATA_HAVE_DFLASH2)
         if (o.draft == "dflash2") {
