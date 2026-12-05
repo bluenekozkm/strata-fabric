@@ -14,6 +14,9 @@ model**. Use `--kv k8v4` (what the configs ship) or `--kv fp16`. See
 - Every GGUF release carries one MTP block after the trunk (`blk.40`, `nextn_predict_layers = 1`). `--mtp auto`
   loads that block from the mmap'd shards as the draft — no separate pack needed. A standalone MTP GGUF works
   too: `--mtp FILE.gguf`.
+- The engine's transcription of blk.40 is verified stage by stage against a float64 reference
+  (`tools/mtp_fixture.py`; the test is `mtp_fixture_parity`, run it with `--gguf` and `--golden`): all 50
+  stages agree within the measured tolerance and the router picks the same set of experts.
 - The second shard of every release is the PLE n-gram table (11.5 GB, byte-identical across every quant). Pass it
   with `--ple-gguf`.
 - Hidden 2048; 16 Q heads / 2 KV heads at head_dim 256; the indexer runs 4 query heads over a 2048-token selection

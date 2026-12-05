@@ -150,6 +150,7 @@ public:
 
 private:
     friend class NativeDense;
+    friend class MtpFixtureParity;   // src/core/mtp_fixture_parity.cpp: the two rows the drafter looks up by name
     std::map<std::string, WeightRef> table_;
     LoadReport report_;
     std::string pack_dir_;

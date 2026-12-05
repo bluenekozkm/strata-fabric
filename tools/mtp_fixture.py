@@ -12,10 +12,12 @@ the `nextn.hc_head_*` output mixer.  Two draft steps run from a seeded synthetic
 the first step's K/V cell, so the cache write/read is pinned too.
 
 WHAT THE GOLDEN IS FOR.  `--out DIR` writes every stage of both steps as raw float64 blobs plus a manifest
-of FNV-1a-64 digests (the tests/quant/golden_x86.txt convention).  The digests record that the FIXTURE is
+of FNV-1a-64 digests (the tests/quant/golden_x86.txt convention), and the two input rows (input_h.f64,
+input_tokens.i32) so a C++ test can replay the exact same inputs.  The digests record that the FIXTURE is
 deterministic - regenerating must reproduce them; they are not a parity target for the engine's float32
-kernels, whose accumulation order differs.  The C++ parity test holds its kernels to the .f64 blobs with
-per-stage tolerances, the way src/kernels/qsa_parity.cpp holds to its double reference.
+kernels, whose accumulation order differs.  The C++ parity test (src/core/mtp_fixture_parity.cpp) holds its
+kernels to the .f64 blobs with per-stage tolerances, the way src/kernels/qsa_parity.cpp holds to its double
+reference.
 
 THE READINGS A TRANSCRIPTION GETS WRONG, each checked against a rival that must differ MATERIALLY
 (--no-check skips the rivals).  This is qsa_parity.cpp's lesson: a test that only checks the right reading
@@ -192,14 +194,19 @@ def rms_norm(x, gamma, eps: float = EPS, per_stream: bool = True):
 def rope_neox(x, pos: int, n_rot: int = N_ROT, base: float = FREQ_BASE):
     """x [..., head_dim], NEOX partial rope: pair (i, i + n_rot/2) rotates by pos * base^(-2i/n_rot),
     built in float64 like the engine's rope table (rope.cu:48); the tail past n_rot passes through."""
-    x = x.copy()
     half = n_rot // 2
     inv = base ** (-2.0 * np.arange(half, dtype=np.float64) / n_rot)
     ang = pos * inv
     c, s = np.cos(ang), np.sin(ang)
+    # BOTH halves are computed before either is written: x[..., :half] and x[..., half:n_rot] are
+    # views into x, and an in-place write to the a-half would feed the rotated values to the
+    # b-half's `a * s` (the aliasing that made the first golden's b-side wrong)
     a, b = x[..., :half], x[..., half:n_rot]
-    x[..., :half] = a * c - b * s
-    x[..., half:n_rot] = a * s + b * c
+    na = a * c - b * s
+    nb = a * s + b * c
+    x = x.copy()
+    x[..., :half] = na
+    x[..., half:n_rot] = nb
     return x
 
 
@@ -437,7 +444,8 @@ def rival_checks(W: dict, e, h0, pos: int):
     c, s = np.cos(ang), np.sin(ang)
     x = q.copy()
     for i in range(half):                        # adjacent (2i, 2i+1) - the rival
-        a0, a1 = x[..., 2 * i], x[..., 2 * i + 1]
+        a0 = x[..., 2 * i].copy()                # copies: the in-place writes below must not feed
+        a1 = x[..., 2 * i + 1].copy()            # rotated scalars back into the pair (the aliasing)
         x[..., 2 * i] = a0 * c[i] - a1 * s[i]
         x[..., 2 * i + 1] = a0 * s[i] + a1 * c[i]
     rivals["rope_adjacent"] = rel(x, rope_neox(q, pos))
@@ -541,7 +549,15 @@ def main(argv=None):
                      "head_dim": HEAD_DIM, "n_expert": N_EXPERT, "top_k": TOP_K, "n_ff": N_FF},
     }
     if args.out:
-        write_golden(Path(args.out), stores, manifest)
+        out = Path(args.out)
+        write_golden(out, stores, manifest)
+        # the inputs too, as blobs: the C++ parity test replays THESE rows, because replaying numpy's
+        # RandomState in C++ would be a second transcription of the same seed - the test compares the
+        # forward, not the RNG.  The manifest lines carry the tokens and pos0 in plain text.
+        np.asarray(tokens, dtype=np.int32).tofile(out / "input_tokens.i32")
+        np.ascontiguousarray(h_init, dtype=np.float64).tofile(out / "input_h.f64")
+        with open(out / "manifest.txt", "a") as f:
+            f.write(f"input tokens {tokens[0]} {tokens[1]}\ninput pos0 {args.pos0}\n")
         print(f"golden written to {args.out} ({len(all_store)} stage blobs)")
     return 0
 

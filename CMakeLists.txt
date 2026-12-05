@@ -643,6 +643,14 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(native_expert_bench src/kernels/native_expert_bench.cpp)
     target_include_directories(native_expert_bench PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(native_expert_bench PRIVATE strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
+    # the qwen4exp MTP block against tools/mtp_fixture.py's golden: it drives the engine's own forward
+    # (MtpDrafter::load_gguf + record_front / record_rest) and compares every stage to the fixture's
+    # float64 blobs.  Needs a model and its golden; without --gguf / --golden it prints a skip note and
+    # passes, so the suite runs on any machine.
+    add_executable(mtp_fixture_parity src/core/mtp_fixture_parity.cpp)
+    target_include_directories(mtp_fixture_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(mtp_fixture_parity PRIVATE strata_engine strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
+    add_test(NAME mtp_fixture_parity COMMAND mtp_fixture_parity)
     if(STRATA_ENABLE_CUDA AND STRATA_EXPERIMENTAL_SM60)
       # STRATA_EXPERT_NIBBLE (include/strata/core/expert_nibble.hpp): the 4-bit gate/up expert slots against the
       # production kernels and the GGUF blobs, bit for bit, on a real model's layers (needs a GP100); --header: the

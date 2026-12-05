@@ -50,6 +50,10 @@ class NativeHead;
 
 class MtpDrafter {
 public:
+    // src/core/mtp_fixture_parity.cpp: the golden-reference test drives one forward directly (the same
+    // record_forward / record_rest the chain's graphs contain) and reads the stage buffers
+    friend class MtpFixtureParity;
+
     MtpDrafter() = default;
     ~MtpDrafter();
     MtpDrafter(const MtpDrafter&) = delete;
