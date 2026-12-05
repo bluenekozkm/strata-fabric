@@ -11,8 +11,9 @@ model**. Use `--kv k8v4` (what the configs ship) or `--kv fp16`. See
   plus a 20B n-gram embedding (PLE) table and a 2B MTP drafter block.
 - 40 trunk layers, laid out 10 × (3 × Gated DeltaNet → MoE, 1 × Qwen Sparse Attention → MoE). 256 experts,
   8 routed + 1 shared.
-- Every GGUF release carries one MTP block after the trunk (`blk.40`, `nextn_predict_layers = 1`). The engine loads
-  the trunk only and uses that block as the draft — no separate `--mtp` pack needed.
+- Every GGUF release carries one MTP block after the trunk (`blk.40`, `nextn_predict_layers = 1`). `--mtp auto`
+  loads that block from the mmap'd shards as the draft — no separate pack needed. A standalone MTP GGUF works
+  too: `--mtp FILE.gguf`.
 - The second shard of every release is the PLE n-gram table (11.5 GB, byte-identical across every quant). Pass it
   with `--ple-gguf`.
 - Hidden 2048; 16 Q heads / 2 KV heads at head_dim 256; the indexer runs 4 query heads over a 2048-token selection
@@ -82,7 +83,7 @@ hf download unsloth/Qwen4-35B-A3B-GGUF \
 | `UD-Q3_K_XL/...-00001-of-00002.gguf` | 19.4 GB | the quantized model (`--native`) |
 | `UD-Q3_K_XL/...-00002-of-00002.gguf` | 11.5 GB | the PLE n-gram table (`--ple-gguf`); identical in every quant |
 | `mmproj-BF16.gguf` | 0.9 GB | the image tower (optional; F16 and F32 variants too) |
-| `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` | 2.0 GB | an optional standalone drafter (the measured run uses the file's own `blk.40.nextn`) |
+| `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` | 2.0 GB | an optional standalone drafter (`--mtp FILE`); the measured run uses `--mtp auto`, the file's own `blk.40` |
 
 ## Build the engine
 
@@ -147,6 +148,7 @@ The measured engine flags:
 --expert-profile ../Strata-data/packs/qwen4-35b-a3b/expert-profile.bin
 --expert-cache auto --prefill auto
 --spec 4 --spec-min-p 0.5
+--mtp auto
 --max-context 262144
 --kv k8v4
 --mmap-experts
@@ -154,8 +156,11 @@ The measured engine flags:
 --kv-resident 20480 --resident-budget-gib 6
 ```
 
-`--spec 4` is the MTP draft: the file's own `blk.40.nextn`, no `--mtp` flag. `--kv k8v4` keeps K at 8 bits and V
-as rotated Q4_0 — 816 B per cell, 23% less KV memory than int8. Do not use `--kv int8` (the warning above).
+`--spec 4` sets the draft depth; `--mtp auto` makes the draft the file's own `blk.40` MTP block. Measured on the
+RX 9070 XT (206-token prompt, 256 greedy tokens): 45.21 tok/s without MTP, 76.03 tok/s with `--mtp auto` —
+1.68×, drafts accepted 99 of 141 (0.702), 1.63 tokens per round, the block 532 MiB of VRAM. A standalone MTP
+GGUF (`--mtp FILE`) drafts from the same graph and gives the same draft tokens. `--kv k8v4` keeps K at 8 bits and
+V as rotated Q4_0 — 816 B per cell, 23% less KV memory than int8. Do not use `--kv int8` (the warning above).
 
 The API server spawns the engine from a config JSON:
 
@@ -185,5 +190,7 @@ HIP compiler the engine build uses, target `strata-vision-hip` (CPU-only without
 - `--kv int8`: NaN — see the warning above. Use `k8v4` or `fp16`.
 - `--kv q4_0` and `--kv q4s`: not measured on this model (the runs stopped before answering).
 - `int8` + `STRATA_KV_ROT=1`: inconclusive — the engine never became ready.
-- The preview loads the trunk; the in-file MTP block is the draft. A standalone MTP pack (`MTP/...Q8_0.gguf`
-  through the `tools/mtp_*` pipeline and the engine's `--mtp` flag) is not part of the measured path.
+- The MTP block is measured from both sources: the file's own `blk.40` (`--mtp auto`) and a standalone MTP GGUF
+  (`--mtp FILE`) — both load, draft and verify, and give the same draft tokens on the same prompt. With MTP the
+  greedy output diverges from the no-MTP run at near-tie positions (the expert residency pattern differs — the
+  engine's documented cache-parity noise); both outputs stay coherent.

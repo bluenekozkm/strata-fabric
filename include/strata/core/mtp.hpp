@@ -1,10 +1,11 @@
 // include/strata/core/mtp.hpp - plan v0.3 P6: the MTP draft layer on the GPU.
 //
-// The model ships one multi-token-prediction layer (vLLM 0.30.0 `qwen4_exp` MTP; transcribed and validated in
-// `tools/mtp_probe.py`, where it accepts 0.89 / 0.86 / 0.85 of greedy drafts at steps 1-3).  Cell i of its
-// sequence pairs the main model's final multi-stream residual at position i with the token at position i+1, at
-// rope position i (vLLM's convention); its output predicts the token at position i+2, and its own residual feeds
-// the next draft step.
+// The model ships one multi-token-prediction layer (vLLM 0.30.0 `qwen4_exp` MTP; the blk.40 graph is
+// transcribed in `tools/mtp_fixture.py`, the golden its kernels are held to - measured on the RX 9070 XT:
+// a 206-token prompt, 256 greedy tokens, drafts accepted 99 of 141 (0.702), 1.63 tokens per round).  Cell i of
+// its sequence pairs the main model's final multi-stream residual at position i with the token at position i+1,
+// at rope position i (vLLM's convention); its output predicts the token at position i+2, and its own residual
+// feeds the next draft step.
 //
 //   e = fc_embedding(rms(embed(tok)) * (1+w))           h = fc_hidden per stream(rms_10240(R) * (1+w))
 //   R = h + e  ->  attention hyper-connection  ->  QSA attention (own K/V)  ->  MLP hyper-connection  ->
@@ -17,6 +18,16 @@
 //     below 2,051 cells - so speculative cells (draft steps, rejected window rows) never touch indexer state and
 //     are simply overwritten when their positions are processed again;
 //   * all 512 routed experts live in VRAM (708 MB) and run through the grouped hit kernels.
+//
+// Two sources feed this facade (`--mtp`, resolved in generate.cpp).  The rt/ DIRECTORY is the pack above:
+// `tools/mtp_rt.py`'s Q8_0/Q4_0 projections and Q2_0 expert blob.  A qwen4exp GGUF - the standalone MTP file
+// or `auto`, the model's own blk.40 - is a different weight set for the same graph: the projections run as
+// their file quantization through the native MMVQ (no repack), the hyper-connection weights dequantize to
+// bf16 at load (fused_gr / gr_read take bf16; the file's fused `hc_*_down_inject` rows are the down rows
+// then the inject rows), eh_proj fuses the two input projections into one [2N, N] matrix over
+// [e_norm ; h_norm], the MoE is the file's own 256 experts top-8 as native [gate | up | down] blobs, and the
+// forward is qwen4_record_front / qwen4_record_rest.  Everything after the weights - the chain, the K/V
+// cache, the verify window - is the same.
 #pragma once
 
 #include "strata/core/layer.hpp"
