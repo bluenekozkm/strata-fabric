@@ -1710,6 +1710,10 @@ static std::string ram_note(const std::optional<strata::core::HostMemoryReading>
 // ---- issue #31: what the watchdog prints before it stops a stalled engine
 struct MemSample {
     unsigned long long faults = 0, rss_mib = 0, avail_mib = 0, commit_mib = 0;   // faults: hard (Linux) / all (Windows)
+    // Linux: the resident split, so a figure reads as what it is - the engine's own pages (anonymous) and the
+    // pinned/shared pools (the KV copy, the complements) against the model files' page cache, which the kernel can
+    // give back at any moment.  0 where the split cannot be read (Windows, an unreadable /proc/self/status).
+    unsigned long long rss_anon_mib = 0, rss_file_mib = 0, rss_shmem_mib = 0;
 };
 MemSample mem_sample() {
     MemSample m;
@@ -1747,6 +1751,9 @@ MemSample mem_sample() {
     m.rss_mib = kb("/proc/self/status", "VmRSS:") >> 10;
     m.commit_mib = kb("/proc/self/status", "VmSwap:") >> 10;
     m.avail_mib = kb("/proc/meminfo", "MemAvailable:") >> 10;
+    m.rss_anon_mib = kb("/proc/self/status", "RssAnon:") >> 10;
+    m.rss_file_mib = kb("/proc/self/status", "RssFile:") >> 10;
+    m.rss_shmem_mib = kb("/proc/self/status", "RssShmem:") >> 10;
 #endif
     return m;
 }
@@ -2050,14 +2057,23 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
         disk_wait_threads(f);
 #endif
         const MemSample m = mem_sample();
-        std::fprintf(f, "  memory: %llu MiB resident, %llu MiB %s, %llu MiB RAM available; %llu %s\n", m.rss_mib,
-                     m.commit_mib,
 #if defined(_WIN32)
-                     "committed", m.avail_mib, m.faults, "page faults so far"
+        std::fprintf(f, "  memory: %llu MiB resident, %llu MiB committed, %llu MiB RAM available; %llu page faults so far\n",
+                     m.rss_mib, m.commit_mib, m.avail_mib, m.faults);
 #else
-                     "in swap", m.avail_mib, m.faults, "major page faults so far"
+        if (m.rss_anon_mib != 0 || m.rss_file_mib != 0 || m.rss_shmem_mib != 0) {
+            // the split, so the figure reads as what it is: the engine's own pages and the pinned pools against the
+            // model files' page cache, which the kernel can give back at any moment
+            std::fprintf(f, "  memory: %llu MiB resident = %llu MiB anonymous + %llu MiB pinned/shared + %llu MiB file "
+                            "cache (the kernel can give that back); %llu MiB in swap, %llu MiB RAM available; %llu major "
+                            "page faults so far\n",
+                         m.rss_mib, m.rss_anon_mib, m.rss_shmem_mib, m.rss_file_mib, m.commit_mib, m.avail_mib, m.faults);
+        } else {
+            std::fprintf(f, "  memory: %llu MiB resident, %llu MiB in swap, %llu MiB RAM available; %llu major page "
+                            "faults so far\n",
+                         m.rss_mib, m.commit_mib, m.avail_mib, m.faults);
+        }
 #endif
-        );
         // AMD on Linux: how long the driver kept the GPU work paused (no line where the counter cannot be read)
         const int64_t pause_now = gpu_pause_now();
         const std::string pause_line = strata::core::gpu_pause_stall_line(pause_now, g_req_gpu_pause_ms.load(),
@@ -15523,6 +15539,19 @@ int main(int argc, char** argv) {
                                          "slots are written - leaves room; decode can be several times slower with the "
                                          "card this full\n", (long long) xcache.slots());
             }
+#if !defined(_WIN32)
+            {   // the engine's own RAM once everything is loaded, split: what `top`, psutil and the kernel's OOM score
+                // show is the resident total alone; this says what of it is the engine's (anonymous pages + the
+                // pinned/shared pools: the KV copy sized by --max-context, the complements --resident-budget-gib
+                // covers) and what is the model files' page cache, which the kernel can give back at any moment
+                const MemSample m = mem_sample();
+                if (m.rss_anon_mib != 0 || m.rss_file_mib != 0 || m.rss_shmem_mib != 0)
+                    std::fprintf(stderr, "strata serve: host RAM: %llu MiB resident = %llu MiB anonymous + %llu MiB "
+                                         "pinned/shared (the KV pool, the complements) + %llu MiB file cache (the model "
+                                         "files' pages - the kernel can give them back)\n",
+                                 m.rss_mib, m.rss_anon_mib, m.rss_shmem_mib, m.rss_file_mib);
+            }
+#endif
             // #2192: the same check on a layer split's later cards.  The line above reads CUDA0 alone: on 2x RTX 2080 Ti
             // (WDDM, --batch 4) CUDA0 had 740 MiB free while CUDA1 started its window captures at 153 MiB and fell to
             // 52, and the first batch window on it never finished (the host stuck in cudaGraphLaunch: a page-in while the
