@@ -1363,6 +1363,40 @@ off, the output is token for token the stock model's.
 
 ---
 
+## LoRA adapters (`--lora`, `--lora-scaled`)
+
+A LoRA adapter GGUF (llama.cpp's format) applied on the LM head's logits. Two flags, llama.cpp's:
+
+```
+--lora FILE                  the adapter, at scale 1
+--lora-scaled FILE:SCALE     the adapter at your own scale
+```
+
+The effective scale is llama.cpp's rule: `SCALE * alpha / rank` when the file carries `adapter.lora.alpha`, else `SCALE`. The
+engine log then says `LoRA adapter <file> (rank 37, alpha 37, scale 1) on the LM head's logits`.
+
+What the engine supports:
+
+- **One adapter.** A second `--lora` / `--lora-scaled`, or a comma-separated list, is refused at start-up, naming the count.
+- **The head only.** The file must carry exactly `output.weight.lora_a` and `output.weight.lora_b` (F16, A `[n_embd, rank]`,
+  B `[rank, n_vocab]`). Any other target tensor is refused with its name; `*_norm.weight` tensors are skipped, as in llama.cpp.
+  An adapter for another architecture or a non-`lora` adapter is refused.
+- **A post-pass, not a fuse.** The head's weights are quantized, so the update is applied to the logits the head already
+  produced: `logits += scale * (mixed @ A) @ B`, in F32. It runs on every path that produces final logits - plain decode and
+  the verify window's head alike - and is captured into the window's graph like the rest of the head.
+- **The draft heads do not get it.** MTP and DFlash2 draft from their own heads; a draft verified against an adapted head only
+  accepts fewer tokens. It never changes what is sampled.
+- **Session files do not record it.** An adapter changes what is computed next (the logits), not what the saved cells hold -
+  the same reason sampling settings are not bound to a session file.
+
+For the server, put the flags in the config's `"args"` (each option and its value its own quoted entry):
+
+```json
+"args": ["--lora", "/path/to/adapter.gguf"]
+```
+
+---
+
 ## RTX 30 series (sm_86) and Tesla P100 (sm_60): bitwise decode switches on by default
 
 Switches that are bit-exact on every card are on by default per architecture (`include/strata/core/nv_defaults.hpp`, set before
