@@ -66,8 +66,9 @@ struct SessionRope {
            beta_slow = 0;
 };
 
-// Every engine setting that changes what the saved state means.  Sampling, seeds, draft tuning, the expert tier and
-// the prompt-reading chunk are not here: they change what is computed next, not what the saved cells hold.
+// Every engine setting that changes what the saved state means.  Sampling, seeds, draft tuning, the expert tier,
+// a loaded LoRA adapter and the prompt-reading chunk are not here: they change what is computed next, not what
+// the saved cells hold.
 struct SessionConfig {
     std::string engine_version;     // a file is bound to one engine version
     std::string backend;            // "cuda" or "hip": no cross-backend restore

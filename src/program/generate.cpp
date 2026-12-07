@@ -154,6 +154,7 @@
 #endif
 #include "strata/program/pipe_probe.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/lora.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/stream_watch.hpp"
 #include "strata/core/gpu_pause_time.hpp"
@@ -1190,6 +1191,10 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    /// One LoRA adapter on the LM head's logits (strata/kernels/lora.hpp), with llama.cpp's flags:
+    /// `--lora FILE` (scale 1) and `--lora-scaled FILE:SCALE`.  The engine applies ONE adapter: a list, a
+    /// second flag, or any target other than output.weight is refused at load.  None by default.
+    std::vector<std::pair<std::string, float>> lora_files;
 };
 
 void usage() {
@@ -1367,6 +1372,10 @@ void usage() {
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
+                 "  --lora FILE                 a LoRA adapter GGUF on the LM head's logits (llama.cpp's format; the\n"
+                 "                       adapter must carry output.weight.lora_a / output.weight.lora_b only - any\n"
+                 "                       other tensor is refused).  ONE adapter; the draft heads do not get it\n"
+                 "  --lora-scaled FILE:SCALE  as --lora with a user scale (effective scale = SCALE * alpha / rank)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
@@ -2734,6 +2743,136 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
     std::fprintf(stderr, "strata generate: control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n",
                  o.cvec_mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer", first, last, steered);
     return true;
+}
+
+// --lora / --lora-scaled: one LoRA adapter on the LM head's logits, llama.cpp's flags and math.  The head is
+// the only place an adapter can land losslessly here: the weights are quantized, so the update is a post-pass
+// on the logits (strata/kernels/lora.hpp) instead of a fuse.  The supported adapter carries exactly
+// output.weight.lora_a / output.weight.lora_b (A [n_embd, rank], B [rank, n_vocab], F16); anything else -
+// another target, a non-F16 pair, a rank that does not match the geometry, a second adapter - is refused,
+// named.  The effective scale is llama.cpp's: adapter_scale * alpha / rank when alpha is set, else the
+// adapter_scale.  The MTP / DFlash2 draft heads are not targets: a draft verified against an adapted head
+// only accepts fewer tokens, it never changes what is sampled.
+bool load_lora(const Options& o, const strata::core::ModelGeometry& g, std::string& err) {
+    if (o.lora_files.size() != 1) {
+        err = "the engine applies one LoRA adapter, got " + std::to_string(o.lora_files.size()) +
+              " (pass a single --lora or --lora-scaled)";
+        return false;
+    }
+    const auto& [path, user_scale] = o.lora_files.front();
+    try {
+        strata::GgufFile f(path);
+        const strata::MetaValue* arch = f.get("general.architecture");
+        if (arch == nullptr || arch->s != "qwen4exp") {
+            err = path + ": not a qwen4exp adapter (general.architecture is " +
+                  (arch == nullptr ? std::string("missing") : "'" + arch->s + "'") + ")";
+            return false;
+        }
+        const strata::MetaValue* gtype = f.get("general.type");
+        if (gtype == nullptr || gtype->s != "adapter") {
+            err = path + ": not an adapter GGUF (general.type is not 'adapter')";
+            return false;
+        }
+        const strata::MetaValue* atype = f.get("adapter.type");
+        if (atype == nullptr || atype->s != "lora") {
+            err = path + ": not a LoRA adapter (adapter.type is not 'lora')";
+            return false;
+        }
+        if (const strata::MetaValue* alora = f.get("adapter.alora")) {
+            if (alora->u != 0) {
+                err = path + ": an Alora adapter; the engine applies plain LoRA only";
+                return false;
+            }
+        }
+        bool has_alpha = false;
+        double alpha = 0.0;
+        if (const strata::MetaValue* a = f.get("adapter.lora.alpha")) {
+            if (!a->is_num()) {
+                err = path + ": adapter.lora.alpha is not a number";
+                return false;
+            }
+            alpha = a->num();
+            has_alpha = true;
+        }
+        // pair the .lora_a / .lora_b tensors, llama.cpp's rule; *_norm.weight is skipped there (norm LoRA is
+        // not supported there either) and here, and every other tensor is refused
+        const strata::TensorInfo* ta = nullptr, *tb = nullptr;
+        const auto endswith = [](const std::string& s, const char* suf) {
+            const size_t n = std::strlen(suf);
+            return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+        };
+        for (const strata::TensorInfo& t : f.tensors()) {
+            if (endswith(t.name, ".lora_a")) {
+                if (t.name.substr(0, t.name.size() - 7) != "output.weight") {
+                    err = path + ": the LoRA targets '" + t.name.substr(0, t.name.size() - 7) +
+                          "', the engine applies output.weight only";
+                    return false;
+                }
+                if (ta != nullptr) {
+                    err = path + ": duplicate " + t.name;
+                    return false;
+                }
+                ta = &t;
+            } else if (endswith(t.name, ".lora_b")) {
+                if (t.name.substr(0, t.name.size() - 7) != "output.weight") {
+                    err = path + ": the LoRA targets '" + t.name.substr(0, t.name.size() - 7) +
+                          "', the engine applies output.weight only";
+                    return false;
+                }
+                if (tb != nullptr) {
+                    err = path + ": duplicate " + t.name;
+                    return false;
+                }
+                tb = &t;
+            } else if (endswith(t.name, "_norm.weight")) {
+                continue;
+            } else {
+                err = path + ": tensor '" + t.name + "' has unexpected suffix (the engine applies output.weight LoRA only)";
+                return false;
+            }
+        }
+        if (ta == nullptr || tb == nullptr) {
+            err = path + ": no output.weight.lora_a / output.weight.lora_b pair";
+            return false;
+        }
+        // the shapes, in the GGUF's own order (dim 0 fastest): A [n_embd, rank], B [rank, n_vocab]
+        if (ta->shape.size() != 2 || ta->shape[0] != (uint64_t) g.n_embd) {
+            err = path + ": " + ta->name + " must be [n_embd, rank] = [" + std::to_string((long long) g.n_embd) +
+                  ", rank]";
+            return false;
+        }
+        if (tb->shape.size() != 2 || tb->shape[1] != (uint64_t) g.n_vocab) {
+            err = path + ": " + tb->name + " must be [rank, n_vocab] = [rank, " + std::to_string((long long) g.n_vocab) +
+                  "]";
+            return false;
+        }
+        const int64_t rank = (int64_t) ta->shape[1];
+        if (rank < 1 || tb->shape[0] != (uint64_t) rank) {
+            err = path + ": rank mismatch: " + ta->name + " has " + std::to_string((long long) ta->shape[1]) +
+                  ", " + tb->name + " has " + std::to_string((long long) tb->shape[0]);
+            return false;
+        }
+        if (ta->type != 1 || tb->type != 1) {   // 1 = GGML F16
+            err = path + ": the LoRA tensors must be F16 (" + ta->name + " is " + ta->type_name() + ", " +
+                  tb->name + " is " + tb->type_name() + ")";
+            return false;
+        }
+        const float scale = has_alpha ? (float)(user_scale * alpha / (double) rank) : user_scale;
+        std::string ue;
+        if (!strata::kernels::lora_upload(reinterpret_cast<const uint16_t*>(f.tensor_data(*ta)),
+                                          reinterpret_cast<const uint16_t*>(f.tensor_data(*tb)), g.n_embd, rank,
+                                          g.n_vocab, scale, ue)) {
+            err = ue;
+            return false;
+        }
+        std::fprintf(stderr,
+                     "strata generate: LoRA adapter %s (rank %lld, alpha %g, scale %g) on the LM head's logits\n",
+                     path.c_str(), (long long) rank, alpha, (double) scale);
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
 }
 
 /// 0.1.43: PcieAuto also refines a layer split's shares, each stage by its own probed link.  0.2.10.1: on by default for a discrete CUDA card
@@ -4174,6 +4313,24 @@ int main(int argc, char** argv) {
                     return 2;
                 }
                 o.cvec_files.push_back({item.substr(0, colon), sc});
+            }
+        }
+        else if (a == "--lora") o.lora_files.push_back({next("--lora"), 1.0f});
+        else if (a == "--lora-scaled") {
+            // FILE:SCALE, comma-separated like --control-vector-scaled; the LAST colon splits, so a Windows
+            // path (C:\...) keeps its drive.  The engine applies one adapter: the list is kept as given and
+            // load_lora refuses more than one entry, naming them.
+            std::stringstream list(next("--lora-scaled"));
+            std::string item;
+            while (std::getline(list, item, ',')) {
+                const size_t colon = item.rfind(':');
+                char* end = nullptr;
+                const float sc = colon == std::string::npos ? 0.0f : std::strtof(item.c_str() + colon + 1, &end);
+                if (colon == std::string::npos || colon == 0 || end == item.c_str() + colon + 1 || *end != '\0') {
+                    std::fprintf(stderr, "--lora-scaled: expected FILE:SCALE, got '%s'\n", item.c_str());
+                    return 2;
+                }
+                o.lora_files.push_back({item.substr(0, colon), sc});
             }
         }
         else if (a == "--control-vector-layer-range") {
@@ -6014,6 +6171,17 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    // one LoRA adapter on the head's logits, before session_init: every graph captured from here on has the
+    // apply kernels where they run (the verify window's head included).  It is not bound to the session
+    // fingerprint: an adapter changes what is computed NEXT (the logits), not what the saved cells hold -
+    // the same reason sampling settings are not bound.
+    if (!o.lora_files.empty()) {
+        std::string le;
+        if (!load_lora(o, g, le)) {
+            std::fprintf(stderr, "strata generate: LoRA: %s\n", le.c_str());
+            return 2;
+        }
+    }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         std::fprintf(stderr, "strata generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
                      (long long) o.max_context, o.tokens.size(), (long long) o.max_new);
@@ -6557,6 +6725,11 @@ int main(int argc, char** argv) {
         }
         // a control vector (the speed projection): its tables on this device too - the stage's layers apply it here
         if (!strata::kernels::cvec_replicate(err)) {
+            std::fprintf(stderr, "strata generate: layer split, CUDA%d: %s\n", st.dev, err.c_str());
+            return 1;
+        }
+        // the LoRA adapter: its tables on this device too - the last stage's head applies it here
+        if (!strata::kernels::lora_replicate(err)) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d: %s\n", st.dev, err.c_str());
             return 1;
         }
@@ -10130,10 +10303,17 @@ int main(int argc, char** argv) {
     mem_mark("the expert cache and the graphs");
     std::fprintf(stderr, "strata generate: session is up (engine %s)\n", STRATA_VERSION);
     auto run_head = [&](void* stream) -> bool {
+        bool ok;
         if (!native_head.loaded())
-            return strata::core::lm_head(wt, g, ss.block, d_logits, stream, err);
-        return strata::core::lm_head_mix(wt, g, ss.block, stream, err) &&
-               native_head.run(ss.block.mixed, d_logits, stream, err);
+            ok = strata::core::lm_head(wt, g, ss.block, d_logits, stream, err);
+        else
+            ok = strata::core::lm_head_mix(wt, g, ss.block, stream, err) &&
+                 native_head.run(ss.block.mixed, d_logits, stream, err);
+        // the LoRA post-pass on the head's logits: `ss.block.mixed` is the head input in BOTH paths (the
+        // canonical lm_head mixes internally), so the same apply covers the native and the canonical head
+        if (ok && strata::kernels::lora_loaded())
+            ok = strata::kernels::lora_apply(ss.block.mixed, d_logits, 1, g.n_embd, n_vocab, stream, err);
+        return ok;
     };
     float* d_emb = nullptr;
     if (cudaMalloc(&d_emb, (size_t) g.n_embd * 4) != cudaSuccess) {

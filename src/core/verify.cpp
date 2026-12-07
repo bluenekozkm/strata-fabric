@@ -44,6 +44,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/route_prior.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/lora.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q4s.hpp"
@@ -2642,6 +2643,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 native_mmvq(head_->type(), head_->weights(), xq_, hl, (int) N, (int) n_vocab_, HT, cs);
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();
+                return false;
+            }
+        }
+        // The LoRA post-pass on this chunk's logits (the engine applies one adapter, loaded at startup):
+        // head_mixed_ holds the chunk's head inputs and head_logits_ its logits in BOTH the native and the
+        // canonical path, so one apply covers both; the launches are captured into the window's graph like
+        // everything here (the pointers are the uploaded tables and the scratch, fixed at upload).
+        if (strata::kernels::lora_loaded()) {
+            std::string lerr;
+            if (!strata::kernels::lora_apply(head_mixed_ + (size_t) h0 * N,
+                                             head_logits_ + (size_t) h0 * (size_t) n_vocab_, HT, N, n_vocab_, cs,
+                                             lerr)) {
+                err = "verify head: " + lerr;
                 return false;
             }
         }
