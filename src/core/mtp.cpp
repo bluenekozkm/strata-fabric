@@ -832,17 +832,28 @@ bool MtpDrafter::load_weights_gguf(const std::vector<std::string>& shards, int64
             if (t.name == name) return &t;
         return nullptr;
     };
-    // one Q4_K / Q4_0 tensor dequantized to bf16: `rows` x `cols` is the row-major view (rows = the GGUF
-    // shape's out dimension, cols = its in dimension, a multiple of the type's 256-value block)
+    // one hyper-connection tensor in the bf16 the forward's kernels take: `rows` x `cols` is the row-major
+    // view (rows = the GGUF shape's out dimension, cols = its in dimension, a multiple of the type's
+    // 256-value block).  A Q4_K / Q4_0 / Q6_K tensor is dequantized on the device; a BF16 tensor (some
+    // converters keep the hyper-connection weights BF16) IS the target format - a device copy, as the
+    // gate path below does.
     auto dequant_hc = [&](const char* name, int64_t rows, int64_t cols, uint16_t* dst) -> bool {
         const Tensor* t = find_t(name);
         if (t == nullptr) { err = "mtp: " + std::string(name) + " is missing"; return false; }
-        if (t->kind != "quant" || !strata::kernels::dequant_bf16_supported(t->type)) {
-            err = "mtp: " + std::string(name) + " is not a type the bf16 dequantization takes";
-            return false;
-        }
         if (t->cols != cols || t->rows != rows) {
             err = "mtp: " + std::string(name) + " has the wrong shape for the geometry";
+            return false;
+        }
+        if (t->kind == "bf16") {
+            if (cudaMemcpy(dst, dense_ + t->off, (size_t) rows * cols * sizeof(uint16_t), cudaMemcpyDeviceToDevice) !=
+                cudaSuccess) {
+                err = "mtp: copying " + std::string(name) + " to the GPU failed";
+                return false;
+            }
+            return true;
+        }
+        if (t->kind != "quant" || !strata::kernels::dequant_bf16_supported(t->type)) {
+            err = "mtp: " + std::string(name) + " is not a type the bf16 dequantization takes";
             return false;
         }
         strata::kernels::dequant_bf16(t->type, dense_ + t->off, 0, rows, cols, dst, nullptr);
