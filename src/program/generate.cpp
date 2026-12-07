@@ -2784,6 +2784,7 @@ bool load_lora(const Options& o, const strata::core::ModelGeometry& g, std::stri
                 return false;
             }
         }
+        bool has_alpha = false;
         double alpha = 0.0;
         if (const strata::MetaValue* a = f.get("adapter.lora.alpha")) {
             if (!a->is_num()) {
@@ -2791,6 +2792,7 @@ bool load_lora(const Options& o, const strata::core::ModelGeometry& g, std::stri
                 return false;
             }
             alpha = a->num();
+            has_alpha = true;
         }
         // pair the .lora_a / .lora_b tensors, llama.cpp's rule; *_norm.weight is skipped there (norm LoRA is
         // not supported there either) and here, and every other tensor is refused
@@ -2855,7 +2857,7 @@ bool load_lora(const Options& o, const strata::core::ModelGeometry& g, std::stri
                   tb->name + " is " + tb->type_name() + ")";
             return false;
         }
-        const float scale = alpha != 0.0 ? (float)(user_scale * alpha / (double) rank) : user_scale;
+        const float scale = has_alpha ? (float)(user_scale * alpha / (double) rank) : user_scale;
         std::string ue;
         if (!strata::kernels::lora_upload(reinterpret_cast<const uint16_t*>(f.tensor_data(*ta)),
                                           reinterpret_cast<const uint16_t*>(f.tensor_data(*tb)), g.n_embd, rank,

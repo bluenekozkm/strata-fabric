@@ -120,18 +120,6 @@ bool lora_upload(const uint16_t* a, const uint16_t* b, int64_t n_embd, int64_t r
     g_lora.rank = rank;
     g_lora.n_vocab = n_vocab;
     g_lora.scale = scale;
-    int prev = 0;   // a fresh adapter replaces whatever a previous one held on every device
-    cudaGetDevice(&prev);
-    for (int d = 0; d < kDevices; ++d) {
-        if (g_dev[d].a == nullptr) continue;
-        cudaSetDevice(d);
-        cudaDeviceSynchronize();
-        cudaFree(g_dev[d].a);
-        cudaFree(g_dev[d].b);
-        cudaFree(g_dev[d].z);
-        g_dev[d] = DevTables{};
-    }
-    cudaSetDevice(prev);
     if (!upload_here(err)) return false;
     const DevTables& t = g_dev[cur_device()];
     g_lora.a = t.a;
