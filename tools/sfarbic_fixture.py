@@ -12,8 +12,9 @@ What it carries (arch qwen4exp, 3 trunk layers + 1 MTP block, 8 experts, n_embd 
     (F32 whose values are exactly BF16 - the exact-conversion path);
   * dense floats in every index kind: BF16 routers/norms-as-stored (kind 4), F32 norms (kind 2), ple_conv1d
     F32 -> kind 3 (the loader narrows to F16), NVFP4 .scale tensors (F32, dense kind 2);
-  * native (quantized) tensors: the attention projections, ssm_out, token_embd/output, blk.1.ple_key (Q8_0, a
-    NATIVE_PLE_KEY encoding);
+  * native (quantized) tensors: the attention projections, ssm_out, token_embd/output;
+    blk.1.ple_key is BF16 in the arena, as in the real files (the engine's arena loader refuses a shape-only row
+    under --sfarbic);
   * experts: layer 0 Q2_0 gate/up + IQ4_NL down, layer 1 IQ2_XS gate/up + IQ4_NL down, layer 2 NVFP4 gate/up
     (+ .scale tensors) + Q8_0 down - the NVFP4 tail path;
   * per_layer_token_embd.weight (the PLE table: sfarbic must drop it) and a full blk.3 (the MTP drafter: out
@@ -243,6 +244,7 @@ def build(path, seed: int = 7, n_embd: int | None = None, n_ffx: int | None = No
     w.add_uint32("%s.hyper_connection.count" % ARCH, HC)
     w.add_uint32("%s.hyper_connection.low_rank" % ARCH, HC_LR)
     w.add_uint32("%s.expert_feed_forward_length" % ARCH, N_FFX)
+    w.add_uint32("%s.expert_shared_feed_forward_length" % ARCH, N_FFX)   # qwen4exp: equal to n_ff (the real GGUF writes it)
     tokens, merges, types = tokenizer()
     assert len(tokens) == VOCAB
     w.add_string("tokenizer.ggml.model", "gpt2")
@@ -313,6 +315,21 @@ def build(path, seed: int = 7, n_embd: int | None = None, n_ffx: int | None = No
         add_q(p + "ffn_gate_shexp.weight", rnd(N_FFX, N_EMBD), QT.Q8_0)
         add_q(p + "ffn_up_shexp.weight", rnd(N_FFX, N_EMBD), QT.Q8_0)
         add_q(p + "ffn_down_shexp.weight", rnd(N_EMBD, N_FFX), QT.Q8_0)
+        if l % 4 == 3:       # a QSA layer (full_attention_interval 4): the real files split attention into
+            # attn_q/k/v/output + norms and carry the indexer's two projections; the engine's QSA path (qsa_layer)
+            # refuses a layer missing any of them.  head_dim = key_length = 256; q is n_head*2*head_dim wide (the
+            # engine's q_full), k/v are n_head_kv*head_dim, output is [n_head*head_dim, n_embd].
+            KL = 256                                     # attention.key_length (= head_dim)
+            add_q(p + "attn_q.weight", rnd(N_EMBD, N_HEAD * 2 * KL), QT.Q8_0)
+            add_q(p + "attn_k.weight", rnd(N_EMBD, N_HEAD_KV * KL), QT.Q8_0)
+            add_q(p + "attn_v.weight", rnd(N_EMBD, N_HEAD_KV * KL), QT.Q8_0)
+            add_q(p + "attn_output.weight", rnd(N_HEAD * KL, N_EMBD), QT.Q8_0)
+            add_q(p + "attn_q_norm.weight", rnd(KL), QT.F32)
+            add_q(p + "attn_k_norm.weight", rnd(KL), QT.F32)
+            add_q(p + "indexer.k_proj.weight", rnd(N_EMBD, 128), QT.BF16)
+            add_q(p + "indexer.q_proj.weight", rnd(N_EMBD, 4 * 128), QT.BF16)
+            add_q(p + "indexer.k_norm.weight", rnd(128), QT.F32)
+            add_q(p + "indexer.q_norm.weight", rnd(128), QT.F32)
         # experts: the format mix; the MTP block gets the plain Q2_0 trio (it leaves with the trunk).  IQ2_XS is
         # the brute-force one (a (n, 512, 128) intermediate per subblock), so it is only used where that fits in
         # memory: the tiny default fixture, not a 256-expert q4_lite one.
@@ -371,7 +388,9 @@ def build(path, seed: int = 7, n_embd: int | None = None, n_ffx: int | None = No
         db, _ = chunked(N_EMBD, N_FFX, dt)
         add_u8(p + "ffn_down_exps.weight", db, dt)
         if l == 1:           # the six small PLE projections live under blk.1 in the real files
-            add_q(p + "ple_key.weight", rnd(64, N_EMBD), QT.Q8_0)
+            # ple_key is BF16 in the arena, as in the real files (Q3_K -> BF16 with --compat-bf16): the engine's
+            # arena loader refuses a shape-only (native raw) row under --sfarbic, and the real ple_key carries bytes
+            add_q(p + "ple_key.weight", rnd(64, N_EMBD), QT.BF16)
             add_q(p + "ple_value.weight", rnd(64, N_EMBD), QT.BF16)
             add_f32(p + "ple_conv1d.weight", rnd(64))
 
