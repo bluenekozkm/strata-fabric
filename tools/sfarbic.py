@@ -131,6 +131,17 @@ def _gguf_kv_str_array(key: str, vals: list) -> bytes:
     return out + b"".join(_gguf_str(v) for v in vals)
 
 
+def _gguf_kv_trunc_array(key: str, vals: list) -> bytes:
+    """A per-block GGUF array cut to the trunk's layers: ints as u32 elements, bools as 1-byte flags.  The
+    source file lists one entry per BLOCK (trunk + the in-file MTP drafter); the native header reports the
+    trunk, so the engine's per-block checks (compress_ratios, recurrent_layers) see a matching length."""
+    if vals and all(isinstance(v, bool) for v in vals):
+        return _gguf_str(key) + struct.pack("<II", 9, 7) + struct.pack("<Q", len(vals)) \
+            + bytes(1 if v else 0 for v in vals)
+    return _gguf_str(key) + struct.pack("<II", 9, 4) + struct.pack("<Q", len(vals)) \
+        + struct.pack("<%dI" % len(vals), *[v & 0xFFFFFFFF for v in vals])
+
+
 def _tensor_order(model: IP.Model, geo: dict) -> list:
     """The source's tensor names in file order, as the rebuilt GGUF lists them: the MTP block and the PLE table
     out, each expert trio written once (gate, up, down at the position of the layer's first expert tensor),
@@ -194,6 +205,10 @@ def _native_gguf_head(model: IP.Model, native_rows: list, geo: dict, tensor_orde
             kv += _gguf_kv_uint(key, geo["layers"])
         elif geo["nextn"] and key.endswith(".nextn_predict_layers"):
             kv += _gguf_kv_uint(key, 0)
+        elif geo["nextn"] and isinstance(g.metadata.get(key), list) and len(g.metadata[key]) == geo["blocks"]:
+            # a per-BLOCK array (compress_ratios, recurrent_layers, ...): the source lists trunk + drafter,
+            # the native header reports the trunk only, so cut it to the trunk's layers
+            kv += _gguf_kv_trunc_array(key, g.metadata[key][:geo["layers"]])
         else:
             a, b = g.kv_spans[key]
             kv.extend(mm[a:b])
