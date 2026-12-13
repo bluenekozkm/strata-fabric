@@ -62,16 +62,36 @@ inline bool dropped_key(const std::string& k) {
 }
 
 // Copy the key/value header of `src` into `dst` as a GGUF with no tensors.  False (and `err`) when the header holds
-// something this reader does not handle.
+// something this reader does not handle.  A sfarbic one-file model is handled here too: its GGUF is the NATIVE
+// section, so the header is read from that section's offset instead of the file's start.
 inline bool copy_meta(const std::string& src, const std::string& dst, std::string& err) {
     Reader r;
     r.f = std::fopen(src.c_str(), "rb");
     if (!r.f) { err = "cannot open " + src; return false; }
     struct Closer { FILE* f; ~Closer() { if (f) std::fclose(f); } } closer{r.f};
-    char magic[4];
+    char magic[8];
+    if (!r.take(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0) {
+        // not a GGUF from the start: it may be a sfarbic, whose NATIVE section is a complete GGUF
+        if (!r.take(magic + 4, 4)) { err = r.err.empty() ? "not a GGUF file" : r.err; return false; }
+        if (std::memcmp(magic, "SFARBIC\0", 8) != 0) { err = r.err.empty() ? "not a GGUF file" : r.err; return false; }
+        uint32_t version = 0, flags = 0, n_sections = 0, pad = 0;
+        if (!r.num(version) || !r.num(flags) || !r.num(n_sections) || !r.num(pad)) { err = r.err; return false; }
+        if (version != 1) { err = "sfarbic version " + std::to_string(version) + " is not handled"; return false; }
+        if (n_sections > 64) { err = "too many sections in the sfarbic header"; return false; }
+        uint64_t native_off = 0;
+        bool have_native = false;
+        for (uint32_t i = 0; i < n_sections; ++i) {
+            uint32_t tag = 0, reserved = 0;
+            uint64_t off = 0, size = 0;
+            if (!r.num(tag) || !r.num(reserved) || !r.num(off) || !r.num(size)) { err = r.err; return false; }
+            if (tag == 1) { native_off = off; have_native = true; }
+        }
+        if (!have_native) { err = "the sfarbic has no NATIVE section"; return false; }
+        if (std::fseek(r.f, (long) native_off, SEEK_SET) != 0) { err = "cannot seek to the sfarbic's NATIVE section"; return false; }
+        if (!r.take(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0) { err = "the sfarbic's NATIVE section is not a GGUF"; return false; }
+    }
     uint32_t version = 0;
     uint64_t n_tensors = 0, n_kv = 0;
-    if (!r.take(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0) { err = r.err.empty() ? "not a GGUF file" : r.err; return false; }
     if (!r.num(version) || !r.num(n_tensors) || !r.num(n_kv)) { err = r.err; return false; }
     if (version < 2 || version > 3) { err = "GGUF version " + std::to_string(version) + " is not handled"; return false; }
     if (n_kv > 100000) { err = "too many keys in the GGUF header"; return false; }

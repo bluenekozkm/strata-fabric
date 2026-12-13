@@ -78,19 +78,53 @@ bool write_fixture(const std::string& path, size_t& n_vocab, bool split) {
     return ok;
 }
 
+// Wrap a GGUF on disk in a minimal sfarbic container: the 4096-byte header (one NATIVE section at 4096) and the
+// GGUF as its payload - the shape tools/sfarbic.py writes, for the header reader's benefit.
+bool wrap_sfarbic(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    std::vector<uint8_t> gguf;
+    for (int c = std::fgetc(f); c != EOF; c = std::fgetc(f)) gguf.push_back((uint8_t) c);
+    std::fclose(f);
+    const uint64_t total = 4096 + gguf.size();
+    std::vector<uint8_t> out(4096, 0);
+    auto put = [&](uint64_t off, const void* p, size_t n) { std::memcpy(&out[off], p, n); };
+    std::memcpy(&out[0], "SFARBIC\0", 8);
+    const uint32_t one = 1;
+    const uint64_t off4096 = 4096, gsize = gguf.size();
+    put(8, &one, 4);                       // version
+    put(16, &one, 4);                      // one section
+    uint32_t tag = 1;
+    put(24, &tag, 4);                      // the NATIVE section
+    put(32, &off4096, 8);                  // its offset: 4096
+    put(40, &gsize, 8);                    // its size
+    put(4024, &total, 8);                  // file_size
+    out.resize(total);
+    std::memcpy(&out[4096], gguf.data(), gguf.size());
+    f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = std::fwrite(out.data(), 1, out.size(), f) == out.size();
+    std::fclose(f);
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const std::string dir = argc > 1 ? argv[1] : ".";
     llama_backend_init();
-    for (int split = 0; split < 2; ++split) {
-        const std::string label = split ? " (a first shard whose other shards are missing)" : "";
-        const std::string path = dir + "/strata-vision-gguf-test-" + std::to_string(split) + ".gguf";
+    for (int split = 0; split < 3; ++split) {
+        const std::string label = split == 2 ? " (inside a sfarbic one-file model)"
+                                  : split ? " (a first shard whose other shards are missing)" : "";
+        const std::string path = dir + "/strata-vision-gguf-test-" + std::to_string(split) +
+                                 (split == 2 ? ".sfarbic" : ".gguf");
         size_t n_vocab = 0;
-        check(write_fixture(path, n_vocab, split == 1), ("wrote a GGUF with tensor types 145 and 146" + label).c_str());
+        bool wrote = write_fixture(path, n_vocab, split == 1);
+        if (wrote && split == 2) wrote = wrap_sfarbic(path);
+        check(wrote, ("wrote a GGUF with tensor types 145 and 146" + label).c_str());
         llama_model_params mp = llama_model_default_params();
         mp.vocab_only = true;
-        llama_model* plain = llama_model_load_from_file(path.c_str(), mp);
+        llama_model* plain = split == 2 ? nullptr : llama_model_load_from_file(path.c_str(), mp);
         std::printf("note  llama.cpp itself %s this file\n", plain ? "accepts" : "refuses");
         if (plain) llama_model_free(plain);
         std::string how;
