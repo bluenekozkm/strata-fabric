@@ -1,0 +1,307 @@
+"""tools/sfarbic_fixture.py - a tiny synthetic GGUF for tools/test_sfarbic.py: the whole sfarbic path (trunk
+geometry, fused tensors, mixed expert formats, a PLE table to drop, an in-file MTP block to drop, a tokenizer)
+in a few megabytes, so the tests need no 40 GB download and no GPU.
+
+    python tools/sfarbic_fixture.py --out /tmp/fixture.gguf
+
+What it carries (arch qwen4exp, 3 trunk layers + 1 MTP block, 8 experts, n_embd 256, expert width 512):
+
+  * geometry keys trunk_geometry reads: embedding_length, block_count, nextn_predict_layers, ssm.state_size /
+    group_count / time_step_rank, hyper_connection.count / low_rank;
+  * the fused tensors the packer splits: attn_qkv_gate (Q8_0), hc_attn_down_inject (BF16), ssm_beta_alpha
+    (F32 whose values are exactly BF16 - the exact-conversion path);
+  * dense floats in every index kind: BF16 routers/norms-as-stored (kind 4), F32 norms (kind 2), ple_conv1d
+    F32 -> kind 3 (the loader narrows to F16), NVFP4 .scale tensors (F32, dense kind 2);
+  * native (quantized) tensors: the attention projections, ssm_out, token_embd/output, blk.1.ple_key (Q8_0, a
+    NATIVE_PLE_KEY encoding);
+  * experts: layer 0 Q2_0 gate/up + IQ4_NL down, layer 1 IQ2_XS gate/up + IQ4_NL down, layer 2 NVFP4 gate/up
+    (+ .scale tensors) + Q8_0 down - the NVFP4 tail path;
+  * per_layer_token_embd.weight (the PLE table: sfarbic must drop it) and a full blk.3 (the MTP drafter: out
+    of the trunk, out of sfarbic);
+  * a gpt2 byte-level-BPE tokenizer (single-byte tokens + a few merges + specials + a chat template), the way
+    tools/strata_tokenizer.extract reads one.
+
+The blocks are synthetic like tools/iq_fixture.py's: sane scales, seeded-random index bytes, dequantizable by
+the repo's own quantizers.  Generation is deterministic (one seed).
+"""
+from __future__ import annotations
+
+import argparse
+import pathlib
+import sys
+
+import numpy as np
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "third_party" / "strata-gguf-py"))
+from gguf.constants import GGMLQuantizationType as QT  # noqa: E402
+from gguf.quants import quantize as gq, dequantize as gdq  # noqa: E402
+from gguf.gguf_writer import GGUFWriter  # noqa: E402
+import strata_quant_tables as _T  # noqa: E402  (the IQ2_XS grid / sign table, the NVFP4 and IQ4_NL kvalues)
+
+ARCH = "qwen4exp"
+N_EMBD, N_FFX = 256, 512          # the expert width
+N_EXPERT = 8
+TRUNK, MTP = 3, 1                 # block_count = TRUNK + MTP; the MTP block is the drafter iq_pack drops
+STATE, GROUPS, VHEADS = 64, 2, 4  # ssm.state_size / group_count / time_step_rank: conv = 512, value = 256
+HC, HC_LR = 4, 8                  # hyper_connection.count / low_rank
+CONV, VALUE = 2 * STATE * GROUPS + STATE * VHEADS, STATE * VHEADS
+VOCAB = 300
+
+
+def q2_0_blocks(x: np.ndarray) -> np.ndarray:
+    """float32 (..., n), n % 64 == 0 -> Q2_0 blocks (18 B: an fp16 scale, then 16 B of 2-bit indices; the
+    dequantized value of index q is (q - 1) * d, tools/strata_quants.py's _q2_0).  The repo has no Q2_0
+    quantizer (iq_fixture's codec came from a tools/gguf_writer.py this slim tree does not carry), so the
+    fixture quantizes the obvious way: nearest index against a fixed scale."""
+    blocks = np.asarray(x, np.float32).reshape(-1, 64)
+    d = np.float16(0.25)
+    q = np.clip(np.rint(blocks / np.float32(d)) + 1, 0, 3).astype(np.uint8)
+    packed = (q[:, 0::4] | (q[:, 1::4] << np.uint8(2)) | (q[:, 2::4] << np.uint8(4))
+              | (q[:, 3::4] << np.uint8(6))).astype(np.uint8)
+    out = np.empty((blocks.shape[0], 18), np.uint8)
+    out[:, 0:2] = np.frombuffer(d.tobytes(), dtype=np.uint8)
+    out[:, 2:] = packed
+    return out
+
+
+def iq4_nl_rows(x: np.ndarray) -> np.ndarray:
+    """float32 (..., 32k) -> IQ4_NL blocks (18 B: fp16 scale + 16 B of 4-bit indices into the kvalues; the low
+    nibble of byte j is index j, the high nibble index j + 16 - tools/strata_quants.py's _iq4_nl)."""
+    x = np.asarray(x, np.float32)
+    bs = x.reshape(-1, 32)
+    amax = np.abs(bs).max(axis=1)
+    d = np.where(amax > 0, amax / 113.0, 1e-4).astype(np.float16)
+    kv = np.frombuffer(_T.KVALUES_IQ4NL, dtype=np.int8).astype(np.float32)
+    idx = np.abs(bs[:, :, None] - d.astype(np.float32)[:, None, None] * kv).argmin(axis=2).astype(np.uint8)
+    out = np.empty((bs.shape[0], 18), np.uint8)
+    out[:, :2] = d.view(np.uint8).reshape(-1, 2)
+    out[:, 2:] = idx[:, :16] | (idx[:, 16:] << np.uint8(4))
+    return out.reshape(*x.shape[:-1], -1)
+
+
+def iq2_xs_rows(x: np.ndarray) -> np.ndarray:
+    """float32 (..., 256k) -> IQ2_XS blocks (74 B: fp16 d, 32 uint16 - 9-bit grid index | 7-bit sign index -
+    8 scale bytes, two 4-bit scales each; tools/strata_quants.py's _iq2_xs).  Per 8-value slot the grid index
+    and sign index are the brute-force best pair; the subblock scale is the least-squares fit."""
+    x = np.asarray(x, np.float32)
+    bs = x.reshape(-1, 256)
+    n = bs.shape[0]
+    grid = np.frombuffer(_T.IQ2XS_GRID, dtype=np.uint8).reshape(-1, 8).astype(np.float32)    # (512, 8)
+    kb = np.frombuffer(_T.KSIGNS_IQ2XS, dtype=np.uint8)                                       # (128,)
+    sgn = np.where(((kb[:, None] >> np.arange(8, dtype=np.uint8)) & 1) == 0, 1.0, -1.0).astype(np.float32)
+    amax = np.abs(bs).max(axis=1)
+    d = np.where(amax > 0, amax / (3.875 * 43.0), 1e-4).astype(np.float16)     # (0.5+15)*0.25 = 3.875, grid max 43
+    df = d.astype(np.float32)
+    u = bs.reshape(n, 32, 8)
+    g2 = (grid * grid).sum(axis=1)                                              # (512,)
+    out = np.empty((n, 74), np.uint8)
+    out[:, :2] = d.view(np.uint8).reshape(-1, 2)
+    scales = np.empty((n, 16), np.uint8)
+    for sb in range(16):
+        # the two 8-value slots of this subblock: best (grid, sign) pair at the middle scale, then the scale fit
+        slots = []
+        for half in range(2):
+            xh = u[:, sb * 2 + half, :]                                         # (n, 8)
+            c = df * 2.125                                                      # (0.5 + 8) * 0.25
+            a = np.einsum("nj,gj,sj->ngs", xh, grid, sgn, optimize=True)        # (n, 512, 128)
+            err = (xh * xh).sum(1)[:, None, None] - 2 * c[:, None, None] * a \
+                + (c * c)[:, None, None] * g2[None, :, None]
+            flat = err.reshape(n, -1).argmin(axis=1)
+            g, si = flat // 128, flat % 128
+            gv = grid[g[:, None], np.arange(8)] * sgn[si[:, None], np.arange(8)]   # (n, 8)
+            slots.append((g, si, xh, gv))
+        gv = np.concatenate([s[3] for s in slots], axis=1)                      # (n, 16)
+        xh = np.concatenate([s[2] for s in slots], axis=1)
+        db = (xh * gv).sum(1) / (gv * gv).sum(1)
+        scales[:, sb] = np.clip(np.rint(db / (0.25 * df) - 0.5), 0, 15).astype(np.uint8)
+        for half, (g, si, _xh, _gv) in enumerate(slots):
+            u16 = (g | (si.astype(np.uint32) << 9)).astype(np.uint16)
+            out[:, 2 + (sb * 2 + half) * 2:4 + (sb *2 + half) * 2] = u16.view(np.uint8).reshape(-1, 2)
+    out[:, 66:74] = scales[:, 0::2] | (scales[:, 1::2] << np.uint8(4))
+    return out.reshape(*x.shape[:-1], -1)
+
+
+def nvfp4_rows(x: np.ndarray, n_expert: int):
+    """float32 (n_expert, ..., 64k) -> (NVFP4 blocks (36 B: 4 ue4m3 scales, one per 16 values, + 32 index bytes;
+    tools/strata_quants.py's _nvfp4), the per-expert F32 scale).  One scale per expert, the way the engine's
+    experts.bin tail carries it: every block of the expert uses it."""
+    from gguf.quants import NVFP4
+    x = np.asarray(x, np.float32)
+    bs = x.reshape(-1, 64)
+    bpe = bs.shape[0] // n_expert
+    eamax = np.abs(x.reshape(n_expert, -1)).max(axis=1)
+    ed = np.where(eamax > 0, eamax / 12.0, 1e-4)
+    ebyte = NVFP4.fp32_to_ue4m3(ed)
+    escale = NVFP4.ue4m3_to_fp32(ebyte).astype(np.float32)
+    db = np.repeat(ebyte, bpe * 4)                      # one scale per 16-value group: every group of the expert
+    ds = np.repeat(escale, bpe * 4)
+    kv = np.frombuffer(_T.KVALUES_FP4, dtype=np.int8).astype(np.float32)
+    groups = bs.reshape(-1, 16)
+    idx = np.abs(groups[:, :, None] - ds[:, None, None].astype(np.float32) * kv).argmin(axis=2).astype(np.uint8)
+    out = np.empty((bs.shape[0], 36), np.uint8)
+    out[:, :4] = db.reshape(-1, 4)
+    nib = idx.reshape(-1, 4, 16)
+    out[:, 4:] = (nib[:, :, :8] | (nib[:, :, 8:] << np.uint8(4))).reshape(-1, 32)
+    return out.reshape(*x.shape[:-1], -1), escale
+
+
+def tokenizer():
+    """(tokens, merges, token_types): byte-level BPE with one token per byte, a few merges, two specials."""
+    from strata_tokenizer import BYTE_TO_UNICODE
+    tokens, types = ["<|endoftext|>"], [3]
+    for b in range(256):
+        tokens.append(BYTE_TO_UNICODE[b])
+        types.append(0)
+    merges, seen = [], set(tokens)
+    i = 0
+    while len(tokens) < VOCAB - 2:
+        # every pair of letters, in order: 676 combinations, enough for the merges the vocab needs
+        left, right = chr(97 + i % 26), chr(97 + (i // 26) % 26)
+        tok = left + right
+        if tok not in seen:
+            seen.add(tok)
+            tokens.append(tok)
+            types.append(0)
+            merges.append("%s %s" % (left, right))
+        i += 1
+    for special in ("<|think|>", "<|tool_call|>"):
+        tokens.append(special)
+        types.append(4)
+    return tokens, merges, types
+
+
+def build(path, seed: int = 7) -> pathlib.Path:
+    """Write the fixture GGUF; return its path.  Deterministic for a given seed."""
+    rng = np.random.RandomState(seed)
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    w = GGUFWriter(path, ARCH)
+
+    def add_f32(name, arr):
+        """F32 tensor: the bytes with their row structure kept, so the tensor directory gets [rows, cols]."""
+        arr = np.ascontiguousarray(arr, np.float32)
+        b = arr.view(np.uint8)
+        w.add_tensor(name, b.reshape(-1) if arr.ndim == 1 else b.reshape(arr.shape[0], arr.shape[1] * 4),
+                     raw_shape=None, raw_dtype=QT.F32)
+
+    # ---- geometry (trunk_geometry's keys) and the tokenizer's GGUF metadata
+    w.add_uint32("%s.embedding_length" % ARCH, N_EMBD)
+    w.add_uint32("%s.block_count" % ARCH, TRUNK + MTP)
+    w.add_uint32("%s.nextn_predict_layers" % ARCH, MTP)
+    w.add_uint32("%s.ssm.state_size" % ARCH, STATE)
+    w.add_uint32("%s.ssm.group_count" % ARCH, GROUPS)
+    w.add_uint32("%s.ssm.time_step_rank" % ARCH, VHEADS)
+    w.add_uint32("%s.hyper_connection.count" % ARCH, HC)
+    w.add_uint32("%s.hyper_connection.low_rank" % ARCH, HC_LR)
+    tokens, merges, types = tokenizer()
+    assert len(tokens) == VOCAB
+    w.add_string("tokenizer.ggml.model", "gpt2")
+    w.add_string("tokenizer.ggml.pre", "qwen35")
+    w.add_array("tokenizer.ggml.tokens", tokens)
+    w.add_array("tokenizer.ggml.merges", merges)
+    w.add_array("tokenizer.ggml.token_type", types)
+    w.add_uint32("tokenizer.ggml.eos_token_id", 0)
+    w.add_string("tokenizer.chat_template",
+                 "{% for m in messages %}{{ m.role }}: {{ m.content }}{% endfor %}")
+
+    def add_q(name, arr, qtype):
+        """Quantized tensor: the vendored quants' quantizers where they exist (Q8_0, BF16), the fixture's
+        hand-rolled ones where they do not (IQ2_XS, IQ4_NL, NVFP4, Q2_0); raw uint8 blocks + the byte shape."""
+        arr = np.asarray(arr, np.float32)
+        if qtype == QT.IQ4_NL:
+            blocks = iq4_nl_rows(arr)
+        elif qtype == QT.IQ2_XS:
+            blocks = iq2_xs_rows(arr)
+        else:
+            blocks = gq(arr, qtype)
+        w.add_tensor(name, np.ascontiguousarray(blocks, np.uint8), raw_shape=None, raw_dtype=qtype)
+
+    def add_u8(name, arr_u8, qtype):
+        w.add_tensor(name, np.ascontiguousarray(arr_u8, np.uint8), raw_shape=list(arr_u8.shape), raw_dtype=qtype)
+
+    def rnd(*shape):
+        return rng.standard_normal(shape).astype(np.float32) * 0.05
+
+    # ---- the global tensors: token_embd / output (native Q8_0) and the PLE table (dropped by sfarbic)
+    add_q("token_embd.weight", rnd(VOCAB, N_EMBD), QT.Q8_0)
+    add_q("output.weight", rnd(VOCAB, N_EMBD), QT.Q8_0)
+    add_q("per_layer_token_embd.weight", rnd(1024, N_EMBD), QT.IQ4_NL)
+
+    # ---- one layer of everything the packer exercises, for each block (0..TRUNK+MTP-1)
+    for l in range(TRUNK + MTP):
+        p = "blk.%d." % l
+        add_q(p + "attn_qkv_gate.weight", rnd(CONV + VALUE, N_EMBD), QT.Q8_0)   # fused: qkv | gate
+        add_f32(p + "attn_q_norm.weight", rnd(N_EMBD))
+        add_f32(p + "attn_k_norm.weight", rnd(N_EMBD))
+        for proj in ("attn_q_proj", "attn_k_proj", "attn_v_proj", "attn_o_proj", "ssm_out"):
+            add_q(p + proj + ".weight", rnd(N_EMBD, N_EMBD), QT.Q8_0)
+        add_f32(p + "attn_norm.weight", rnd(N_EMBD))
+        add_q(p + "ffn_gate_inp.weight", rnd(N_EXPERT, N_EMBD), QT.BF16)         # the router: BF16, dense kind 4
+        add_q(p + "hc_attn_down_inject.weight", rnd(HC_LR + HC, N_EMBD), QT.BF16)  # fused: down | inject
+        beta = gdq(gq(rnd(VHEADS + VHEADS, N_EMBD), QT.BF16), QT.BF16).astype(np.float32)
+        add_f32(p + "ssm_beta_alpha.weight", beta)               # F32 whose values are exactly BF16
+        # experts: the format mix; the MTP block gets the plain Q2_0 trio (it leaves with the trunk)
+        if l == 0:
+            gt, dt = QT.Q2_0, QT.IQ4_NL
+        elif l == 1:
+            gt, dt = QT.IQ2_XS, QT.IQ4_NL
+        elif l == 2:
+            gt, dt = QT.NVFP4, QT.Q8_0
+        else:
+            gt, dt = QT.Q2_0, QT.Q2_0
+        gate, up = rnd(N_EXPERT, N_FFX, N_EMBD), rnd(N_EXPERT, N_FFX, N_EMBD)
+        q2_row = N_EMBD // 64 * 18
+        if gt == QT.Q2_0:
+            add_u8(p + "ffn_gate_exps.weight", q2_0_blocks(gate.reshape(-1)).reshape(N_EXPERT, N_FFX, q2_row),
+                   QT.Q2_0)
+            add_u8(p + "ffn_up_exps.weight", q2_0_blocks(up.reshape(-1)).reshape(N_EXPERT, N_FFX, q2_row), QT.Q2_0)
+        elif gt == QT.NVFP4:
+            gb, gsc = nvfp4_rows(gate, N_EXPERT)
+            ub, usc = nvfp4_rows(up, N_EXPERT)
+            add_u8(p + "ffn_gate_exps.weight", gb, QT.NVFP4)
+            add_u8(p + "ffn_up_exps.weight", ub, QT.NVFP4)
+            # the ModelOpt scale tensors the NVFP4 tail is built from (tools/nvfp4_convert.py): the per-expert
+            # F32 scale every block of the expert carries
+            add_u8(p + "ffn_gate_exps.scale", gsc.view(np.uint8).reshape(N_EXPERT, 4), QT.F32)
+            add_u8(p + "ffn_up_exps.scale", usc.view(np.uint8).reshape(N_EXPERT, 4), QT.F32)
+        else:
+            add_q(p + "ffn_gate_exps.weight", gate, gt)
+            add_q(p + "ffn_up_exps.weight", up, gt)
+        if dt == QT.Q2_0:
+            add_u8(p + "ffn_down_exps.weight", q2_0_blocks(rnd(N_EXPERT, N_EMBD, N_FFX).reshape(-1))
+                   .reshape(N_EXPERT, N_EMBD, N_FFX // 64 * 18), QT.Q2_0)
+        else:
+            add_q(p + "ffn_down_exps.weight", rnd(N_EXPERT, N_EMBD, N_FFX), dt)
+        if l == 1:           # the six small PLE projections live under blk.1 in the real files
+            add_q(p + "ple_key.weight", rnd(64, N_EMBD), QT.Q8_0)
+            add_q(p + "ple_value.weight", rnd(64, N_EMBD), QT.BF16)
+            add_f32(p + "ple_conv1d.weight", rnd(64))
+
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return path
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--out", default="sfarbic_fixture.gguf")
+    ap.add_argument("--seed", type=int, default=7)
+    a = ap.parse_args()
+    p = build(a.out, a.seed)
+    print("sfarbic_fixture: %s (%.2f MiB, %d tensors)" % (p, p.stat().st_size / 2**20, _count(p)))
+    return 0
+
+
+def _count(path):
+    sys.path.insert(0, str(ROOT / "tools"))
+    import gguf_reader as G
+    return len(G.GGUFFile(path).tensors)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

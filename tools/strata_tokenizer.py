@@ -206,6 +206,12 @@ class Tokenizer:
                    list(md.get("tokenizer.ggml.token_type") or []) or None,
                    md.get("tokenizer.ggml.pre", "qwen35"), special)
 
+    @classmethod
+    def from_sfarbic(cls, path) -> "Tokenizer":
+        """The tokenizer straight out of a sfarbic file's TAG_TOKEN section (the blobs strata_tokenizer.extract
+        writes, length-prefixed): no temp files, the section is read once and parsed in memory."""
+        return tokenizer_from_files(_sfarbic_token_files(path))
+
     # -------------------------------------------------------------- the algorithm
     def _bpe(self, word: str) -> list[str]:
         """Merge `word` (already byte-mapped) by LOWEST RANK first, repeatedly - not left to right.
@@ -381,6 +387,49 @@ class Tokenizer:
 
     def decode(self, ids: list[int], errors: str = "replace") -> str:
         return b"".join(self.token_bytes(i) for i in ids).decode("utf-8", errors=errors)
+
+
+def tokenizer_from_files(files: dict) -> "Tokenizer":
+    """The pack's tokenizer/ files - or the blobs of a sfarbic's TAG_TOKEN section - as one Tokenizer: the same
+    objects tools/strata_tokenizer.extract writes (vocab.json maps token -> id, merges.txt one "a b" per line)."""
+    vocab = json.loads(files["vocab.json"].decode("utf-8"))          # {token: id}
+    by_id = {int(i): t for t, i in vocab.items()}
+    tokens = [by_id[i] for i in range(len(by_id))]
+    merges = files["merges.txt"].decode("utf-8").splitlines()
+    token_types = json.loads(files["token_type.json"]) if "token_type.json" in files else None
+    cfg = json.loads(files["tokenizer.json"].decode("utf-8")) if "tokenizer.json" in files else {}
+    return Tokenizer(tokens, merges, token_types, cfg.get("pre", "qwen35"), cfg.get("special_ids") or {})
+
+
+def _sfarbic_token_files(path) -> dict:
+    """The tokenizer blobs straight out of a sfarbic file's TAG_TOKEN section (u32 name_len, name, u64 size,
+    bytes, repeated): no temp files, the section is read once."""
+    import struct
+    with open(path, "rb") as f:
+        head = f.read(4096)
+        if head[:8] != b"SFARBIC\0":
+            raise ValueError("%s is not a sfarbic file" % path)
+        n_sections = struct.unpack_from("<I", head, 16)[0]
+        tok = None
+        for i in range(n_sections):
+            tag, _r, off, size = struct.unpack_from("<IIQQ", head, 24 + 24 * i)
+            if tag == 6:                                        # TAG_TOKEN
+                tok = (off, size)
+        if tok is None:
+            raise ValueError("%s has no TAG_TOKEN section" % path)
+        f.seek(tok[0])
+        blob = f.read(tok[1])
+    files, pos = {}, 0
+    while pos < len(blob):
+        (nlen,) = struct.unpack_from("<I", blob, pos)
+        pos += 4
+        name = blob[pos:pos + nlen].decode("utf-8")
+        pos += nlen
+        (size,) = struct.unpack_from("<Q", blob, pos)
+        pos += 8
+        files[name] = blob[pos:pos + size]
+        pos += size
+    return files
 
 
 # ------------------------------------------------------------------ incremental prompts (#567)

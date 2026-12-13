@@ -32,6 +32,11 @@ v4, so an older engine refuses it instead of misreading it.  Every other pack st
 tensors stored as F32 whose values are exactly BF16 (Swift 1.5) are written as BF16, the form the engine's router
 takes (so are the other F32 tensors the engine reads as BF16, when exact); anything else is refused.
 
+--sfarbic <path> writes the same pack as ONE file (the sfarbic format, tools/sfarbic.py): the index, the dense
+arena, the experts arena, the expert table and the tokenizer export are sections of it, the conversions record
+rides in the native GGUF's metadata, and the GGUF is not needed at runtime.  The pack folder and the GGUF keep
+working exactly as before.
+
 For ordinary quants, --compat-bf16 dequantizes the small projections that the engine reads as BF16, using
 round-to-nearest-even. This introduces BF16 rounding; it does not reconstruct the original full-precision
 weights. Experts, native attention projections, token embeddings, a Q2_0/Q8_0 PLE key and the disk-backed PLE
@@ -322,11 +327,10 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     return "2", data, len(data), rec
 
 
-def index_standalone(src, out, model: Model, geo: dict, compat_bf16: bool = False) -> int:
-    """Every non-expert tensor of the TRUNK: the floats the engine reads from the pack into dense.bin in the form it
-    reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF.  A
-    tensor the file fuses (FUSED) becomes its two split names.  Blocks after the trunk (an in-file MTP drafter) are
-    not packed: the trunk is what the engine runs, and native_experts.txt must name exactly the trunk's layers."""
+def build_standalone(model: Model, geo: dict, compat_bf16: bool):
+    """The standalone pack's index rows and dense arena in one pass (tools/sfarbic.py packs the same data into one
+    file): (rows, dense.bin bytes, conversion records, the --compat-bf16 list, n served natively).  Raises
+    ValueError(problems) when a tensor cannot be packed - nothing is written."""
     # One entry per OUTPUT tensor: (out name, ne0, ne1, native, kind, data, dst bytes, record, source bytes, type)
     items, problems = [], []
 
@@ -337,8 +341,7 @@ def index_standalone(src, out, model: Model, geo: dict, compat_bf16: bool = Fals
         if is_expert(t.name) or t.name in NOT_IN_PACK:
             continue
         if len(t.shape) > 2:
-            print("tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape)))
-            return 1
+            raise ValueError(["tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape))])
         if blk_layer(t.name) >= geo["layers"]:
             continue                                   # an in-file MTP block: a separate --mtp pack
         ne0 = int(t.shape[0])
@@ -347,9 +350,8 @@ def index_standalone(src, out, model: Model, geo: dict, compat_bf16: bool = Fals
         fused = fused_rows(suffix, geo)
         if fused is not None:
             if len(t.shape) != 2 or sum(rows for _, _, rows in fused) != ne1:
-                print("%s is [%d, %d], but the geometry's fused split is %s: not the layout this packer knows"
-                      % (t.name, ne0, ne1, " + ".join(str(rows) for _, _, rows in fused)))
-                return 1
+                raise ValueError(["%s is [%d, %d], but the geometry's fused split is %s: not the layout this packer knows"
+                                  % (t.name, ne0, ne1, " + ".join(str(rows) for _, _, rows in fused))])
             raw = tensor_bytes(mm, g, t)
             values = None
             prefix = name[:len(name) - len(suffix)]
@@ -397,32 +399,47 @@ def index_standalone(src, out, model: Model, geo: dict, compat_bf16: bool = Fals
         queue(name, ne0, ne1, False, kind, data, dst, rec, raw, t.type_name, p.name)
     # refused before anything is written: the previous pack stays as it was
     if problems:
+        raise ValueError(problems)
+    rows, dense = [], bytearray()
+    served = 0
+    converted, records = [], []
+    at = 0
+    for out_name, ne0, ne1, native, kind, data, dst, rec, src_raw, src_type, shard in items:
+        if native:
+            served += 1
+            rows.append([out_name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
+            continue
+        if rec is not None:
+            rec = {"name": out_name, "shard": shard, **rec,
+                   "source_sha256": hashlib.sha256(src_raw).hexdigest()}
+            records.append(rec)
+            if "--compat-bf16" in rec["method"]:          # the rounding the flag allowed
+                converted.append({"name": out_name, "source_type": src_type, "bytes": len(data)})
+        rows.append([out_name, "0", kind, str(at), str(len(data)), "0", str(dst), str(ne0), str(ne1),
+                     "0", "0", "1"] + ["0"] * 7)
+        dense += data
+        pad = (-len(data)) % ALIGN
+        dense += b"\0" * pad
+        at += len(data) + pad
+    return rows, bytes(dense), records, converted, served
+
+
+def index_standalone(src, out, model: Model, geo: dict, compat_bf16: bool = False) -> int:
+    """Every non-expert tensor of the TRUNK: the floats the engine reads from the pack into dense.bin in the form it
+    reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF.  A
+    tensor the file fuses (FUSED) becomes its two split names.  Blocks after the trunk (an in-file MTP drafter) are
+    not packed: the trunk is what the engine runs, and native_experts.txt must name exactly the trunk's layers."""
+    try:
+        rows, dense, records, converted, served = build_standalone(model, geo, compat_bf16)
+    except ValueError as e:
+        problems = e.args[0]
         for m in problems[:8]:
             print(m)
         if len(problems) > 8:
             print("... and %d more" % (len(problems) - 8))
         return 1
-    rows, at = [], 0
-    served = 0
-    converted, records = [], []
     with open(out / "dense.bin.tmp", "wb") as fo:
-        for out_name, ne0, ne1, native, kind, data, dst, rec, src_raw, src_type, shard in items:
-            if native:
-                served += 1
-                rows.append([out_name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
-                continue
-            if rec is not None:
-                rec = {"name": out_name, "shard": shard, **rec,
-                       "source_sha256": hashlib.sha256(src_raw).hexdigest()}
-                records.append(rec)
-                if "--compat-bf16" in rec["method"]:          # the rounding the flag allowed
-                    converted.append({"name": out_name, "source_type": src_type, "bytes": len(data)})
-            rows.append([out_name, "0", kind, str(at), str(len(data)), "0", str(dst), str(ne0), str(ne1),
-                         "0", "0", "1"] + ["0"] * 7)
-            fo.write(data)
-            pad = (-len(data)) % ALIGN
-            fo.write(b"\0" * pad)
-            at += len(data) + pad
+        fo.write(dense)
     write_index(out, rows, src, served, 0, publish=False)
     conv = out / "conversions.json.tmp"
     conv.write_text(json.dumps({
@@ -453,16 +470,21 @@ def index_standalone(src, out, model: Model, geo: dict, compat_bf16: bool = Fals
     return 0
 
 
-def write_index(out, rows, src, served, n_extra, publish=True):
+def index_text(rows, src, served):
+    """index.txt's text (the two header lines + the rows) and the arena size it describes."""
     at = 0
     for r in rows:
         r[5] = str(at)
         at += (int(r[6]) + ALIGN - 1) // ALIGN * ALIGN
+    text = ("# strata pack index v3 -- generated by tools/iq_pack.py (native experts) from %s\n"
+            "# align %d pool %d tensors %d\n" % (src.name, ALIGN, at, len(rows)))
+    return text + "".join(" ".join(r) + "\n" for r in rows), at
+
+
+def write_index(out, rows, src, served, n_extra, publish=True):
+    text, at = index_text(rows, src, served)
     with open(out / "index.txt.tmp", "w", encoding="utf-8", newline="\n") as fo:
-        fo.write("# strata pack index v3 -- generated by tools/iq_pack.py (native experts) from %s\n" % src.name)
-        fo.write("# align %d pool %d tensors %d\n" % (ALIGN, at, len(rows)))
-        for r in rows:
-            fo.write(" ".join(r) + "\n")
+        fo.write(text)
     if publish:
         (out / "index.txt.tmp").replace(out / "index.txt")
     print("index.txt: %d tensors, %d served natively, %d in extra.bin, arena %.2f GiB"
@@ -668,6 +690,32 @@ def hadamard_spec(meta: dict, layout, n_embd: int, n_ff: int):
     return "\n".join(lines) + "\n"
 
 
+def nvfp4_tails(model: Model, n_expert: int, l, ts):
+    """(n_expert, NVFP4_TAIL) bytes {s_gate, s_up, s_down, 0} of a layer with an NVFP4 projection; a projection in
+    another format gets exactly 1.0 (the engine multiplies by the tail unconditionally). None for a bad scale."""
+    s = [np.frombuffer(model.bytes("blk.%d.ffn_%s_exps.scale" % (l, r)).tobytes(), dtype=np.float32)
+         if t.type_name == "NVFP4" else np.ones(n_expert, dtype=np.float32) for t, r in zip(ts, ROLES)]
+    tail = np.zeros((n_expert, NVFP4_TAIL // 4), dtype=np.float32)
+    tail[:, 0], tail[:, 1], tail[:, 2] = s[0], s[1], s[2]
+    if not np.isfinite(tail).all() or (tail[:, :3] <= 0).any():
+        print("layer %d: a non-finite or non-positive NVFP4 scale" % l)
+        return None
+    return tail.view(np.uint8)
+
+
+def layer_blobs(model: Model, n_expert: int, l, blob, ts):
+    """(n_expert, blob): gate | up | down [| the NVFP4 scale tail] per expert; None for a bad NVFP4 scale."""
+    parts = [model.bytes(t.name).reshape(n_expert, -1) for t in ts]
+    if any(t.type_name == "NVFP4" for t in ts):
+        tail = nvfp4_tails(model, n_expert, l, ts)
+        if tail is None:
+            return None
+        parts.append(tail)
+    chunk = np.concatenate(parts, axis=1)
+    assert chunk.shape == (n_expert, blob)
+    return chunk
+
+
 def experts_source(model: Model, text: str, total: int) -> dict:
     """What experts.bin is cut from: the shards (names and sizes) and the hash of native_experts.txt (every
     per-role file and offset, the formats and the blob sizes).  A same-size experts.bin of another model or
@@ -689,7 +737,11 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--gguf", required=True, help="the model's shard 1")
     ap.add_argument("--base", help="optional: a Q2_0 canonical pack whose dense.bin holds the shared float tensors")
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", help="the pack folder (required unless --sfarbic names the single file)")
+    ap.add_argument("--sfarbic", help="write the one-file sfarbic format (PLAN .omc/sfarbic) to this path instead "
+                                      "of the pack folder: the tokenizer export and the conversions record fold "
+                                      "into the file; --experts-bin / --skip-experts do not apply (the experts "
+                                      "arena is always in the file)")
     ap.add_argument("--skip-experts", action="store_true", help="rewrite the index only")
     ap.add_argument("--compat-bf16", action="store_true",
                     help="dequantize small non-native projections to BF16 for ordinary Qwen4Exp GGUFs "
@@ -699,9 +751,14 @@ def main() -> int:
     a = ap.parse_args()
     if a.compat_bf16 and a.base:
         ap.error("--compat-bf16 cannot reuse --base dense weights")
+    if not a.out and not a.sfarbic:
+        ap.error("--out is required (or --sfarbic for the single file)")
     # HF snapshot files are symlinks to hash-named blobs. Keep the shard filename for discovery: .absolute(), not
     # .resolve(), which would follow the link to the blob and lose the -0000N-of-0000M name.
     src = pathlib.Path(a.gguf).absolute()
+    if a.sfarbic:
+        import sfarbic
+        return sfarbic.to_sfarbic(src, pathlib.Path(a.sfarbic), compat_bf16=a.compat_bf16)
     base = pathlib.Path(a.base).resolve() if a.base else None
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -749,30 +806,6 @@ def main() -> int:
     want = experts_source(model, text, offset)
     reuse = path.exists() and path.stat().st_size == offset and read_json(sidecar) == want
 
-    def nvfp4_tails(l, ts):
-        """(n_expert, NVFP4_TAIL) bytes {s_gate, s_up, s_down, 0} of a layer with an NVFP4 projection; a projection in
-        another format gets exactly 1.0 (the engine multiplies by the tail unconditionally). None for a bad scale."""
-        s = [np.frombuffer(model.bytes("blk.%d.ffn_%s_exps.scale" % (l, r)).tobytes(), dtype=np.float32)
-             if t.type_name == "NVFP4" else np.ones(n_expert, dtype=np.float32) for t, r in zip(ts, ROLES)]
-        tail = np.zeros((n_expert, NVFP4_TAIL // 4), dtype=np.float32)
-        tail[:, 0], tail[:, 1], tail[:, 2] = s[0], s[1], s[2]
-        if not np.isfinite(tail).all() or (tail[:, :3] <= 0).any():
-            print("layer %d: a non-finite or non-positive NVFP4 scale" % l)
-            return None
-        return tail.view(np.uint8)
-
-    def layer_blobs(l, blob, ts):
-        """(n_expert, blob): gate | up | down [| the NVFP4 scale tail] per expert; None for a bad NVFP4 scale."""
-        parts = [model.bytes(t.name).reshape(n_expert, -1) for t in ts]
-        if any(t.type_name == "NVFP4" for t in ts):
-            tail = nvfp4_tails(l, ts)
-            if tail is None:
-                return None
-            parts.append(tail)
-        chunk = np.concatenate(parts, axis=1)
-        assert chunk.shape == (n_expert, blob)
-        return chunk
-
     if reuse:
         # the sidecar names the shards by name and size, which a re-quantized or fine-tuned checkpoint of the same
         # geometry packed into the same folder can share: compare the first and last blobs of the first, middle and
@@ -783,7 +816,7 @@ def main() -> int:
                     f.seek(off + e * blob)
                     want_blob = b"".join(model.bytes(t.name).reshape(n_expert, -1)[e].tobytes() for t in ts)
                     if any(t.type_name == "NVFP4" for t in ts):
-                        tail = nvfp4_tails(l, ts)
+                        tail = nvfp4_tails(model, n_expert, l, ts)
                         want_blob += tail[e].tobytes() if tail is not None else b""
                     if f.read(blob) != want_blob:
                         reuse = False
@@ -844,7 +877,7 @@ def main() -> int:
         k = done.get("layers") if isinstance(done, dict) and done.get("want") == want else None
         if isinstance(k, int) and 0 < k <= len(layout) and part.stat().st_size >= (layout[k][3] if k < len(layout) else offset):
             l, gt, dt, off, blob, ts = layout[k - 1]
-            last = layer_blobs(l, blob, ts)
+            last = layer_blobs(model, n_expert, l, blob, ts)
             if last is not None:
                 with open(part, "rb") as f:
                     f.seek(off)
@@ -862,7 +895,7 @@ def main() -> int:
             fo.truncate(resume_at)       # whatever followed the last recorded layer is a partial write
             fo.seek(resume_at)
         for l, gt, dt, off, blob, ts in layout[start:]:
-            chunk = layer_blobs(l, blob, ts)
+            chunk = layer_blobs(model, n_expert, l, blob, ts)
             if chunk is None:
                 return 1
             fo.write(chunk.tobytes())
