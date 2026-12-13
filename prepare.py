@@ -189,6 +189,17 @@ def gguf_py_env() -> dict:
     return dict(os.environ)
 
 
+def _shard_holds_ple(shard: Path) -> bool:
+    """True when a GGUF shard carries per_layer_token_embd.weight (the PLE table): the sfarbic run's
+    --ple-gguf names it, since the one-file model carries no PLE table of its own."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import gguf_reader
+    try:
+        return any(t.name == "per_layer_token_embd.weight" for t in gguf_reader.GGUFFile(str(shard)).tensors)
+    except Exception:
+        return False
+
+
 # -------------------------------------------------------------------------------------------------- downloading
 def sha256_of(p: Path) -> str:
     h = hashlib.sha256()
@@ -353,8 +364,14 @@ def write_config(a, fam: dict, tag: str, pack: Path, shards: list[Path], mtp: Pa
             "--spec", "4", "--spec-min-p", "0.5", "--mtp", str(mtp / "rt"),
             "--max-context", str(a.context), "--kv", "int8", "--mmap-experts"]
     if CATALOG[a.model]["family"] == "gyro" and pack.suffix != ".sfarbic":
-        # the n-gram table rides inside the Gyro GGUF; a sfarbic is always noPLE, so it gets no --ple-gguf
+        # the n-gram table rides inside the Gyro GGUF
         args[len(head):len(head)] = ["--ple-gguf", str(shards[0])]
+    elif pack.suffix == ".sfarbic":
+        # a sfarbic carries no PLE table, so the engine requires --ple-gguf: name the shard that holds it
+        ple = next((s for s in shards if _shard_holds_ple(s)), None)
+        if ple is None:
+            fail("no model shard holds per_layer_token_embd.weight; the sfarbic run would have no PLE table")
+        args[len(head):len(head)] = ["--ple-gguf", str(ple)]
     profile = fam.get("profile")
     if profile and (ROOT / "data" / profile).exists():
         args += ["--expert-profile", str(ROOT / "data" / profile)]
