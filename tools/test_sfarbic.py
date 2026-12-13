@@ -122,8 +122,8 @@ class SfarbicTest(unittest.TestCase):
                     cut = FIX.CONV * (FIX.N_EMBD // 32 * 34)
                     self.assertEqual(t2[n1][1], payload[:cut])
                     self.assertEqual(t2[n2][1], payload[cut:])
-                elif suffix == "hc_attn_down_inject.weight":         # BF16 rows, split hc_lr | hc
-                    cut = FIX.HC_LR * (FIX.N_EMBD * 2)
+                elif suffix == "hc_attn_down_inject.weight": # BF16 rows, split hc_lr | hc
+                    cut = FIX.HC_LR * (FIX.HC * FIX.N_EMBD * 2)
                     self.assertEqual(t2[n1][1], payload[:cut])
                     self.assertEqual(t2[n2][1], payload[cut:])
                 else:                                                # ssm_beta_alpha: F32 -> BF16 rows, compare values

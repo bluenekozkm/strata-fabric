@@ -172,8 +172,29 @@ def tokenizer():
     return tokens, merges, types
 
 
-def build(path, seed: int = 7) -> pathlib.Path:
-    """Write the fixture GGUF; return its path.  Deterministic for a given seed."""
+def build(path, seed: int = 7, n_embd: int | None = None, n_ffx: int | None = None,
+          n_expert: int | None = None, state: int | None = None, groups: int | None = None,
+          vheads: int | None = None, hc_lr: int | None = None, n_head: int | None = None,
+          n_head_kv: int | None = None, exp_used: int | None = None) -> pathlib.Path:
+    """Write the fixture GGUF; return its path.  Deterministic for a given seed.
+
+    The geometry arguments override the module defaults and pick the shape the fixture is written for.  The
+    engine's kernels are compiled for one geometry (geometry.hpp's kCompiledGeometry: flash_next 2560/640/512, or
+    q4_lite 2048/512/256 for the Qwen4-35B-A3B class), and read_geometry refuses a model whose keys differ, so an
+    end-to-end run that actually executes the model needs a fixture at the compiled geometry.  The defaults keep
+    tools/test_sfarbic.py's tiny shape; the engine run passes the q4_lite values (n_embd=2048, n_ffx=512,
+    n_expert=256, state=128, groups=16, vheads=32, hc_lr=256)."""
+    G = globals()
+    N_EMBD = n_embd if n_embd is not None else G["N_EMBD"]
+    N_FFX = n_ffx if n_ffx is not None else G["N_FFX"]
+    N_EXPERT = n_expert if n_expert is not None else G["N_EXPERT"]
+    STATE = state if state is not None else G["STATE"]
+    GROUPS = groups if groups is not None else G["GROUPS"]
+    VHEADS = vheads if vheads is not None else G["VHEADS"]
+    HC_LR = hc_lr if hc_lr is not None else G["HC_LR"]
+    N_HEAD = n_head if n_head is not None else 16
+    N_HEAD_KV = n_head_kv if n_head_kv is not None else 2
+    EXP_USED = exp_used if exp_used is not None else 8
     rng = np.random.RandomState(seed)
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -186,15 +207,34 @@ def build(path, seed: int = 7) -> pathlib.Path:
         w.add_tensor(name, b.reshape(-1) if arr.ndim == 1 else b.reshape(arr.shape[0], arr.shape[1] * 4),
                      raw_shape=None, raw_dtype=QT.F32)
 
-    # ---- geometry (trunk_geometry's keys) and the tokenizer's GGUF metadata
+    # ---- geometry: the full qwen4exp key set at the shape this fixture is written for.  read_geometry needs
+    # embedding_length / expert_count / expert_used_count / attention.head_count / head_count_kv / block_count;
+    # the rest default to the compiled geometry when absent, but the fixture writes them so the same file reads
+    # the same on any build.  CONV / VALUE / HCD are derived exactly as the engine derives them.
+    CONV = 2 * STATE * GROUPS + STATE * VHEADS          # ssm conv channels
+    VALUE = STATE * VHEADS                              # ssm value dim (inner_size)
+    HCD = HC * N_EMBD                                   # hyper-connection dim
     w.add_uint32("%s.embedding_length" % ARCH, N_EMBD)
     w.add_uint32("%s.block_count" % ARCH, TRUNK + MTP)
     w.add_uint32("%s.nextn_predict_layers" % ARCH, MTP)
+    w.add_uint32("%s.expert_count" % ARCH, N_EXPERT)
+    w.add_uint32("%s.expert_used_count" % ARCH, min(EXP_USED, N_EXPERT))
+    w.add_uint32("%s.attention.head_count" % ARCH, N_HEAD)
+    w.add_uint32("%s.attention.head_count_kv" % ARCH, N_HEAD_KV)
+    w.add_uint32("%s.full_attention_interval" % ARCH, 4)
     w.add_uint32("%s.ssm.state_size" % ARCH, STATE)
     w.add_uint32("%s.ssm.group_count" % ARCH, GROUPS)
     w.add_uint32("%s.ssm.time_step_rank" % ARCH, VHEADS)
+    w.add_uint32("%s.ssm.conv_kernel" % ARCH, 4)
+    w.add_uint32("%s.ssm.inner_size" % ARCH, VALUE)
+    w.add_uint32("%s.attention.key_length" % ARCH, 256)
+    w.add_uint32("%s.rope.dimension_count" % ARCH, 64)
+    w.add_uint32("%s.attention.indexer.head_count" % ARCH, 4)
+    w.add_uint32("%s.attention.indexer.key_length" % ARCH, 128)
+    w.add_uint32("%s.attention.indexer.top_k" % ARCH, 2048)
     w.add_uint32("%s.hyper_connection.count" % ARCH, HC)
     w.add_uint32("%s.hyper_connection.low_rank" % ARCH, HC_LR)
+    w.add_uint32("%s.expert_feed_forward_length" % ARCH, N_FFX)
     tokens, merges, types = tokenizer()
     assert len(tokens) == VOCAB
     w.add_string("tokenizer.ggml.model", "gpt2")
@@ -224,29 +264,47 @@ def build(path, seed: int = 7) -> pathlib.Path:
     def rnd(*shape):
         return rng.standard_normal(shape).astype(np.float32) * 0.05
 
-    # ---- the global tensors: token_embd / output (native Q8_0) and the PLE table (dropped by sfarbic)
+    # ---- the global tensors: token_embd / output (native Q8_0), the output hyper-connections, and the PLE
+    # table (dropped by sfarbic).  Shapes mirror the real model; numpy (r, c) reads back as [c, r].
     add_q("token_embd.weight", rnd(VOCAB, N_EMBD), QT.Q8_0)
     add_q("output.weight", rnd(VOCAB, N_EMBD), QT.Q8_0)
+    add_q("output_hc_down.weight", rnd(HC_LR, HCD), QT.BF16)
+    add_q("output_hc_norm.weight", rnd(HCD), QT.F32)
+    add_q("output_hc_up.weight", rnd(HCD, HC_LR), QT.BF16)
     add_q("per_layer_token_embd.weight", rnd(1024, N_EMBD), QT.IQ4_NL)
 
-    # ---- one layer of everything the packer exercises, for each block (0..TRUNK+MTP-1)
+    # ---- one GDN layer (the real model's blk.0 tensor set) for each block (0..TRUNK+MTP-1)
     for l in range(TRUNK + MTP):
         p = "blk.%d." % l
-        add_q(p + "attn_qkv_gate.weight", rnd(CONV + VALUE, N_EMBD), QT.Q8_0)   # fused: qkv | gate
-        add_f32(p + "attn_q_norm.weight", rnd(N_EMBD))
-        add_f32(p + "attn_k_norm.weight", rnd(N_EMBD))
-        for proj in ("attn_q_proj", "attn_k_proj", "attn_v_proj", "attn_o_proj", "ssm_out"):
-            add_q(p + proj + ".weight", rnd(N_EMBD, N_EMBD), QT.Q8_0)
-        add_f32(p + "attn_norm.weight", rnd(N_EMBD))
-        add_q(p + "ffn_gate_inp.weight", rnd(N_EXPERT, N_EMBD), QT.BF16)         # the router: BF16, dense kind 4
-        add_q(p + "hc_attn_down_inject.weight", rnd(HC_LR + HC, N_EMBD), QT.BF16)  # fused: down | inject
+        add_q(p + "attn_qkv_gate.weight", rnd(CONV + VALUE, N_EMBD), QT.Q8_0)   # fused: conv | value
+        add_q(p + "ssm_conv1d.weight", rnd(CONV, 4), QT.F32)
+        add_q(p + "ssm_a", rnd(VHEADS), QT.F32)
+        add_q(p + "ssm_dt.bias", rnd(VHEADS), QT.F32)
+        add_q(p + "ssm_norm.weight", rnd(STATE), QT.F32)
         beta = gdq(gq(rnd(VHEADS + VHEADS, N_EMBD), QT.BF16), QT.BF16).astype(np.float32)
-        add_f32(p + "ssm_beta_alpha.weight", beta)               # F32 whose values are exactly BF16
-        # experts: the format mix; the MTP block gets the plain Q2_0 trio (it leaves with the trunk)
+        add_q(p + "ssm_beta_alpha.weight", beta, QT.F32)        # F32 whose values are exactly BF16
+        add_q(p + "ssm_out.weight", rnd(N_EMBD, VALUE), QT.Q8_0)
+        add_q(p + "hc_attn_down_inject.weight", rnd(HC_LR + HC, HCD), QT.BF16)  # fused: down | inject
+        add_q(p + "hc_attn_norm.weight", rnd(HCD), QT.F32)
+        add_q(p + "hc_attn_up.weight", rnd(HCD, HC_LR), QT.BF16)
+        add_q(p + "hc_ffn_down_inject.weight", rnd(HC_LR + HC, HCD), QT.BF16)
+        add_q(p + "hc_ffn_norm.weight", rnd(HCD), QT.F32)
+        add_q(p + "hc_ffn_up.weight", rnd(HCD, HC_LR), QT.BF16)
+        add_q(p + "ffn_gate_inp.weight", rnd(N_EXPERT, N_EMBD), QT.BF16)         # the router: BF16, dense kind 4
+        add_q(p + "ffn_gate_inp_shexp.weight", rnd(N_EMBD), QT.F32)
+        add_q(p + "ffn_gate_shexp.weight", rnd(N_FFX, N_EMBD), QT.Q8_0)
+        add_q(p + "ffn_up_shexp.weight", rnd(N_FFX, N_EMBD), QT.Q8_0)
+        add_q(p + "ffn_down_shexp.weight", rnd(N_EMBD, N_FFX), QT.Q8_0)
+        # experts: the format mix; the MTP block gets the plain Q2_0 trio (it leaves with the trunk).  IQ2_XS is
+        # the brute-force one (a (n, 512, 128) intermediate per subblock), so it is only used where that fits in
+        # memory: the tiny default fixture, not a 256-expert q4_lite one.
+        xs_fits = (N_EXPERT * N_FFX * N_EMBD // 256) * 512 * 128 * 4 <= (32 << 30)
         if l == 0:
             gt, dt = QT.Q2_0, QT.IQ4_NL
-        elif l == 1:
+        elif l == 1 and xs_fits:
             gt, dt = QT.IQ2_XS, QT.IQ4_NL
+        elif l == 1:
+            gt, dt = QT.Q2_0, QT.IQ4_NL
         elif l == 2:
             gt, dt = QT.NVFP4, QT.Q8_0
         else:
