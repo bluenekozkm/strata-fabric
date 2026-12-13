@@ -33,6 +33,8 @@
 #include <string>
 #include <vector>
 
+namespace strata::artifact { struct SfarbicFile; }   ///< strata/artifact/sfarbic.hpp: the one-file model
+
 namespace strata::core {
 
 /// What the loader had to DO for a tensor, decided by `tools/pack_index.py` and written into the index
@@ -118,12 +120,18 @@ public:
     /// With `skip`, the size of the compacted arena that holds every tensor EXCEPT the named ones.
     static bool pool_bytes(const std::string& pack_dir, uint64_t& out, std::string& err,
                            const std::set<std::string>* skip = nullptr);
+    /// The same over index.txt's TEXT (a sfarbic's TAG_INDEX section).
+    static bool pool_bytes_text(const std::string& index_text, uint64_t& out, std::string& err,
+                                const std::set<std::string>* skip = nullptr);
 
     /// The `code_bits` field of one row of `<pack_dir>/index.txt`, readable WITHOUT loading anything (0 = the
     /// pack stores the tensor unquantized, e.g. a --compat-bf16 key; -1 = no such row).  #326: the loader has
     /// to know this before it builds the skip set.
     static bool index_code_bits(const std::string& pack_dir, const std::string& name, int& code_bits,
                                 std::string& err);
+    /// The same over index.txt's TEXT (a sfarbic's TAG_INDEX section).
+    static bool index_code_bits_text(const std::string& index_text, const std::string& name, int& code_bits,
+                                     std::string& err);
 
     /// Load every tensor in `<pack_dir>/index.txt` into `arena_base`.
     ///
@@ -133,6 +141,11 @@ public:
     /// `resident == false`, and the other tensors are packed into the compacted arena `pool_bytes` sized.
     bool load(const std::string& pack_dir, void* arena_base, uint64_t arena_bytes, std::string& err,
               const std::set<std::string>* skip = nullptr);
+
+    /// The same load from a sfarbic file: the index rows from TAG_INDEX, the tensor bytes from TAG_DENSE
+    /// (a standalone pack's rows are all file 0 - the dense arena; any other file id is refused).
+    bool load_sfarbic(const artifact::SfarbicFile& sf, void* arena_base, uint64_t arena_bytes, std::string& err,
+                      const std::set<std::string>* skip = nullptr);
 
     /// A SKIPPED bf16 tensor's values read back from the pack file (the promoted-f32 and the raw 16-bit forms), for
     /// the host-side Q8_0 quantizer of STRATA_HC_Q8 (the tensor then has no copy in the arena).
@@ -151,9 +164,17 @@ public:
 private:
     friend class NativeDense;
     friend class MtpFixtureParity;   // src/core/mtp_fixture_parity.cpp: the two rows the drafter looks up by name
+    /// The load with the index text and the byte source given: `src_kind` 0 = a pack directory's files
+    /// (`dir`), 1 = a sfarbic's TAG_DENSE range (`dense`, `dense_size` bytes).  `load` and `load_sfarbic`
+    /// are this with the source chosen; everything below their entry points is shared.
+    bool load_from(const std::string& index_text, int src_kind, const std::string& dir, const uint8_t* dense,
+                   uint64_t dense_size, void* arena_base, uint64_t arena_bytes, std::string& err,
+                   const std::set<std::string>* skip);
     std::map<std::string, WeightRef> table_;
     LoadReport report_;
     std::string pack_dir_;
+    const uint8_t* sf_dense_ = nullptr;   ///< TAG_DENSE's bytes when the load came from a sfarbic (read_bf16_host,
+    uint64_t sf_dense_size_ = 0;          ///< load_hc_q8: the skipped bf16 rows read from the range, not a file)
 };
 
 }  // namespace strata::core

@@ -1540,8 +1540,13 @@ const uint8_t* FileExpertSource::io_blob(int64_t layer, int64_t expert) {
     return staged_blob(layer, expert);
 }
 
-bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err) {
-    close();
+namespace {
+// FileExpertSource's geometry check and per-layer offsets/sizes: shared by open() (the pack's experts.bin)
+// and open_range() (a sfarbic's TAG_EXPERTS).  `want` is the loaded layout's total; the offsets are the
+// layout's own (relative to the experts' start) until open_range shifts them.
+bool fes_geometry(int64_t n_layers, int64_t n_expert, std::vector<uint64_t>& layer_offsets,
+                  std::vector<uint64_t>& layer_blob_bytes, int64_t& blob_count_out, uint64_t& want_out,
+                  std::string& err) {
     if (n_layers <= 0 || n_expert <= 0) { err = "FileExpertSource: the geometry is empty"; return false; }
     const auto& layout = strata::kernels::cpu::expert_layout();
     if (layout.n_layers != n_layers || layout.n_expert != n_expert) {
@@ -1559,7 +1564,8 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
         return false;
     }
 
-    std::vector<uint64_t> layer_offsets((size_t) n_layers), layer_blob_bytes((size_t) n_layers);
+    layer_offsets.assign((size_t) n_layers, 0);
+    layer_blob_bytes.assign((size_t) n_layers, 0);
     const uint64_t want = layout.total;
     if (want == 0 || want > (uint64_t) std::numeric_limits<size_t>::max()) {
         err = "FileExpertSource: the loaded expert layout has an invalid size";
@@ -1611,6 +1617,19 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
             return false;
         }
     }
+    blob_count_out = (int64_t) blob_count;
+    want_out = want;
+    return true;
+}
+}  // namespace
+
+bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err) {
+    close();
+    std::vector<uint64_t> layer_offsets, layer_blob_bytes;
+    int64_t blob_count = 0;
+    uint64_t want = 0;
+    if (!fes_geometry(n_layers, n_expert, layer_offsets, layer_blob_bytes, blob_count, want, err)) return false;
+    const auto& layout = strata::kernels::cpu::expert_layout();
     const std::string path = pack_dir + "/experts.bin";
     if (layout.native && !gguf_.empty() && !std::filesystem::exists(path)) {
         // CS-T: no experts.bin - the model's GGUF shards, read in place
@@ -1702,13 +1721,86 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
     base_ = (const uint8_t*) view;
     paths_.assign(1, path);   // #286: open_direct opens it again with O_DIRECT
 #endif
-    blobs_ = (int64_t) blob_count;
+    blobs_ = blob_count;
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     mapped_bytes_ = want;
     layer_offsets_ = std::move(layer_offsets);
     layer_blob_bytes_ = std::move(layer_blob_bytes);
     record_inputs(path, gguf_, layout, false);
+    return true;
+}
+
+bool FileExpertSource::open_range(const uint8_t* file_base, uint64_t sec_off, uint64_t sec_bytes,
+                                  const std::string& path, int64_t n_layers, int64_t n_expert, std::string& err) {
+    close();
+    if (file_base == nullptr) { err = "FileExpertSource: no mapping given"; return false; }
+    std::vector<uint64_t> layer_offsets, layer_blob_bytes;
+    int64_t blob_count = 0;
+    uint64_t want = 0;
+    if (!fes_geometry(n_layers, n_expert, layer_offsets, layer_blob_bytes, blob_count, want, err)) return false;
+    // The section IS the arena: its size must be exactly what the layout says, or the last blobs would fault
+    if (sec_bytes != want) {
+        char buf[300];
+        std::snprintf(buf, sizeof buf,
+                      "FileExpertSource: the sfarbic's expert section is %llu B but the loaded expert layout "
+                      "requires %llu B - this is not the file this geometry came from",
+                      (unsigned long long) sec_bytes, (unsigned long long) want);
+        err = buf;
+        return false;
+    }
+    if (sec_off > ~0ull - want) { err = "FileExpertSource: the expert section's offset overflows"; return false; }
+    // ABSOLUTE offsets: the mapping reads (mapped_blob), the pread spans (spans) and the unbuffered reads
+    // (read_direct) all address the section inside the whole file
+    for (uint64_t& off : layer_offsets) off += sec_off;
+#if defined(_WIN32)
+    // Windows has no borrowed mapping: map the whole file here (base_ then belongs to this source, and the
+    // absolute offsets address the section inside it)
+    const int wide = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    std::vector<wchar_t> wpath((size_t) (wide > 0 ? wide : 1));
+    if (wide > 0) MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wide);
+    file_ = CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file_ == INVALID_HANDLE_VALUE) { err = "FileExpertSource: cannot open " + path; return false; }
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx((HANDLE) file_, &sz)) {
+        CloseHandle((HANDLE) file_); file_ = nullptr;
+        err = "FileExpertSource: cannot size " + path;
+        return false;
+    }
+    mapping_ = CreateFileMappingW((HANDLE) file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (mapping_ == nullptr) {
+        CloseHandle((HANDLE) file_); file_ = nullptr;
+        err = "FileExpertSource: CreateFileMapping failed on " + path;
+        return false;
+    }
+    void* view = MapViewOfFile((HANDLE) mapping_, FILE_MAP_READ, 0, 0, 0);
+    if (view == nullptr) {
+        CloseHandle((HANDLE) mapping_); mapping_ = nullptr;
+        CloseHandle((HANDLE) file_); file_ = nullptr;
+        err = "FileExpertSource: MapViewOfFile failed on " + path;
+        return false;
+    }
+    base_ = (const uint8_t*) view;
+#else
+    // the caller's mapping stays the base_ (owns_base_ false: close() leaves it alone); this source's own
+    // descriptor serves the preads (spans, io_blob) and the fadvise
+    fd_ = ::open(path.c_str(), O_RDONLY);
+    if (fd_ < 0) { err = "FileExpertSource: cannot open " + path; return false; }
+    base_ = file_base;
+#endif
+#if defined(_WIN32)
+    owns_base_ = true;   // the mapping above belongs to this source
+#else
+    owns_base_ = false;  // base_ is the caller's mapping: close() leaves it alone (fd_ is this source's)
+#endif
+    paths_.assign(1, path);   // #286: open_direct opens it again with O_DIRECT
+    blobs_ = blob_count;
+    n_layers_ = n_layers;
+    n_expert_ = n_expert;
+    mapped_bytes_ = sec_off + want;
+    layer_offsets_ = std::move(layer_offsets);
+    layer_blob_bytes_ = std::move(layer_blob_bytes);
+    record_inputs(path, std::string(), strata::kernels::cpu::expert_layout(), false);
     return true;
 }
 
@@ -1805,14 +1897,14 @@ void FileExpertSource::close() {
     io_pf_jobs_.store(0); io_pf_blobs_.store(0); io_pf_skips_.store(0); io_pf_dropped_.store(0);
     io_pf_used_.store(0); io_pf_unused_.store(0); io_crit_us_.store(0); io_crit_n_.store(0);
 #if defined(_WIN32)
-    if (base_ != nullptr && !unmapped_) UnmapViewOfFile((LPCVOID) base_);
+    if (base_ != nullptr && !unmapped_ && owns_base_) UnmapViewOfFile((LPCVOID) base_);
     unmapped_ = false;
     if (mapping_ != nullptr) CloseHandle((HANDLE) mapping_);
     if (file_ != nullptr) CloseHandle((HANDLE) file_);
     mapping_ = nullptr;
     file_ = nullptr;
 #else
-    if (base_ != nullptr) munmap((void*) base_, (size_t) mapped_bytes_);
+    if (base_ != nullptr && owns_base_) munmap((void*) base_, (size_t) mapped_bytes_);
     if (fd_ >= 0) ::close(fd_);
     fd_ = -1;
 #endif
@@ -6257,8 +6349,17 @@ ArenaExpertSource::~ArenaExpertSource() { close(); }
 bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, int threads,
                              std::string& err, uint64_t max_pinned_bytes,
                              const std::string& shared_arena_file) {
+    return open_range(pack_dir + "/experts.bin", 0, 0, n_layers, n_expert, threads, err, max_pinned_bytes,
+                      shared_arena_file);
+}
+
+// The one body: `sec_bytes` 0 = the whole file at `path` (a pack's experts.bin); otherwise `path` holds the
+// arena in [sec_off, sec_off + sec_bytes) (a sfarbic's TAG_EXPERTS) and every read addresses it in place.
+bool ArenaExpertSource::open_range(const std::string& path, uint64_t sec_off, uint64_t sec_bytes, int64_t n_layers,
+                                   int64_t n_expert, int threads, std::string& err, uint64_t max_pinned_bytes,
+                                   const std::string& shared_arena_file) {
     close();
-    const std::string path = pack_dir + "/experts.bin";
+    const bool in_range = sec_bytes != 0;
     // plan v0.3 P6: the layout (canonical, or a native pack's per-layer blobs) was loaded by the driver
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     if (lay.n_layers != n_layers || lay.n_expert != n_expert) {
@@ -6269,7 +6370,8 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     const uint64_t want = lay.total;
 
     // plan v0.3 P6: no experts.bin in a native pack -> the experts come straight from the GGUF
-    const bool from_gguf = !std::ifstream(path, std::ios::binary) && lay.native && !lay.gguf_off.empty() && !gguf_.empty();
+    const bool from_gguf = !in_range && !std::ifstream(path, std::ios::binary) && lay.native &&
+                           !lay.gguf_off.empty() && !gguf_.empty();
     // SIZE CHECK BEFORE THE ALLOCATION, not after.  A wrong pack should name the two numbers rather than spend
     // 34 GB and a minute of loading first.
     if (from_gguf) {
@@ -6277,6 +6379,17 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         // dimensions and inside its file - before the allocation, so a pack of another model or a truncated
         // shard is a message rather than an arena of plausible wrong experts
         if (!check_experts_gguf(gguf_, lay, err)) { err = "ArenaExpertSource: " + err; return false; }
+    } else if (in_range) {
+        if (sec_bytes != want) {
+            char buf[400];
+            std::snprintf(buf, sizeof buf,
+                          "ArenaExpertSource: %s's expert section is %llu B but %lld layers x %lld experts (blobs up "
+                          "to %lld B) make %llu B - this is not the file this geometry came from",
+                          path.c_str(), (unsigned long long) sec_bytes, (long long) n_layers, (long long) n_expert,
+                          (long long) blob, (unsigned long long) want);
+            err = buf;
+            return false;
+        }
     } else {
         std::ifstream f(path, std::ios::binary | std::ios::ate);
         if (!f) { err = "ArenaExpertSource: cannot open " + path; return false; }
@@ -6306,13 +6419,19 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     if (arena_mmap) {
         const uint64_t file_bytes = want + (uint64_t) blob;
         uint64_t have = 0;
-        {
+        off_t map_off = 0;
+        if (in_range) {
+            // a sfarbic's section: map [sec_off, sec_off + file_bytes) of the file itself.  The section is
+            // 4096-aligned (the format's rule); the spare blob reaches into the next section, read-only.
+            if ((sec_off & 4095) != 0) { err = "ArenaExpertSource: the expert section is not 4096-aligned"; return false; }
+            map_off = (off_t) sec_off;
+        } else {
             std::ifstream f(path, std::ios::binary | std::ios::ate);
             if (f) have = (uint64_t) f.tellg();
         }
-        if (have == file_bytes) {
+        if (have == file_bytes || in_range) {
             const int fd = ::open(path.c_str(), O_RDONLY);
-            void* v = fd >= 0 ? mmap(nullptr, (size_t) file_bytes, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+            void* v = fd >= 0 ? mmap(nullptr, (size_t) file_bytes, PROT_READ, MAP_SHARED, fd, map_off) : MAP_FAILED;
             if (fd >= 0) ::close(fd);
             if (v == MAP_FAILED) { err = "ArenaExpertSource: mmap of " + path + " failed"; return false; }
             map_ = v;
@@ -6490,14 +6609,16 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 
     uint64_t pack_hash = 0;
     if (!shared_arena_file.empty() &&
-        !shared_arena_pack_hash(pack_dir, path, gguf_, lay, pack_hash, err)) return false;
+        !shared_arena_pack_hash(std::filesystem::path(path).parent_path().string(), path, gguf_, lay, pack_hash, err))
+        return false;
 
     // one layer per registration slice, so no expert straddles two registrations.  The arena is one blob
     // longer than the file: a copy of a whole VRAM slot (the largest blob) may then start at any expert.
+    // `loff` are FILE offsets: for a sfarbic's section they carry the section's place in the file.
     std::vector<uint64_t> bounds, loff, lbytes;
     for (int64_t l = 0; l < n_layers; ++l) {
         bounds.push_back(lay.layer_offset(l));
-        loff.push_back(lay.layer_offset(l));
+        loff.push_back(lay.layer_offset(l) + (in_range ? sec_off : 0));
         lbytes.push_back(lay.blob_bytes(l) * (uint64_t) n_expert);
     }
     bounds.push_back(want);
@@ -6518,6 +6639,18 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             at += s * (uint64_t) n_expert;
         }
         pad_.total = at;
+    }
+    if (in_range) {
+        // A sfarbic section's file offsets (loff) carry sec_off, but the arena stays PACKED: the loader seeks at
+        // loff and lands each layer at this map's dst_off (the packed layer offsets), stride == blob (no padding).
+        pad_ = PadMap{};
+        for (int64_t l = 0; l < n_layers; ++l) {
+            pad_.dst_off.push_back(lay.layer_offset(l));
+            pad_.blob.push_back(lay.blob_bytes(l));
+            pad_.stride.push_back(lay.blob_bytes(l));
+        }
+        pad_.total = want;
+        padded_ = true;
     }
     const uint64_t arena_bytes = padded_ ? pad_.total : want;   // the spare blob below comes on top, as before
     // Pin by need: the pairs set_pin_priority gave, as byte ranges in priority order.  Neighbours (adjacent blobs) merge

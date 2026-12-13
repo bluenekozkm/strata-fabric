@@ -164,6 +164,7 @@
 #define NOMINMAX   // gguf_reader.hpp includes windows.h
 #endif
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/sfarbic.hpp"
 #include "strata/core/family_layout.hpp"
 #if defined(STRATA_HAVE_QWEN35)
 #include "strata/qwen35/engine.hpp"
@@ -756,6 +757,11 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
 
 struct Options {
     std::string pack = "pack/full";
+    /// --sfarbic: the whole model in ONE file (tools/sfarbic.py).  It supplies BOTH families - the pack's
+    /// index/dense/experts-table sections and the native GGUF - from one mapping; --pack and --native do
+    /// not apply with it (an error), and it is always no-PLE.
+    std::string sfarbic;
+    bool pack_given = false;          ///< --pack was given explicitly (sfarbic + --pack is an error)
     std::vector<int64_t> tokens;      // the prompt, PRE-TOKENIZED
     int64_t max_new = 16;
     int64_t max_context = 4096;
@@ -1202,6 +1208,9 @@ void usage() {
                  "strata generate --pack DIR --tokens \"1,2,3\" [options]\n"
                  "\n"
                  "  --pack DIR           the pack directory (default pack/full)\n"
+                 "  --sfarbic PATH       the whole model in ONE file (tools/sfarbic.py): supplies the pack and\n"
+                 "                       --native's GGUF from one mapping; always no-PLE, no --ple-gguf, and\n"
+                 "                       --pack / --native do not apply with it\n"
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
                  "  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every\n"
@@ -3910,12 +3919,44 @@ int main(int argc, char** argv) {
 #endif
         break;
     }
+    // --sfarbic: the whole model in ONE file.  Opened and mapped here - before the family switch below,
+    // which reads the arch from TAG_NATIVE's GGUF - and its TAG_NATIVE range is registered under the
+    // file's own path, so every path-based GGUF reader (the switch, geometry, NativeDense/NativeHead/
+    // NativeEmbed, the session identity) reads the section without knowing about sfarbic.  The mapping
+    // lives in `sfarbic_file` for the whole run.
+    strata::artifact::SfarbicFile sfarbic_file;
+    {
+        const char* sf_arg = nullptr;
+        for (int i = 1; i + 1 < argc; ++i)
+            if (std::strcmp(argv[i], "--sfarbic") == 0) { sf_arg = argv[i + 1]; break; }
+        if (sf_arg != nullptr) {
+            std::string serr;
+            if (!sfarbic_file.open(sf_arg, serr)) {
+                std::fprintf(stderr, "strata generate: %s\n", serr.c_str());
+                return 1;
+            }
+            // every section the engine reads must be there: a clear refusal now beats a null pointer mid-load
+            for (const uint32_t tag : {strata::artifact::kSfarbicTagNative, strata::artifact::kSfarbicTagIndex,
+                                       strata::artifact::kSfarbicTagDense, strata::artifact::kSfarbicTagExperts,
+                                       strata::artifact::kSfarbicTagTable}) {
+                if (sfarbic_file.find(tag) == nullptr) {
+                    std::fprintf(stderr, "strata generate: %s has no TAG_%s section\n", sf_arg,
+                                 strata::artifact::sfarbic_tag_name(tag));
+                    return 1;
+                }
+            }
+            strata::gguf_ranges::put(sf_arg, sfarbic_file.section(strata::artifact::kSfarbicTagNative),
+                                     sfarbic_file.section_size(strata::artifact::kSfarbicTagNative));
+        }
+    }
 #if defined(STRATA_HAVE_QWEN35)
     // **THE FAMILY SWITCH.**  A Qwen3.6-35B-A3B file (GGUF architecture qwen35moe) runs on its own engine path
     // (src/qwen35), decided here from the file's header before any of this engine's state exists; every other file
-    // goes on below exactly as before.  Only the architecture string is read (the header of --native's shard).
+    // goes on below exactly as before.  Only the architecture string is read (the header of --native's shard;
+    // --sfarbic's, through the range registered above).
     for (int i = 1; i + 1 < argc; ++i) {
-        if (std::strcmp(argv[i], "--native") != 0 && std::strcmp(argv[i], "--model") != 0) continue;
+        if (std::strcmp(argv[i], "--native") != 0 && std::strcmp(argv[i], "--model") != 0 &&
+            std::strcmp(argv[i], "--sfarbic") != 0) continue;
         bool qwen35 = false;
         try {
             const strata::GgufFile meta(strata::gguf_split_paths(argv[i + 1]).front());
@@ -3951,7 +3992,8 @@ int main(int argc, char** argv) {
         bool parsed = true;
         if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--gpu") { (void) next("--gpu"); }   // applied at startup, before any CUDA call
-        else if (a == "--pack") o.pack = next("--pack");
+        else if (a == "--pack") { o.pack = next("--pack"); o.pack_given = true; }
+        else if (a == "--sfarbic") o.sfarbic = next("--sfarbic");
         else if (a == "--tokens") {
             if (have_tokens) { std::fprintf(stderr, "supply one token input only\n"); return 2; }
             std::string e;
@@ -5175,6 +5217,19 @@ int main(int argc, char** argv) {
         const long long wr = w ? std::atoll(w) : 0;
         if (n > 0 && n < o.adapt_every && wr > 0) { o.adapt_warm_every = n; o.adapt_warm_rounds = wr; }
     }
+    // --sfarbic: ONE file supplies both families.  Validated here, before the --native preset block below
+    // reuses it: native_preset = the sfarbic path gives native_shards / native_head_gguf / native_dense_gguf
+    // the file, and the gguf_ranges registry (set before the family switch) makes every path-based GGUF
+    // read hit the TAG_NATIVE section.  sfarbic carries no PLE table: no-PLE is forced.
+    if (!o.sfarbic.empty()) {
+        std::string serr;
+        if (!strata::artifact::sfarbic_check_options(o.pack_given, !o.native_preset.empty(), !o.ple_gguf.empty(), serr)) {
+            std::fprintf(stderr, "strata generate: %s\n", serr.c_str());
+            return 2;
+        }
+        o.no_ple = true;
+        o.native_preset = o.sfarbic;
+    }
     strata::core::layer_set_shared_early(!o.shared_late);
     if (!o.native_preset.empty()) {
         try {
@@ -5202,7 +5257,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --native %s: %s\n", o.native_preset.c_str(), e.what());
             return 2;
         }
-        if (o.no_ple || o.ple_gguf.empty()) {
+        if (o.sfarbic.empty() && (o.no_ple || o.ple_gguf.empty())) {
             std::fprintf(stderr, "strata generate: --native requires --ple-gguf (the PLE key is native too), and no "
                                  "shard of the model holds per_layer_token_embd.weight\n");
             return 2;
@@ -5212,20 +5267,29 @@ int main(int argc, char** argv) {
         o.native_bf16 = o.native_bf16_extra = true;
         o.native_ple_key = o.native_moe_combine = o.native_gdn = o.native_router = true;
         o.native_qsa = o.native_qsa_indexer = o.native_rope = o.native_ple_postops = true;
+        if (!o.sfarbic.empty()) {
+            // sfarbic carries no PLE table: the PLE key and its post-ops stay off (the rest of the native set is
+            // exactly what a --native pack runs)
+            o.native_ple_key = o.native_ple_postops = false;
+        }
         if (o.native_head_gguf.empty()) o.native_head_gguf = o.native_preset;
         if (o.native_dense_gguf.empty()) {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native), then the PLE shard: a split
             // may put any layer in any shard (Swift's GGUFs: layers 13-47 in shard 2, the PLE table in shard 1)
             o.native_dense_gguf = o.native_shards;
-            // a PLE-only table (tools/ple_fp8_pack.py: architecture strata-ple) holds no projections
-            bool ple_only = false;
-            try {
-                strata::GgufFile pg(o.ple_gguf);
-                if (const strata::MetaValue* v = pg.get("general.architecture")) ple_only = v->s == "strata-ple";
-            } catch (const std::exception&) {}
-            if (!ple_only &&
-                std::find(o.native_dense_gguf.begin(), o.native_dense_gguf.end(), o.ple_gguf) == o.native_dense_gguf.end())
-                o.native_dense_gguf.push_back(o.ple_gguf);
+            if (!o.sfarbic.empty()) {
+                // a sfarbic has no PLE table and no PLE shard: the one file is every shard (its TAG_NATIVE range)
+            } else {
+                // a PLE-only table (tools/ple_fp8_pack.py: architecture strata-ple) holds no projections
+                bool ple_only = false;
+                try {
+                    strata::GgufFile pg(o.ple_gguf);
+                    if (const strata::MetaValue* v = pg.get("general.architecture")) ple_only = v->s == "strata-ple";
+                } catch (const std::exception&) {}
+                if (!ple_only &&
+                    std::find(o.native_dense_gguf.begin(), o.native_dense_gguf.end(), o.ple_gguf) == o.native_dense_gguf.end())
+                    o.native_dense_gguf.push_back(o.ple_gguf);
+            }
         }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         // CUDA, a file that carries the hyper-connection projections as Q8_0 (Unsloth's UD-* files): the Q8_0 read is on by default (owner yes
@@ -5430,7 +5494,20 @@ int main(int argc, char** argv) {
     // come from the model file) and runs its experts in verify windows only (--spec).
     {
         const strata::core::ModelGeometry& g0 = strata::core::kCompiledGeometry;
-        if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
+        bool lay_ok;
+        if (!o.sfarbic.empty()) {
+            // the table text (native_experts.txt + the hadamard suffix when flags bit0) from TAG_TABLE
+            std::string table_text, hadamard_text;
+            if (!strata::artifact::sfarbic_table_parts(sfarbic_file, table_text, hadamard_text, err)) {
+                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                return 1;
+            }
+            lay_ok = strata::kernels::cpu::expert_layout_load_text(table_text, hadamard_text, g0.n_layers,
+                                                                   g0.n_expert, err);
+        } else {
+            lay_ok = strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err);
+        }
+        if (!lay_ok) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -5809,8 +5886,10 @@ int main(int argc, char** argv) {
     if (native_pack) {
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
             (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
-            std::fprintf(stderr, "strata generate: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) "
-                                 "and --prefill CHUNK\n", o.pack.c_str());
+            std::fprintf(stderr, "strata generate: %s is a native (IQ) pack: it needs %s, --spec T (T >= 2) "
+                                 "and --prefill CHUNK\n",
+                         o.sfarbic.empty() ? o.pack.c_str() : o.sfarbic.c_str(),
+                         o.sfarbic.empty() ? "--native SHARD1" : "--sfarbic (given)");
             return 2;
         }
         const auto embed_t0 = std::chrono::steady_clock::now();
@@ -5822,7 +5901,8 @@ int main(int argc, char** argv) {
         strata::core::set_native_embed(&native_embed);
         std::fprintf(stderr, "strata generate: native pack: %s experts (largest blob %.2f MB), token embedding "
                              "%s %s (%.0f MiB, %.1f s)\n",
-                     o.pack.c_str(), (double) strata::kernels::cpu::expert_layout().max_blob / 1e6,
+                     o.sfarbic.empty() ? o.pack.c_str() : o.sfarbic.c_str(),
+                     (double) strata::kernels::cpu::expert_layout().max_blob / 1e6,
                      strata::ggml_type_name((uint32_t) native_embed.type()),
                      native_embed.in_vram() ? "in VRAM" : "in mapped host memory",
                      (double) native_embed.bytes() / 1048576.0,
@@ -5830,6 +5910,18 @@ int main(int argc, char** argv) {
     }
     // Plan v0.3 P1: tensors served in native form are not also loaded in canonical form (~2.7 GB of VRAM back
     // to the expert cache with --native).  `--keep-canonical` loads both, as before.
+    // The pack's index.txt as TEXT: the file for a pack folder, the TAG_INDEX section for a sfarbic.
+    auto index_text = [&]() -> std::string {
+        if (!o.sfarbic.empty()) return sfarbic_file.section_text(strata::artifact::kSfarbicTagIndex);
+        std::FILE* f = std::fopen((o.pack + "/index.txt").c_str(), "rb");
+        if (!f) return std::string();
+        std::string text;
+        char buf[65536];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
+        std::fclose(f);
+        return text;
+    };
     std::set<std::string> skip;
     if (!o.keep_canonical) {
         if (!o.native_dense_gguf.empty() &&
@@ -5841,7 +5933,7 @@ int main(int argc, char** argv) {
         // the PLE module validates its canonical key at construction (8 MB); a native pack has none to load
         if (!native_pack) skip.erase("blk.1.ple_key.weight");
         // #326: a --compat-bf16 pack (OrcaRouter IQ3_XXS) keeps its BF16 key in the arena
-        if (native_pack && !strata::core::NativeDense::keep_unquantized_ple_key(o.pack, skip, err)) {
+        if (native_pack && !strata::core::NativeDense::keep_unquantized_ple_key_text(index_text(), skip, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -5849,7 +5941,7 @@ int main(int argc, char** argv) {
         // STRATA_HC_Q8=1 (single GPU): the layers' hyper-connection down / up projections live only as Q8_0 (NativeDense
         // quantizes them from the pack file), so their bf16 copy is not loaded
         if (!o.native_dense_gguf.empty() && !multi_gpu && strata::core::NativeDense::hc_q8_requested())
-            strata::core::NativeDense::add_hc_skip(o.pack, skip);
+            strata::core::NativeDense::add_hc_skip_text(index_text(), skip);
     }
     // Layer split: every GPU holds only the dense weights of ITS layers (the PLE tensors stay everywhere).
     // Without this each card keeps a full copy (~3.4 GB for the Coder) that its stage never reads - VRAM the
@@ -5880,7 +5972,10 @@ int main(int argc, char** argv) {
         sw::Model wm;
         uint64_t pool_est = 0;
         std::string perr;
-        if (strata::core::WeightTable::pool_bytes(o.pack, pool_est, perr, skip.empty() ? nullptr : &skip)) {
+        const bool pb_ok = o.sfarbic.empty()
+                               ? strata::core::WeightTable::pool_bytes(o.pack, pool_est, perr, skip.empty() ? nullptr : &skip)
+                               : strata::core::WeightTable::pool_bytes_text(index_text(), pool_est, perr, skip.empty() ? nullptr : &skip);
+        if (pb_ok) {
             wm.dense_mib = (int64_t) ((pool_est + (o.native_dense_gguf.empty() ? 0 : pool_est * 138 / 100)) >> 20);
             std::vector<int> devs{primary_device};
             devs.insert(devs.end(), split_devs.begin(), split_devs.end());
@@ -5984,18 +6079,20 @@ int main(int argc, char** argv) {
     // tier's routing-aware prefetch (RouterLookahead, below) copies all of them from CUDA0's arena, and would
     // otherwise turn itself off
     auto add_foreign = [&](int64_t lb, int64_t le, std::set<std::string>& out, bool keep_routers) {
-        std::FILE* f = std::fopen((o.pack + "/index.txt").c_str(), "rb");
-        if (!f) return;
-        char line[1024], name[256];
-        while (std::fgets(line, sizeof line, f)) {
-            if (line[0] == '#' || std::sscanf(line, "%255s", name) != 1) continue;
+        const std::string text = index_text();
+        for (size_t at = 0; at < text.size();) {
+            size_t nl = text.find('\n', at);
+            std::string line = text.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+            at = nl == std::string::npos ? text.size() : nl + 1;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            char name[256];
+            if (line.empty() || line[0] == '#' || std::sscanf(line.c_str(), "%255s", name) != 1) continue;
             const std::string n = name;
             if (n.rfind("blk.", 0) != 0 || n.find("ple") != std::string::npos) continue;
             if (keep_routers && n.ends_with(".ffn_gate_inp.weight")) continue;
             const int64_t l = std::atoll(name + 4);
             if (l < lb || l >= le) out.insert(n);
         }
-        std::fclose(f);
     };
     if (stage_trim) {
         add_foreign(0, split_at[0], skip, o.mmap_experts);
@@ -6013,7 +6110,10 @@ int main(int argc, char** argv) {
     const bool hc_q8 = hc_req8_env && !multi_gpu;
     if (hc_q8) strata::core::WeightTable::hc_q8_names(g.n_layers, skip);
     uint64_t pool_bytes = 0;
-    if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+    const bool pb_ok = o.sfarbic.empty()
+                           ? strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)
+                           : strata::core::WeightTable::pool_bytes_text(index_text(), pool_bytes, err, skip.empty() ? nullptr : &skip);
+    if (!pb_ok) {
         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
         return 1;
     }
@@ -6064,19 +6164,23 @@ int main(int argc, char** argv) {
         return s;
     };
     strata::core::WeightTable wt;
-    if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+    const bool wt_ok = o.sfarbic.empty()
+                           ? wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)
+                           : wt.load_sfarbic(sfarbic_file, arena, pool_bytes, err, skip.empty() ? nullptr : &skip);
+    if (!wt_ok) {
         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
         return 1;
     }
     if (hc_q8) {
         uint64_t qb = 0;
-        if (!wt.load_hc_q8(o.pack, qb, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+        if (!wt.load_hc_q8(o.sfarbic.empty() ? o.pack : o.sfarbic, qb, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
         std::fprintf(stderr, "strata generate: STRATA_HC_REQ8: hyper-connection projections as int8 + fp32/32 scales, "
                              "%llu MiB\n", (unsigned long long) (qb >> 20));
     }
     std::fprintf(stderr, "strata generate: %llu MiB of weights loaded from %s in %.1f s (%zu canonical tensors "
                          "skipped: served natively)\n",
-                 (unsigned long long) (pool_bytes >> 20), o.pack.c_str(), load_s(), skip.size());
+                 (unsigned long long) (pool_bytes >> 20), o.sfarbic.empty() ? o.pack.c_str() : o.sfarbic.c_str(),
+                 load_s(), skip.size());
     mem_mark("the pack weights");
 
     strata::core::NativeDense native_dense;
@@ -6659,7 +6763,10 @@ int main(int argc, char** argv) {
         if (trim) {
             add_foreign(lb, le, skip_s, false);
             strata::core::NativeDense::set_layer_range((int) lb, (int) le);
-            if (!strata::core::WeightTable::pool_bytes(o.pack, pool_s, err, &skip_s)) {
+            const bool pb_s_ok = o.sfarbic.empty()
+                                     ? strata::core::WeightTable::pool_bytes(o.pack, pool_s, err, &skip_s)
+                                     : strata::core::WeightTable::pool_bytes_text(index_text(), pool_s, err, &skip_s);
+            if (!pb_s_ok) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return false;
             }
@@ -6669,8 +6776,11 @@ int main(int argc, char** argv) {
             skip_s = skip;
         }
         void* arena_s = nullptr;
-        if (cudaMalloc(&arena_s, pool_s) != cudaSuccess ||
-            !st.wt.load(o.pack, arena_s, pool_s, err, skip_s.empty() ? nullptr : &skip_s)) {
+        const bool arena_s_ok = cudaMalloc(&arena_s, pool_s) == cudaSuccess;
+        const bool loaded = arena_s_ok && (o.sfarbic.empty()
+                                               ? st.wt.load(o.pack, arena_s, pool_s, err, skip_s.empty() ? nullptr : &skip_s)
+                                               : st.wt.load_sfarbic(sfarbic_file, arena_s, pool_s, err, skip_s.empty() ? nullptr : &skip_s));
+        if (!arena_s_ok || !loaded) {
             cudaGetLastError();
             size_t free_b = 0, total_b = 0;   // #486: what that card had free
             cudaMemGetInfo(&free_b, &total_b);
@@ -6908,7 +7018,10 @@ int main(int argc, char** argv) {
         std::set<std::string> sk = skip_base;
         add_foreign(lb, le, sk, false);
         uint64_t total = 0;
-        if (!strata::core::WeightTable::pool_bytes(o.pack, total, err, sk.empty() ? nullptr : &sk)) {
+        const bool carve_pb_ok = o.sfarbic.empty()
+                                     ? strata::core::WeightTable::pool_bytes(o.pack, total, err, sk.empty() ? nullptr : &sk)
+                                     : strata::core::WeightTable::pool_bytes_text(index_text(), total, err, sk.empty() ? nullptr : &sk);
+        if (!carve_pb_ok) {
             carve_ok = false;
             return 0;
         }
@@ -6958,21 +7071,30 @@ int main(int argc, char** argv) {
     std::vector<std::vector<std::string>> layer_rows((size_t) g.n_layers);   // the arena's blk.<l>. rows
     std::vector<int64_t> trim_prefix((size_t) g.n_layers + 1, 0);           // the bytes of layers [0, l)
     if (trim) {
-        if (std::FILE* f = std::fopen((o.pack + "/index.txt").c_str(), "rb")) {
-            char line[1024], name[256];
-            while (std::fgets(line, sizeof line, f))
-                if (line[0] != '#' && std::sscanf(line, "%255s", name) == 1 && std::strncmp(name, "blk.", 4) == 0 &&
-                    !skip.count(name) && std::strstr(name, "ple") == nullptr) {   // the PLE rows stay on every card (add_foreign keeps them too)
+        {
+            const std::string text = index_text();
+            for (size_t at = 0; at < text.size();) {
+                size_t nl = text.find('\n', at);
+                std::string line = text.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+                at = nl == std::string::npos ? text.size() : nl + 1;
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                char name[256];
+                if (line.empty() || line[0] == '#' || std::sscanf(line.c_str(), "%255s", name) != 1) continue;
+                if (std::strncmp(name, "blk.", 4) == 0 && !skip.count(name) &&
+                    std::strstr(name, "ple") == nullptr) {   // the PLE rows stay on every card (add_foreign keeps them too)
                     const long l = std::strtol(name + 4, nullptr, 10);
                     if (l >= 0 && l < g.n_layers) layer_rows[(size_t) l].push_back(name);
                 }
-            std::fclose(f);
+            }
         }
         for (int64_t l = 0; l < g.n_layers; ++l) {
             std::set<std::string> without = skip;
             without.insert(layer_rows[(size_t) l].begin(), layer_rows[(size_t) l].end());
             uint64_t rest = pool_bytes;
-            if (!strata::core::WeightTable::pool_bytes(o.pack, rest, err, &without)) {
+            const bool rest_ok = o.sfarbic.empty()
+                                     ? strata::core::WeightTable::pool_bytes(o.pack, rest, err, &without)
+                                     : strata::core::WeightTable::pool_bytes_text(index_text(), rest, err, &without);
+            if (!rest_ok) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }
@@ -7583,7 +7705,10 @@ int main(int argc, char** argv) {
             for (int64_t l = 0; l < g.n_layers; ++l)
                 if (l < lo || l >= hi) sk.insert(layer_rows[(size_t) l].begin(), layer_rows[(size_t) l].end());
             uint64_t bytes = 0;
-            if (!strata::core::WeightTable::pool_bytes(o.pack, bytes, err, &sk)) return false;
+            const bool rb_ok = o.sfarbic.empty()
+                                   ? strata::core::WeightTable::pool_bytes(o.pack, bytes, err, &sk)
+                                   : strata::core::WeightTable::pool_bytes_text(index_text(), bytes, err, &sk);
+            if (!rb_ok) return false;
             dense.release();
             // the process-wide range that `load` also reads may be stale from an earlier stage's
             // set_layer_range (an explicit split loads its later stages eagerly): reset it to ours
@@ -7597,7 +7722,10 @@ int main(int argc, char** argv) {
                 return false;
             }
             base_bytes = bytes;
-            return table.load(o.pack, base, bytes, err, &sk) &&
+            const bool reloaded = o.sfarbic.empty()
+                                      ? table.load(o.pack, base, bytes, err, &sk)
+                                      : table.load_sfarbic(sfarbic_file, base, bytes, err, &sk);
+            return reloaded &&
                    (o.native_dense_gguf.empty() ||
                     dense.load(o.native_dense_gguf, table, err, o.native_ple_key, lo, hi));
         };
@@ -8494,7 +8622,12 @@ int main(int argc, char** argv) {
         src.set_gguf(o.native_preset);
         if (const char* v = std::getenv("STRATA_FETCH_THREADS"); v != nullptr && std::atoi(v) > 0)
             src.set_fetch_threads(std::atoi(v));
-        if (!src.open(o.pack, g.n_layers, g.n_expert, err)) {
+        if (!(o.sfarbic.empty()
+                  ? src.open(o.pack, g.n_layers, g.n_expert, err)
+                  : src.open_range(sfarbic_file.base,
+                                   sfarbic_file.find(strata::artifact::kSfarbicTagExperts)->off,
+                                   sfarbic_file.section_size(strata::artifact::kSfarbicTagExperts),
+                                   o.sfarbic, g.n_layers, g.n_expert, err))) {
             if (ram_fallback_taken) {   // #4846: the file cannot be opened either; the arena, loaded the old way, is what is left
                 std::fprintf(stderr, "strata generate: the experts cannot be read from the file either (%s): loading the expert arena "
                                      "as before, short of RAM\n", err.c_str());
@@ -8727,8 +8860,14 @@ int main(int argc, char** argv) {
                                  "STRATA_RESIDENT_HEADROOM_GIB decides when set)\n",
                          (double) o.ram_keep / 1073741824.0, (double) o.ram_keep / 1073741824.0, (double) ram_fallback_headroom / 1073741824.0,
                          (double) strata::core::fallback_safety_headroom(kWindowsHost) / 1073741824.0);
-        const bool arena_ok = arena_src.open(o.pack, g.n_layers, g.n_expert, /*threads=*/6, err, pin_limit,
-                                             o.shared_expert_arena);
+        const bool arena_ok = o.sfarbic.empty()
+                                  ? arena_src.open(o.pack, g.n_layers, g.n_expert, /*threads=*/6, err, pin_limit,
+                                                   o.shared_expert_arena)
+                                  : arena_src.open_range(o.sfarbic,
+                                                         sfarbic_file.find(strata::artifact::kSfarbicTagExperts)->off,
+                                                         sfarbic_file.section_size(strata::artifact::kSfarbicTagExperts),
+                                                         g.n_layers, g.n_expert, /*threads=*/6, err, pin_limit,
+                                                         o.shared_expert_arena);
         strata::core::pin_note_arena(arena_src.pinned_arena_bytes());
         strata::core::pin_sim_report("after the expert arena");
         strata::core::pin_reserve_release_soft();
@@ -8804,7 +8943,7 @@ int main(int argc, char** argv) {
         if (strata::core::page_cache_drop::enabled()) {
             std::vector<std::string> cached_files;
             for (const auto& kv : arena_src.model_inputs()) cached_files.push_back(kv.second);
-            if (!o.pack.empty())
+            if (!o.pack.empty() && o.sfarbic.empty())
                 for (const char* n : {"dense.bin", "embd.bin"}) cached_files.push_back(o.pack + "/" + n);
             for (const std::string& s : o.native_shards)
                 if (s != o.ple_gguf) cached_files.push_back(s);
@@ -11653,7 +11792,7 @@ int main(int argc, char** argv) {
         }
         {   // the pack's and the MTP head's files: read at start, their cache is given back by the complement's drop
             std::vector<std::string> drop;
-            for (const std::string& d : {o.pack, o.mtp}) {
+            for (const std::string& d : {o.sfarbic.empty() ? o.pack : o.sfarbic, o.mtp}) {
                 std::error_code ec;
                 if (d.empty()) continue;
                 if (std::filesystem::is_regular_file(d, ec)) { drop.push_back(d); continue; }
@@ -13704,7 +13843,9 @@ int main(int argc, char** argv) {
                 in.native_head = o.native_head_shards;
                 in.embedding = o.embd_gguf;
                 in.ple = o.ple_gguf;
-                in.pack = o.pack;
+                // a sfarbic is sampled through native_shards (it IS the model file); the pack folder's
+                // native_experts.txt has no separate file beside it
+                in.pack = o.sfarbic.empty() ? o.pack : std::string();
                 // what the drafter actually loads, by source kind: the rt/ directory's dense.bin, the
                 // standalone GGUF itself, or nothing extra for auto - its MTP block is read from the
                 // native shards above, which are sampled already
@@ -13713,8 +13854,9 @@ int main(int argc, char** argv) {
                            : (mtp_src.kind == MtpSource::GGUF_FILE ? o.mtp : std::string()));
                 if (srcp != nullptr) in.experts = srcp->model_inputs();
                 std::vector<strata::core::SessionModelFile> files = strata::core::session_model_inputs(in);
-                // the pack's other files the loader reads (weights.cpp, expert_layout.cpp)
-                if (!o.pack.empty()) {
+                // the pack's other files the loader reads (weights.cpp, expert_layout.cpp); a sfarbic's are
+                // sections of the one file native_shards already names
+                if (!o.pack.empty() && o.sfarbic.empty()) {
                     for (const char* n : {"index.txt", "dense.bin"}) files.push_back({std::string("pack ") + n, o.pack + "/" + n});
                     for (const char* n : {"embd.bin", "extra.bin", "manifest.json"})
                         files.push_back({std::string("pack ") + n, o.pack + "/" + n, true});

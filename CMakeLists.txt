@@ -297,6 +297,29 @@ if(STRATA_BUILD_TESTS)
   add_executable(residency_trim_test tests/core/residency_trim_test.cpp)
   target_include_directories(residency_trim_test PRIVATE include)
   add_test(NAME residency_trim_test COMMAND residency_trim_test)
+  # sfarbic (SA-2): the one-file model's engine side - the header and sections, the index rows and the dense
+  # arena, the expert table and its arena offsets, the native GGUF read through the range registry, and the
+  # --sfarbic option contract (the PLE refusal included).  No GPU: the CUDA runtime is stubbed
+  # (tests/core/cuda_stub), so the real loaders run against plain memory; the fixture is built in-test.
+  find_package(Threads REQUIRED)
+  add_executable(sfarbic_test
+    tests/core/sfarbic_test.cpp
+    src/core/weights.cpp
+    src/core/expert_source.cpp
+    src/core/expert_cache.cpp
+    src/core/vmm.cpp
+    src/core/conversation_memory.cpp
+    src/core/remote_experts.cpp
+    src/core/peer_experts.cpp
+    src/core/native_dense.cpp
+    src/platform/memory.cpp)
+  # pinned.cu is host-only CUDA runtime code (no kernels): compiled as C++ against the stub
+  set_source_files_properties(src/core/pinned.cu PROPERTIES LANGUAGE CXX)
+  target_sources(sfarbic_test PRIVATE src/core/pinned.cu)
+  target_include_directories(sfarbic_test PRIVATE tests/core/cuda_stub include)
+  target_link_libraries(sfarbic_test PRIVATE strata_kernels_cpu strata_artifact Threads::Threads)
+  add_test(NAME sfarbic_test COMMAND sfarbic_test)
+  set_tests_properties(sfarbic_test PROPERTIES TIMEOUT 300)
   # #5718 follow-up: the stall report's list of GPU streams a host may wait on, and its lines (faked queries, no GPU)
   add_executable(stream_watch_test tests/core/stream_watch_test.cpp)
   target_include_directories(stream_watch_test PRIVATE include)

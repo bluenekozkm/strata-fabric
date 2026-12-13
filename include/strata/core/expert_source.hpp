@@ -785,6 +785,14 @@ public:
     /// it is asked for: the SSD tier, read in place through the OS file cache, with no 30-77 GB experts.bin copy.
     /// With experts.bin present nothing changes.
     bool open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err);
+    /// The same, with the experts in a RANGE of an already-mapped file (a sfarbic's TAG_EXPERTS): `file_base`
+    /// is the mapping's start, `sec_off`/`sec_bytes` the section's place in it (the section's size must equal
+    /// the loaded layout's total), `path` the file itself (the O_DIRECT reopens and the session identity name
+    /// it).  The layer offsets become ABSOLUTE file offsets, so the mapping reads, the pread spans and the
+    /// unbuffered reads all address the section in place.  `file_base` stays the caller's: close() does not
+    /// unmap it (this source opens its own descriptor for the preads; on Windows it maps the file itself).
+    bool open_range(const uint8_t* file_base, uint64_t sec_off, uint64_t sec_bytes, const std::string& path,
+                    int64_t n_layers, int64_t n_expert, std::string& err);
     /// CS-T: the --native shard (native_experts.txt names the other files beside it); see `open`.
     void set_gguf(const std::string& native) { gguf_ = native; }
     /// STRATA_NUMA_SPLIT: files the engine read at start outside this source (the pack's dense.bin, the MTP head),
@@ -1314,6 +1322,7 @@ private:
     void io_stop();
     const uint8_t* io_blob(int64_t layer, int64_t expert);
     const uint8_t* base_ = nullptr;
+    bool owns_base_ = true;   ///< open_range: base_ is the caller's mapping (a sfarbic); close() leaves it alone
     int64_t blobs_ = 0;
     int64_t n_layers_ = 0;
     int64_t n_expert_ = 0;
@@ -1387,6 +1396,12 @@ public:
     /// rate, because those are the two numbers that say whether the arena is the one that was asked for.
     bool open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, int threads, std::string& err,
               uint64_t max_pinned_bytes = 0, const std::string& shared_arena_file = {});
+    /// The same with the experts in a RANGE of `path` (a sfarbic's TAG_EXPERTS): the section's size must equal
+    /// the loaded layout's total, the readers read `path` at the section's ABSOLUTE offsets, and STRATA_ARENA_MMAP
+    /// maps the section in place instead of writing an experts.bin beside it.
+    bool open_range(const std::string& path, uint64_t sec_off, uint64_t sec_bytes, int64_t n_layers,
+                    int64_t n_expert, int threads, std::string& err, uint64_t max_pinned_bytes = 0,
+                    const std::string& shared_arena_file = {});
     /// Plan v0.3 P6: a native pack without experts.bin takes its experts from the model's GGUF: `native` is the
     /// --native shard, and native_experts.txt names the other shards beside it (per layer, or per role in v4).
     void set_gguf(const std::string& native) { gguf_ = native; }

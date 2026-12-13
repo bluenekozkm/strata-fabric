@@ -564,10 +564,23 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
 }
 bool NativeDense::keep_unquantized_ple_key(const std::string& pack_dir, std::set<std::string>& skip,
                                            std::string& err) {
+    const std::string path = pack_dir + "/index.txt";
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { err = "cannot open " + path; return false; }
+    std::string text;
+    char buf[65536];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
+    std::fclose(f);
+    return keep_unquantized_ple_key_text(text, skip, err);
+}
+
+bool NativeDense::keep_unquantized_ple_key_text(const std::string& index_text, std::set<std::string>& skip,
+                                                std::string& err) {
     const std::string key = "blk.1.ple_key.weight";
     if (!skip.count(key)) return true;
     int code_bits = -1;
-    if (!WeightTable::index_code_bits(pack_dir, key, code_bits, err)) return false;
+    if (!WeightTable::index_code_bits_text(index_text, key, code_bits, err)) return false;
     if (code_bits == 0) skip.erase(key);
     return true;
 }
@@ -1021,15 +1034,29 @@ bool NativeDense::apply_hc_q8_default(const std::vector<std::string>& shards) {
 bool NativeDense::hc_q8_requested() { return hc_q8_env(); }
 
 bool NativeDense::add_hc_skip(const std::string& pack_dir, std::set<std::string>& skip) {
-    std::FILE* f = std::fopen((pack_dir + "/index.txt").c_str(), "rb");
+    const std::string path = pack_dir + "/index.txt";
+    std::FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return false;
-    char line[1024], name[256];
-    while (std::fgets(line, sizeof line, f)) {
-        if (line[0] == '#' || std::sscanf(line, "%255s", name) != 1) continue;
-        const std::string n = name;
-        if (n.rfind("blk.", 0) == 0 && hc_q8_name(n) && (n.ends_with("_down.weight") || n.ends_with("_up.weight"))) skip.insert(n);
-    }
+    std::string text;
+    char buf[65536];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
     std::fclose(f);
+    return add_hc_skip_text(text, skip);
+}
+
+bool NativeDense::add_hc_skip_text(const std::string& index_text, std::set<std::string>& skip) {
+    for (size_t at = 0; at < index_text.size();) {
+        size_t nl = index_text.find('\n', at);
+        std::string line = index_text.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+        at = nl == std::string::npos ? index_text.size() : nl + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        char name[256];
+        if (line.empty() || line[0] == '#' || std::sscanf(line.c_str(), "%255s", name) != 1) continue;
+        const std::string n = name;
+        if (n.rfind("blk.", 0) == 0 && hc_q8_name(n) && (n.ends_with("_down.weight") || n.ends_with("_up.weight")))
+            skip.insert(n);
+    }
     return true;
 }
 

@@ -394,11 +394,52 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
     return v;
 }
 
+// ---- THE RANGE REGISTRY (sfarbic).  A GgufFile normally maps a file of its own; a sfarbic's TAG_NATIVE is
+// a RANGE of the one mapping the engine already holds, presented under the file's own path so the native
+// loaders - NativeDense, NativeHead, NativeEmbed, geometry_from_gguf - read it without knowing about
+// sfarbic: they were given `--sfarbic`'s path and construct GgufFile(path) / GgufModel({path}).  The
+// registration outlives the loaders' use (the mapping belongs to the driver for the whole run); a path
+// never registered here opens as before.
+namespace gguf_ranges {
+
+inline std::map<std::string, std::pair<const uint8_t*, uint64_t>>& registry() {
+    static std::map<std::string, std::pair<const uint8_t*, uint64_t>> r;
+    return r;
+}
+
+inline void put(const std::string& path, const uint8_t* base, uint64_t size) { registry()[path] = {base, size}; }
+
+inline bool get(const std::string& path, const uint8_t*& base, uint64_t& size) {
+    const auto it = registry().find(path);
+    if (it == registry().end()) return false;
+    base = it->second.first;
+    size = it->second.second;
+    return true;
+}
+
+}  // namespace gguf_ranges
+
 class GgufFile {
 public:
     explicit GgufFile(const std::string& path) : path_(path) {
+        // a registered RANGE (a sfarbic section) stands in for the file: no mapping of its own to close
+        const uint8_t* rb = nullptr;
+        uint64_t rs = 0;
+        if (gguf_ranges::get(path_, rb, rs)) {
+            base_ = rb;
+            size_ = rs;
+            owns_ = false;
+            parse();
+            return;
+        }
         try { open(); }
         catch (...) { close(); throw; }
+    }
+    // A range of someone else's mapping (the sfarbic registry's entries are built with this): not owned,
+    // nothing to unmap.
+    GgufFile(const uint8_t* base, uint64_t size, const std::string& path)
+        : path_(path), base_(base), size_(size), owns_(false) {
+        parse();
     }
     ~GgufFile() { close(); }
     GgufFile(const GgufFile&) = delete;
@@ -465,14 +506,19 @@ private:
         parse();
     }
     void close() {
+        if (!owns_) return;   // a registered range (a sfarbic section): the mapping belongs to the driver
 #ifdef _WIN32
         if (base_) UnmapViewOfFile(base_);
         if (map_) CloseHandle((HANDLE)map_);
         if (file_) CloseHandle((HANDLE)file_);
+        map_ = nullptr;
+        file_ = nullptr;
 #else
         if (base_) munmap((void*)base_, size_);
         if (fd_ >= 0) ::close(fd_);
+        fd_ = -1;
 #endif
+        base_ = nullptr;
     }
 
     void parse() {
@@ -526,6 +572,7 @@ private:
     const uint8_t* base_ = nullptr;
     uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;
     uint32_t version_ = 0;
+    bool owns_ = true;   ///< false for a registered range: close() leaves the mapping alone
 #ifdef _WIN32
     void* file_ = nullptr;
     void* map_ = nullptr;

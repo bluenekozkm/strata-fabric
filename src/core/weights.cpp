@@ -1,5 +1,6 @@
 // src/core/weights.cpp - the dense-weight loader.  See the header for the engine-vs-pack distinction.
 #include "strata/core/weights.hpp"
+#include "strata/artifact/sfarbic.hpp"
 #include <vector>
 #include <cmath>
 
@@ -88,6 +89,112 @@ bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, 
     return true;
 }
 
+/// WHERE A ROW'S SOURCE BYTES COME FROM: a pack directory's files (dense.bin, embd.bin, experts.bin,
+/// extra.bin - one handle each, opened on first use) or a sfarbic's TAG_DENSE range (a standalone pack's
+/// index rows are all file 0).  The load body below is shared; only this differs.
+struct PackBytes {
+    virtual ~PackBytes() = default;
+    virtual bool read(int file_id, uint64_t off, void* dst, size_t n, std::string& err) = 0;
+    /// Linux read-ahead hint for a row about to be read (the pack directory's files only).
+    virtual void advise(int file_id, uint64_t off, uint64_t len) { (void) file_id; (void) off; (void) len; }
+};
+
+struct FilePackBytes : PackBytes {
+    std::string dir;
+    std::map<int, std::FILE*> files;
+    explicit FilePackBytes(std::string d) : dir(std::move(d)) {}
+    ~FilePackBytes() override {
+        for (auto& [id, f] : files) std::fclose(f);
+    }
+    std::FILE* open_one(int file_id, std::string& err) {
+        auto it = files.find(file_id);
+        if (it != files.end()) return it->second;
+        const char* fn = file_name(file_id);
+        const std::string p = dir + "/" + (fn ? fn : "?");
+        std::FILE* f = std::fopen(p.c_str(), "rb");
+        if (!f) { err = "cannot open " + p; return nullptr; }
+        files.emplace(file_id, f);
+        return f;
+    }
+    bool read(int file_id, uint64_t off, void* dst, size_t n, std::string& err) override {
+        std::FILE* f = open_one(file_id, err);
+        return f != nullptr && read_at(f, off, dst, n, err, "pack file");
+    }
+    void advise(int file_id, uint64_t off, uint64_t len) override {
+#if !defined(_WIN32)
+        std::string err;
+        if (std::FILE* f = open_one(file_id, err)) strata::platform::advise_willneed(fileno(f), off, len);
+#endif
+    }
+};
+
+struct SfarbicPackBytes : PackBytes {
+    const uint8_t* dense;
+    uint64_t dense_size;
+    std::string what;   ///< names the file in errors
+    SfarbicPackBytes(const uint8_t* d, uint64_t n, std::string w) : dense(d), dense_size(n), what(std::move(w)) {}
+    bool read(int file_id, uint64_t off, void* dst, size_t n, std::string& err) override {
+        if (file_id != 0) {
+            err = what + ": the index names " + file_name(file_id) + "; a sfarbic holds only the dense arena";
+            return false;
+        }
+        if (off > dense_size || n > dense_size - off) {
+            err = what + ": a row runs past TAG_DENSE";
+            return false;
+        }
+        std::memcpy(dst, dense + off, n);
+        return true;
+    }
+};
+
+/// index.txt's text as lines (a trailing '\r' stripped, as fgets + sscanf never saw one).
+std::vector<std::string> index_lines(const std::string& text) {
+    std::vector<std::string> lines;
+    for (size_t at = 0; at < text.size();) {
+        size_t nl = text.find('\n', at);
+        std::string line = text.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+        at = nl == std::string::npos ? text.size() : nl + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(std::move(line));
+    }
+    return lines;
+}
+
+/// One index row's parse, shared by every entry point (19 space-separated fields; the format is
+/// tools/pack_index.py's / tools/iq_pack.py's).  False when the line is not a row (a comment, a blank).
+bool parse_index_row(const std::string& line, IndexRow& r, uint64_t& pool, int& align, std::string& err) {
+    if (line.empty()) return true;
+    if (line[0] == '#') {
+        unsigned long long p = 0;
+        int a = 0, t = 0;
+        if (std::sscanf(line.c_str(), "# align %d pool %llu tensors %d", &a, &p, &t) == 3) { pool = p; align = a; }
+        return true;
+    }
+    char name[256] = {0};
+    int kind = 0;
+    const int n = std::sscanf(line.c_str(),
+                              "%255s %d %d %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNd64 " %" SCNd64 " %d %d %d %d %d %" SCNu64 " %" SCNu64 " %" SCNu64 " %d %d",
+                              name, &r.file, &kind, &r.src_off, &r.src_bytes, &r.dst_off, &r.dst_bytes,
+                              &r.ne0, &r.ne1, &r.code_bits, &r.code_bias, &r.group_elems, &r.codebook,
+                              &r.has_offset, &r.codes_bytes, &r.scales_bytes, &r.offset_bytes,
+                              &r.scales_fp16, &r.act_kind);
+    if (n != 19) {
+        // A malformed index line is a WRONG BYTE OFFSET waiting to happen, and a wrong offset decodes to
+        // a plausible weight.  Refuse loudly instead of loading the rows that happened to parse.
+        err = "index: could not parse a row (" + std::to_string(n) + " of 19 fields)";
+        return false;
+    }
+    r.name = name;
+    // plan v0.3 P6: a standalone native pack (tools/iq_pack.py) stores 16-bit floats as they are in the GGUF:
+    // index kinds 4 (BF16) and 5 (F16) are copied and take the engine forms of kinds 1 and 3
+    if (kind == 4 || kind == 5) {
+        r.raw16 = true;
+        kind = kind == 4 ? (int) WeightKind::Bf16InF32 : (int) WeightKind::F16InF32;
+    }
+    r.kind = (WeightKind) kind;
+    return true;
+}
+
 }  // namespace
 
 bool WeightTable::pool_bytes(const std::string& pack_dir, uint64_t& out, std::string& err,
@@ -95,29 +202,37 @@ bool WeightTable::pool_bytes(const std::string& pack_dir, uint64_t& out, std::st
     const std::string path = pack_dir + "/index.txt";
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) { err = "cannot open " + path; return false; }
-    char line[1024];
+    std::string text;
+    char buf[65536];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
+    std::fclose(f);
+    return pool_bytes_text(text, out, err, skip);
+}
+
+bool WeightTable::pool_bytes_text(const std::string& index_text, uint64_t& out, std::string& err,
+                                  const std::set<std::string>* skip) {
     out = 0;
     uint64_t pool = 0, compact = 0;
     int align = 0;
-    while (std::fgets(line, sizeof line, f)) {
-        if (line[0] == '#') {
+    for (const std::string& line : index_lines(index_text)) {
+        if (line.empty() || line[0] == '#') {
             unsigned long long p = 0;
             int a = 0, tensors = 0;
-            if (std::sscanf(line, "# align %d pool %llu tensors %d", &a, &p, &tensors) == 3) { pool = p; align = a; }
+            if (std::sscanf(line.c_str(), "# align %d pool %llu tensors %d", &a, &p, &tensors) == 3) { pool = p; align = a; }
             continue;
         }
         if (skip == nullptr) continue;
         char name[256] = {0};
         unsigned long long dst_bytes = 0, dummy = 0;
         int i1 = 0, i2 = 0;
-        if (std::sscanf(line, "%255s %d %d %llu %llu %llu %llu", name, &i1, &i2, &dummy, &dummy, &dummy, &dst_bytes) != 7)
+        if (std::sscanf(line.c_str(), "%255s %d %d %llu %llu %llu %llu", name, &i1, &i2, &dummy, &dummy, &dummy, &dst_bytes) != 7)
             continue;
         if (skip->count(name)) continue;
         const uint64_t a = align > 0 ? (uint64_t) align : 256;
         compact += (dst_bytes + a - 1) / a * a;
     }
-    std::fclose(f);
-    if (pool == 0) { err = "no '# align ... pool ...' header in " + path; return false; }
+    if (pool == 0) { err = "no '# align ... pool ...' header in the index"; return false; }
     out = skip ? compact : pool;
     return true;
 }
@@ -127,21 +242,29 @@ bool WeightTable::index_code_bits(const std::string& pack_dir, const std::string
     const std::string path = pack_dir + "/index.txt";
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) { err = "cannot open " + path; return false; }
-    char line[1024];
+    std::string text;
+    char buf[65536];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
+    std::fclose(f);
+    return index_code_bits_text(text, name, code_bits, err);
+}
+
+bool WeightTable::index_code_bits_text(const std::string& index_text, const std::string& name, int& code_bits,
+                                       std::string& err) {
     code_bits = -1;
-    while (std::fgets(line, sizeof line, f)) {
-        if (line[0] == '#') continue;
+    for (const std::string& line : index_lines(index_text)) {
+        if (line.empty() || line[0] == '#') continue;
         char row[256] = {0};
         unsigned long long dummy = 0;
         long long ne = 0;
         int i1 = 0, i2 = 0, bits = 0;
         // the first ten fields of the row `load` parses: name file kind src_off src_bytes dst_off dst_bytes ne0 ne1 code_bits
-        if (std::sscanf(line, "%255s %d %d %llu %llu %llu %llu %lld %lld %d", row, &i1, &i2, &dummy, &dummy, &dummy,
-                        &dummy, &ne, &ne, &bits) != 10)
+        if (std::sscanf(line.c_str(), "%255s %d %d %llu %llu %llu %llu %lld %lld %d", row, &i1, &i2, &dummy, &dummy,
+                        &dummy, &dummy, &ne, &ne, &bits) != 10)
             continue;
         if (name == row) { code_bits = bits; break; }
     }
-    std::fclose(f);
     return true;
 }
 
@@ -154,9 +277,27 @@ bool WeightTable::read_bf16_host(const std::string& name, std::vector<uint16_t>&
     const uint64_t elems = (uint64_t) r.elements;
     const bool raw16 = r.src_bytes == elems * 2;
     if (!raw16 && r.src_bytes != elems * 4) { err = name + ": unexpected source size"; return false; }
+    out.resize((size_t) elems);
+    if (sf_dense_ != nullptr) {
+        // a sfarbic: the rows are all in TAG_DENSE (file 0), already mapped
+        if (r.file_id != 0 || r.src_off > sf_dense_size_ || r.src_bytes > sf_dense_size_ - r.src_off) {
+            err = name + ": its source span runs past TAG_DENSE";
+            return false;
+        }
+        const uint8_t* p = sf_dense_ + r.src_off;
+        if (raw16) {
+            std::memcpy(out.data(), p, (size_t) (elems * 2));
+        } else {
+            for (uint64_t i = 0; i < elems; ++i) {
+                uint32_t v;
+                std::memcpy(&v, p + i * 4, 4);
+                out[(size_t) i] = (uint16_t) (v >> 16);
+            }
+        }
+        return true;
+    }
     std::FILE* f = std::fopen((pack_dir_ + "/" + fn).c_str(), "rb");
     if (!f) { err = "cannot open " + pack_dir_ + "/" + fn; return false; }
-    out.resize((size_t) elems);
     bool ok = true;
     if (raw16) {
         ok = read_at(f, r.src_off, out.data(), (size_t) (elems * 2), err, name.c_str());
@@ -176,51 +317,44 @@ bool WeightTable::read_bf16_host(const std::string& name, std::vector<uint16_t>&
 bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t arena_bytes, std::string& err,
                        const std::set<std::string>* skip) {
     const std::string path = pack_dir + "/index.txt";
-    std::FILE* idx = std::fopen(path.c_str(), "rb");
-    if (!idx) { err = "cannot open " + path + " (run tools/pack_index.py)"; return false; }
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { err = "cannot open " + path + " (run tools/pack_index.py)"; return false; }
+    std::string text;
+    char buf[65536];
+    size_t nb;
+    while ((nb = std::fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, nb);
+    std::fclose(f);
+    return load_from(text, 0, pack_dir, nullptr, 0, arena_base, arena_bytes, err, skip);
+}
+
+bool WeightTable::load_sfarbic(const artifact::SfarbicFile& sf, void* arena_base, uint64_t arena_bytes,
+                               std::string& err, const std::set<std::string>* skip) {
+    const uint8_t* idx = sf.section(strata::artifact::kSfarbicTagIndex);
+    const uint8_t* dense = sf.section(strata::artifact::kSfarbicTagDense);
+    if (idx == nullptr) { err = "the sfarbic file has no TAG_INDEX section"; return false; }
+    if (dense == nullptr) { err = "the sfarbic file has no TAG_DENSE section"; return false; }
+    const std::string text((const char*) idx, (size_t) sf.section_size(strata::artifact::kSfarbicTagIndex));
+    return load_from(text, 1, std::string(), dense, sf.section_size(strata::artifact::kSfarbicTagDense),
+                     arena_base, arena_bytes, err, skip);
+}
+
+bool WeightTable::load_from(const std::string& index_text, int src_kind, const std::string& dir,
+                            const uint8_t* dense, uint64_t dense_size, void* arena_base, uint64_t arena_bytes,
+                            std::string& err, const std::set<std::string>* skip) {
+    FilePackBytes file_src(dir);
+    SfarbicPackBytes sf_src(dense, dense_size, "the sfarbic file");
+    PackBytes& src = src_kind == 0 ? (PackBytes&) file_src : (PackBytes&) sf_src;
 
     uint64_t pool = 0;
     int align = 0;
     std::vector<IndexRow> rows;
-    char line[1024];
-    while (std::fgets(line, sizeof line, idx)) {
-        if (line[0] == '#') {
-            unsigned long long p = 0;
-            int a = 0, t = 0;
-            if (std::sscanf(line, "# align %d pool %llu tensors %d", &a, &p, &t) == 3) { pool = p; align = a; }
-            continue;
-        }
+    for (const std::string& line : index_lines(index_text)) {
         IndexRow r;
-        char name[256] = {0};
-        int kind = 0;
-        // The format is written by tools/pack_index.py and is space-separated with no quoting; a name with a
-        // space in it would break the parse, which is why the parser REFUSES rather than taking what it got.
-        const int n = std::sscanf(line,
-                                  "%255s %d %d %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNd64 " %" SCNd64 " %d %d %d %d %d %" SCNu64 " %" SCNu64 " %" SCNu64 " %d %d",
-                                  name, &r.file, &kind, &r.src_off, &r.src_bytes, &r.dst_off, &r.dst_bytes,
-                                  &r.ne0, &r.ne1, &r.code_bits, &r.code_bias, &r.group_elems, &r.codebook,
-                                  &r.has_offset, &r.codes_bytes, &r.scales_bytes, &r.offset_bytes,
-                                  &r.scales_fp16, &r.act_kind);
-        if (n != 19) {
-            // A malformed index line is a WRONG BYTE OFFSET waiting to happen, and a wrong offset decodes to
-            // a plausible weight.  Refuse loudly instead of loading the rows that happened to parse.
-            err = "index.txt: could not parse a row (" + std::to_string(n) + " of 19 fields)";
-            std::fclose(idx);
-            return false;
-        }
-        r.name = name;
-        // plan v0.3 P6: a standalone native pack (tools/iq_pack.py) stores 16-bit floats as they are in the GGUF:
-        // index kinds 4 (BF16) and 5 (F16) are copied and take the engine forms of kinds 1 and 3
-        if (kind == 4 || kind == 5) {
-            r.raw16 = true;
-            kind = kind == 4 ? (int) WeightKind::Bf16InF32 : (int) WeightKind::F16InF32;
-        }
-        r.kind = (WeightKind) kind;
-        rows.push_back(r);
+        if (!parse_index_row(line, r, pool, align, err)) return false;
+        if (!line.empty() && line[0] != '#') rows.push_back(r);
     }
-    std::fclose(idx);
 
-    if (pool == 0 || rows.empty()) { err = "index.txt has no header or no rows"; return false; }
+    if (pool == 0 || rows.empty()) { err = "the index has no header or no rows"; return false; }
     // Plan v0.3 P1: a skip set compacts the arena.  Kept rows are re-placed in index order at the index's
     // alignment; skipped rows keep their metadata and get no bytes.
     std::vector<bool> skipped(rows.size(), false);
@@ -263,11 +397,12 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     }
 
     uint8_t* dst_base = (uint8_t*) arena_base;
-    std::FILE* cur = nullptr;
     int cur_file = -1;
     table_.clear();
     report_ = LoadReport{};
-    pack_dir_ = pack_dir;
+    pack_dir_ = dir;
+    sf_dense_ = src_kind == 1 ? dense : nullptr;   // read_bf16_host / load_hc_q8 read the skipped bf16 rows from here
+    sf_dense_size_ = dense_size;
 
     const double t_read0 = now_ms();
     double upload_ms = 0;
@@ -306,17 +441,14 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             return false;
         }
         if (r.file != cur_file) {
-            if (cur) std::fclose(cur);
-            const char* fn = file_name(r.file);
-            const std::string p = pack_dir + "/" + (fn ? fn : "?");
-            cur = std::fopen(p.c_str(), "rb");
-            if (!cur) { err = "cannot open " + p; cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false; }
             cur_file = r.file;
 #if !defined(_WIN32)
-            // ask for this file's remaining rows up front so their reads overlap
-            for (size_t j = row_i; j < rows.size(); ++j)
-                if (rows[j].file == r.file && !skipped[j])
-                    strata::platform::advise_willneed(fileno(cur), rows[j].src_off, rows[j].src_bytes);
+            // ask for this file's remaining rows up front so their reads overlap (the pack directory's files;
+            // a sfarbic is already mapped, nothing to advise)
+            if (src_kind == 0)
+                for (size_t j = row_i; j < rows.size(); ++j)
+                    if (rows[j].file == r.file && !skipped[j])
+                        src.advise(r.file, rows[j].src_off, rows[j].src_bytes);
 #endif
         }
 
@@ -398,12 +530,12 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                     if (n == 1) { err = r.name + ": an fp16 plane ending on a half element"; cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false; }
                     n -= 1;
                 }
-                if (!read_at(cur, r.src_off + s.src_off + done, stage_in, (size_t) n, err, r.name.c_str())) {
+                if (!src.read(r.file, r.src_off + s.src_off + done, stage_in, (size_t) n, err)) {
                     cudaFreeHost(stage_in); cudaFreeHost(stage_out);
                     return false;
                 }
-                const uint8_t* src = (const uint8_t*) stage_in;
-                const void* host_src = src;
+                const uint8_t* srcp = (const uint8_t*) stage_in;
+                const void* host_src = srcp;
                 uint64_t out_bytes = n;
                 uint64_t out_at = s.dst_off + done;
 
@@ -419,7 +551,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                         uint8_t* o = (uint8_t*) stage_out;
                         for (uint64_t i = 0; i < elems; ++i) {
                             uint32_t v;
-                            std::memcpy(&v, src + i * 4, 4);
+                            std::memcpy(&v, srcp + i * 4, 4);
                             const uint16_t h = (uint16_t) (v >> 16);
                             std::memcpy(o + i * 2, &h, 2);
                         }
@@ -433,7 +565,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                         uint8_t* o = (uint8_t*) stage_out;
                         for (uint64_t i = 0; i < elems; ++i) {
                             float v;
-                            std::memcpy(&v, src + i * 4, 4);
+                            std::memcpy(&v, srcp + i * 4, 4);
                             const uint16_t h = strata::kernels::f16_from_f32(v);
                             std::memcpy(o + i * 2, &h, 2);
                         }
@@ -450,7 +582,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                         float* o = (float*) stage_out;
                         for (uint64_t i = 0; i < elems; ++i) {
                             uint16_t h;
-                            std::memcpy(&h, src + i * 2, 2);
+                            std::memcpy(&h, srcp + i * 2, 2);
                             o[i] = strata::kernels::f32_from_f16(h);
                         }
                         host_src = stage_out;
@@ -499,7 +631,6 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             report_.bytes_saved += r.src_bytes - r.dst_bytes;
         }
     }
-    if (cur) std::fclose(cur);
     cudaFreeHost(stage_in);
     cudaFreeHost(stage_out);
 
@@ -550,16 +681,35 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
     for (WeightRef* w : todo) {
         const char* fn = file_name(w->file_id);
         const std::string path = pack_dir + "/" + (fn ? fn : "?");
-        std::FILE* f = std::fopen(path.c_str(), "rb");
-        if (!f) { err = "STRATA_HC_REQ8: cannot open " + path; return false; }
+        std::FILE* f = sf_dense_ == nullptr ? std::fopen(path.c_str(), "rb") : nullptr;
+        if (f == nullptr && sf_dense_ == nullptr) { err = "STRATA_HC_REQ8: cannot open " + path; return false; }
         src.resize((size_t) w->elements);
         const bool raw16 = w->src_bytes == (uint64_t) w->elements * 2;
-#if defined(_WIN32)
-        bool ok = _fseeki64(f, (long long) w->src_off, SEEK_SET) == 0;
-#else
-        bool ok = fseeko(f, (off_t) w->src_off, SEEK_SET) == 0;   // 64-bit: a pack's dense file can pass 2 GiB
+        bool ok = true;
+#if !defined(_WIN32)
+        if (sf_dense_ == nullptr) ok = fseeko(f, (off_t) w->src_off, SEEK_SET) == 0;   // 64-bit: a pack's dense file can pass 2 GiB
 #endif
-        if (ok && raw16) {
+#if defined(_WIN32)
+        if (sf_dense_ == nullptr) ok = _fseeki64(f, (long long) w->src_off, SEEK_SET) == 0;
+#endif
+        if (sf_dense_ != nullptr) {
+            // a sfarbic: the rows are all in TAG_DENSE (file 0), already mapped
+            if (w->file_id != 0 || w->src_off > sf_dense_size_ || w->src_bytes > sf_dense_size_ - w->src_off) {
+                err = "STRATA_HC_REQ8: a skipped bf16 row's source span runs past TAG_DENSE";
+                return false;
+            }
+            const uint8_t* p = sf_dense_ + w->src_off;
+            if (raw16) {
+                std::vector<uint16_t> h(src.size());
+                std::memcpy(h.data(), p, h.size() * 2);
+                for (size_t i = 0; i < h.size(); ++i) {
+                    const uint32_t b = (uint32_t) h[i] << 16;   // bf16 -> f32 is exact
+                    std::memcpy(&src[i], &b, 4);
+                }
+            } else {
+                std::memcpy(src.data(), p, src.size() * 4);
+            }
+        } else if (ok && raw16) {
             std::vector<uint16_t> h(src.size());
             ok = std::fread(h.data(), 2, h.size(), f) == h.size();
             for (size_t i = 0; ok && i < h.size(); ++i) {
@@ -569,7 +719,7 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         } else if (ok) {
             ok = std::fread(src.data(), 4, src.size(), f) == src.size();
         }
-        std::fclose(f);
+        if (f) std::fclose(f);
         if (!ok) { err = "STRATA_HC_REQ8: cannot read the source bytes"; return false; }
         const size_t nb = src.size() / 32;
         q.resize(src.size());

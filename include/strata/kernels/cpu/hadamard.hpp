@@ -36,6 +36,10 @@ struct HadamardSpec {
 
 /// Parses `path` (hadamard.txt) for a model of `n_layers` layers.  False with a reason when it is malformed.
 bool hadamard_parse(const std::string& path, int64_t n_layers, HadamardSpec& h, std::string& err);
+/// The same parse over hadamard.txt's TEXT (a sfarbic's TAG_TABLE suffix carries it; `what` names it in
+/// errors).  False with a reason when it is malformed.
+bool hadamard_parse_text(const std::string& text, const std::string& what, int64_t n_layers, HadamardSpec& h,
+                         std::string& err);
 
 /// The process-wide spec (set by expert_layout_load from the pack; empty for every other pack).
 const HadamardSpec& hadamard_spec();

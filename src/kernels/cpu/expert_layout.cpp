@@ -14,6 +14,7 @@
 #include <cpuid.h>
 #endif
 #include <fstream>
+#include <iterator>
 #include <sstream>
 
 namespace strata::kernels::cpu {
@@ -499,27 +500,56 @@ void native_down_rows_invariant(const NativeFmt&, const uint8_t*, const void* co
 #endif
 
 bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err) {
-    ExpertLayout L;
-    L.n_layers = n_layers;
-    L.n_expert = n_expert;
     std::ifstream in(pack_dir + "/native_experts.txt");
     if (!in) {
+        ExpertLayout L;
+        L.n_layers = n_layers;
+        L.n_expert = n_expert;
         L.total = (uint64_t) n_layers * (uint64_t) n_expert * (uint64_t) BLOB;
         hadamard_set({});
         g_layout = L;
         return true;
     }
+    std::string table((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::string hadamard;
+    {
+        std::ifstream h(pack_dir + "/hadamard.txt");
+        if (h) hadamard.assign((std::istreambuf_iterator<char>(h)), std::istreambuf_iterator<char>());
+    }
+    return expert_layout_load_text(table, hadamard, n_layers, n_expert, err);
+}
+
+bool expert_layout_load_text(const std::string& table_text, const std::string& hadamard_text, int64_t n_layers,
+                             int64_t n_expert, std::string& err) {
+    ExpertLayout L;
+    L.n_layers = n_layers;
+    L.n_expert = n_expert;
 #if !defined(STRATA_NATIVE_EXPERTS)
-    err = "this pack has native (IQ) experts but the engine was built without STRATA_NATIVE_EXPERTS";
-    return false;
+    if (!table_text.empty()) {
+        err = "this pack has native (IQ) experts but the engine was built without STRATA_NATIVE_EXPERTS";
+        return false;
+    }
+    L.total = (uint64_t) n_layers * (uint64_t) n_expert * (uint64_t) BLOB;
+    hadamard_set({});
+    g_layout = L;
+    return true;
 #else
+    if (table_text.empty()) {
+        L.total = (uint64_t) n_layers * (uint64_t) n_expert * (uint64_t) BLOB;
+        hadamard_set({});
+        g_layout = L;
+        return true;
+    }
     L.native = true;
     L.fmt.resize((size_t) n_layers);
     L.offset.assign((size_t) n_layers, ~0ull);
     L.bytes.assign((size_t) n_layers, 0);
     L.max_blob = 0;
-    std::string line;
-    while (std::getline(in, line)) {
+    for (size_t at = 0; at < table_text.size();) {
+        size_t nl = table_text.find('\n', at);
+        std::string line = table_text.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+        at = nl == std::string::npos ? table_text.size() : nl + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty() || line[0] == '#') {
             if (!line.empty() && line[0] == '#') {
                 // "# strata native experts vN: ...".  A version this engine does not know may mean columns it
@@ -537,8 +567,8 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                 // v3 packs record their expert count in the header; a pruned model (GSQ-RCO Coder) ships
                 // fewer experts than the canonical geometry the caller passes, which is a compile-time
                 // default, so the header wins.
-                const size_t at = line.find("(n_expert ");
-                if (at != std::string::npos) L.n_expert = std::atoll(line.c_str() + at + 10);
+                const size_t ne = line.find("(n_expert ");
+                if (ne != std::string::npos) L.n_expert = std::atoll(line.c_str() + ne + 10);
             }
             continue;
         }
@@ -605,20 +635,19 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
     // v5: Agention's Hadamard-folded experts (prism.hadamard, hadamard.hpp).  The pack must say which layers are
     // rotated and with what signs; a v5 pack without hadamard.txt (or the reverse) is refused, never run unrotated.
     {
-        std::ifstream probe(pack_dir + "/hadamard.txt");
-        const bool have = (bool) probe;
+        const bool have = !hadamard_text.empty();
         if (L.version >= 5 && !have) {
-            err = "native_experts.txt v5 declares Hadamard-folded experts, but " + pack_dir + "/hadamard.txt is missing";
+            err = "native_experts.txt v5 declares Hadamard-folded experts, but the pack's hadamard.txt is missing";
             return false;
         }
         if (have && L.version < 5) {
-            err = pack_dir + "/hadamard.txt exists but native_experts.txt is v" + std::to_string(L.version) +
+            err = "a hadamard table exists but native_experts.txt is v" + std::to_string(L.version) +
                   ": the pack is inconsistent (repack with tools/iq_pack.py)";
             return false;
         }
         for (int64_t l = 0; l < n_layers; ++l) L.fmt[(size_t) l].layer = (int) l;
         HadamardSpec h;
-        if (have && !hadamard_parse(pack_dir + "/hadamard.txt", n_layers, h, err)) return false;
+        if (have && !hadamard_parse_text(hadamard_text, "the pack's hadamard table", n_layers, h, err)) return false;
         hadamard_set(std::move(h));
         const HadamardSpec& hs = hadamard_spec();
         for (int64_t l = 0; hs.any() && l < n_layers; ++l) {
@@ -627,20 +656,20 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             f.had_gu = hs.gu(l);
             f.had_d = hs.down(l);
             if ((f.had_gu && f.n_embd % hs.block) || (f.had_d && f.n_ff % hs.block)) {
-                err = "hadamard.txt: block " + std::to_string(hs.block) + " does not divide layer " +
+                err = "hadamard table: block " + std::to_string(hs.block) + " does not divide layer " +
                       std::to_string(l) + "'s expert widths";
                 return false;
             }
             // the Q2_0 rows quantize their activations with Strata's own act_quant_any, which does not rotate
             if ((f.had_gu && f.gu_type == 42) || (f.had_d && f.d_type == 42)) {
-                err = "hadamard.txt: layer " + std::to_string(l) + " folds a Q2_0 expert, which this engine cannot rotate";
+                err = "hadamard table: layer " + std::to_string(l) + " folds a Q2_0 expert, which this engine cannot rotate";
                 return false;
             }
             f.gu_signs = f.had_gu ? hadamard_signs((int) f.n_embd) : nullptr;
             f.d_signs = f.had_d ? hadamard_signs((int) f.n_ff) : nullptr;
             // explicit signs are per width: a width without a vector would silently mean identity signs
             if (!hs.signs.empty() && ((f.had_gu && !f.gu_signs) || (f.had_d && !f.d_signs))) {
-                err = "hadamard.txt: no sign vector for layer " + std::to_string(l) + "'s expert width";
+                err = "hadamard table: no sign vector for layer " + std::to_string(l) + "'s expert width";
                 return false;
             }
         }
