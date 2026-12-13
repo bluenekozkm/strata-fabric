@@ -525,7 +525,8 @@ void test_native_gguf(const Fixture& fx) {
     sf.close();
 }
 
-// ---- 5. the --sfarbic option contract (generate.cpp's start check, and its refusal of the PLE table)
+// ---- 5. the --sfarbic option contract (generate.cpp's start check; the PLE table is external: allowed here,
+// and required by the load path, which sfarbic_check_options does not own)
 void test_option_contract() {
     std::string err;
     CHECK(artifact::sfarbic_check_options(false, false, false, err));
@@ -533,9 +534,7 @@ void test_option_contract() {
     CHECK(err.find("--pack") != std::string::npos);
     CHECK(!artifact::sfarbic_check_options(false, true, false, err));
     CHECK(err.find("--native") != std::string::npos);
-    CHECK(!artifact::sfarbic_check_options(false, false, true, err));
-    CHECK(err.find("--ple-gguf") != std::string::npos);
-    CHECK(err.find("no PLE table") != std::string::npos);
+    CHECK(artifact::sfarbic_check_options(false, false, true, err));
 }
 
 // ---- 6. the Hadamard suffix: the v5 table and the rotated layers

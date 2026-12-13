@@ -209,10 +209,7 @@ inline bool sfarbic_check_options(bool pack_given, bool native_given, bool ple_g
         err = "--sfarbic supplies the model (its TAG_NATIVE is the GGUF); --native does not apply";
         return false;
     }
-    if (ple_given) {
-        err = "--sfarbic carries no PLE table (the engine runs --no-ple); --ple-gguf does not apply";
-        return false;
-    }
+    (void) ple_given;   // --ple-gguf applies: the PLE table is external (the sfarbic carries none)
     return true;
 }
 

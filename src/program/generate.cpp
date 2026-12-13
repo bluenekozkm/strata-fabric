@@ -1209,8 +1209,9 @@ void usage() {
                  "\n"
                  "  --pack DIR           the pack directory (default pack/full)\n"
                  "  --sfarbic PATH       the whole model in ONE file (tools/sfarbic.py): supplies the pack and\n"
-                 "                       --native's GGUF from one mapping; always no-PLE, no --ple-gguf, and\n"
-                 "                       --pack / --native do not apply with it\n"
+                 "                       --native's GGUF from one mapping; --pack / --native do not apply with it.\n"
+                 "                       The file carries no PLE table: --ple-gguf names the external one\n"
+                 "                       (required, as with --native)\n"
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
                  "  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every\n"
@@ -5220,14 +5221,14 @@ int main(int argc, char** argv) {
     // --sfarbic: ONE file supplies both families.  Validated here, before the --native preset block below
     // reuses it: native_preset = the sfarbic path gives native_shards / native_head_gguf / native_dense_gguf
     // the file, and the gguf_ranges registry (set before the family switch) makes every path-based GGUF
-    // read hit the TAG_NATIVE section.  sfarbic carries no PLE table: no-PLE is forced.
+    // read hit the TAG_NATIVE section.  The sfarbic carries no PLE table: --ple-gguf names the external one
+    // (the model is incomplete without it, so it is required, as with --native).
     if (!o.sfarbic.empty()) {
         std::string serr;
         if (!strata::artifact::sfarbic_check_options(o.pack_given, !o.native_preset.empty(), !o.ple_gguf.empty(), serr)) {
             std::fprintf(stderr, "strata generate: %s\n", serr.c_str());
             return 2;
         }
-        o.no_ple = true;
         o.native_preset = o.sfarbic;
     }
     strata::core::layer_set_shared_early(!o.shared_late);
@@ -5257,9 +5258,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --native %s: %s\n", o.native_preset.c_str(), e.what());
             return 2;
         }
-        if (o.sfarbic.empty() && (o.no_ple || o.ple_gguf.empty())) {
-            std::fprintf(stderr, "strata generate: --native requires --ple-gguf (the PLE key is native too), and no "
-                                 "shard of the model holds per_layer_token_embd.weight\n");
+        if (o.no_ple || o.ple_gguf.empty()) {
+            std::fprintf(stderr, "strata generate: %s requires --ple-gguf (the PLE key is native too), and %s\n",
+                         o.sfarbic.empty() ? "--native" : "--sfarbic",
+                         o.sfarbic.empty() ? "no shard of the model holds per_layer_token_embd.weight"
+                                           : "the sfarbic carries no PLE table");
             return 2;
         }
         o.stream_token = true;
@@ -5267,29 +5270,24 @@ int main(int argc, char** argv) {
         o.native_bf16 = o.native_bf16_extra = true;
         o.native_ple_key = o.native_moe_combine = o.native_gdn = o.native_router = true;
         o.native_qsa = o.native_qsa_indexer = o.native_rope = o.native_ple_postops = true;
-        if (!o.sfarbic.empty()) {
-            // sfarbic carries no PLE table: the PLE key and its post-ops stay off (the rest of the native set is
-            // exactly what a --native pack runs)
-            o.native_ple_key = o.native_ple_postops = false;
-        }
         if (o.native_head_gguf.empty()) o.native_head_gguf = o.native_preset;
         if (o.native_dense_gguf.empty()) {
-            // every shard of the model (<name>-0000N-of-0000M.gguf beside --native), then the PLE shard: a split
-            // may put any layer in any shard (Swift's GGUFs: layers 13-47 in shard 2, the PLE table in shard 1)
+            // every shard of the model (<name>-0000N-of-0000M.gguf beside --native; for --sfarbic the one file),
+            // then the PLE shard: a split may put any layer in any shard (Swift's GGUFs: layers 13-47 in shard 2,
+            // the PLE table in shard 1)
             o.native_dense_gguf = o.native_shards;
-            if (!o.sfarbic.empty()) {
-                // a sfarbic has no PLE table and no PLE shard: the one file is every shard (its TAG_NATIVE range)
-            } else {
-                // a PLE-only table (tools/ple_fp8_pack.py: architecture strata-ple) holds no projections
-                bool ple_only = false;
-                try {
-                    strata::GgufFile pg(o.ple_gguf);
-                    if (const strata::MetaValue* v = pg.get("general.architecture")) ple_only = v->s == "strata-ple";
-                } catch (const std::exception&) {}
-                if (!ple_only &&
-                    std::find(o.native_dense_gguf.begin(), o.native_dense_gguf.end(), o.ple_gguf) == o.native_dense_gguf.end())
-                    o.native_dense_gguf.push_back(o.ple_gguf);
-            }
+            // a PLE-only table (tools/ple_fp8_pack.py: architecture strata-ple) holds no projections.  For
+            // --sfarbic the one file is already the whole native set and the external PLE table is loaded
+            // separately (ple_table.open below), so there is no shard to add: adding it would also drag its
+            // split.* metadata into the dense check, which the sfarbic's header does not carry
+            bool ple_only = !o.sfarbic.empty();
+            try {
+                strata::GgufFile pg(o.ple_gguf);
+                if (const strata::MetaValue* v = pg.get("general.architecture")) ple_only = v->s == "strata-ple";
+            } catch (const std::exception&) {}
+            if (!ple_only &&
+                std::find(o.native_dense_gguf.begin(), o.native_dense_gguf.end(), o.ple_gguf) == o.native_dense_gguf.end())
+                o.native_dense_gguf.push_back(o.ple_gguf);
         }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         // CUDA, a file that carries the hyper-connection projections as Q8_0 (Unsloth's UD-* files): the Q8_0 read is on by default (owner yes

@@ -67,9 +67,10 @@ One mapping supplies both families: the pack (index, dense arena, expert table) 
 
 Two rules follow from the format:
 
-- **Always no-PLE.** The PLE table (`per_layer_token_embd.weight`) is not in the file, so the engine
-  runs sfarbic with PLE off. `--ple-gguf` with a sfarbic is refused with a clear message. Gyro models
-  lose their n-gram PLE under sfarbic; accepted.
+- **No PLE table inside, but PLE is required.** The PLE table (`per_layer_token_embd.weight`) is not in
+  the file, so `--ple-gguf` names the external one — required, exactly as with `--native`: a model
+  without its PLE key is incomplete. The file itself carries the PLE key tensor and its post-ops
+  natively; only the embedding table lives outside. Gyro models keep their n-gram PLE this way.
 - **No MTP data inside.** The file carries the trunk only, like a pack. The MTP draft stays a separate
   manual download passed with `--mtp`, exactly as before.
 
