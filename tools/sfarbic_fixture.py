@@ -198,7 +198,10 @@ def build(path, seed: int = 7, n_embd: int | None = None, n_ffx: int | None = No
     rng = np.random.RandomState(seed)
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    w = GGUFWriter(path, ARCH)
+    # use_temp_file: tensor data spills to a spooled disk file (past 256 MB) instead of accumulating in RAM, so a
+    # wide fixture (256 experts at 2048x512) does not need tens of GB resident.  Byte-identical output: the same
+    # tensor bytes with the same data-alignment padding, just streamed.
+    w = GGUFWriter(path, ARCH, use_temp_file=True)
 
     def add_f32(name, arr):
         """F32 tensor: the bytes with their row structure kept, so the tensor directory gets [rows, cols]."""
@@ -319,29 +322,49 @@ def build(path, seed: int = 7, n_embd: int | None = None, n_ffx: int | None = No
             gt, dt = QT.NVFP4, QT.Q8_0
         else:
             gt, dt = QT.Q2_0, QT.Q2_0
-        gate, up = rnd(N_EXPERT, N_FFX, N_EMBD), rnd(N_EXPERT, N_FFX, N_EMBD)
+        # experts are generated and quantized in chunks of experts so the float32 reference and the quantiser's
+        # argmin intermediate never hold all of them at once.  At 256 experts x 2048x512 the IQ4_NL / NVFP4 search
+        # alone is ~134 MB per expert, so the chunk size is chosen from the tensor width to keep that intermediate
+        # under ~1.5 GB.  The quantised blocks are concatenated and written in one go; the chunk count does not
+        # change the bytes (the float32 sequence is the same in C order, and the blocks are independent), so the
+        # tiny default (one chunk) is byte-identical to before.
         q2_row = N_EMBD // 64 * 18
-        if gt == QT.Q2_0:
-            add_u8(p + "ffn_gate_exps.weight", q2_0_blocks(gate.reshape(-1)).reshape(N_EXPERT, N_FFX, q2_row),
-                   QT.Q2_0)
-            add_u8(p + "ffn_up_exps.weight", q2_0_blocks(up.reshape(-1)).reshape(N_EXPERT, N_FFX, q2_row), QT.Q2_0)
-        elif gt == QT.NVFP4:
-            gb, gsc = nvfp4_rows(gate, N_EXPERT)
-            ub, usc = nvfp4_rows(up, N_EXPERT)
-            add_u8(p + "ffn_gate_exps.weight", gb, QT.NVFP4)
-            add_u8(p + "ffn_up_exps.weight", ub, QT.NVFP4)
+
+        def chunked(rows, cols, qtype):
+            """(N_EXPERT, rows, cols) float32 -> quantised uint8 blocks (N_EXPERT, rows, -1) built in width-aware
+            chunks, plus the per-expert NVFP4 scale (float32 (N_EXPERT,), or None for the other formats)."""
+            per_expert = rows * cols * 128                     # the (n_blocks, 32, 32) argmin search, worst format
+            chunk = max(1, min(64, (1500 << 20) // max(per_expert, 1)))
+            parts, scs = [], []
+            for s in range(0, N_EXPERT, chunk):
+                m = min(chunk, N_EXPERT - s)
+                x = rnd(m, rows, cols)
+                if qtype == QT.Q2_0:
+                    parts.append(q2_0_blocks(x.reshape(-1)).reshape(m, rows, cols // 64 * 18))
+                elif qtype == QT.NVFP4:
+                    b, sc = nvfp4_rows(x, m)
+                    parts.append(b.reshape(m, rows, -1))
+                    scs.append(sc)
+                elif qtype == QT.IQ2_XS:
+                    parts.append(iq2_xs_rows(x).reshape(m, rows, -1))
+                elif qtype == QT.IQ4_NL:
+                    parts.append(iq4_nl_rows(x).reshape(m, rows, -1))
+                else:                                          # Q8_0 / BF16 through the vendored quantizer
+                    parts.append(np.ascontiguousarray(gq(x, qtype), np.uint8).reshape(m, rows, -1))
+            blocks = np.concatenate(parts, axis=0)
+            return blocks, (np.concatenate(scs, axis=0) if scs else None)
+
+        gb, gsc = chunked(N_FFX, N_EMBD, gt)
+        add_u8(p + "ffn_gate_exps.weight", gb, gt)
+        ub, usc = chunked(N_FFX, N_EMBD, gt)
+        add_u8(p + "ffn_up_exps.weight", ub, gt)
+        if gt == QT.NVFP4:
             # the ModelOpt scale tensors the NVFP4 tail is built from (tools/nvfp4_convert.py): the per-expert
             # F32 scale every block of the expert carries
             add_u8(p + "ffn_gate_exps.scale", gsc.view(np.uint8).reshape(N_EXPERT, 4), QT.F32)
             add_u8(p + "ffn_up_exps.scale", usc.view(np.uint8).reshape(N_EXPERT, 4), QT.F32)
-        else:
-            add_q(p + "ffn_gate_exps.weight", gate, gt)
-            add_q(p + "ffn_up_exps.weight", up, gt)
-        if dt == QT.Q2_0:
-            add_u8(p + "ffn_down_exps.weight", q2_0_blocks(rnd(N_EXPERT, N_EMBD, N_FFX).reshape(-1))
-                   .reshape(N_EXPERT, N_EMBD, N_FFX // 64 * 18), QT.Q2_0)
-        else:
-            add_q(p + "ffn_down_exps.weight", rnd(N_EXPERT, N_EMBD, N_FFX), dt)
+        db, _ = chunked(N_EMBD, N_FFX, dt)
+        add_u8(p + "ffn_down_exps.weight", db, dt)
         if l == 1:           # the six small PLE projections live under blk.1 in the real files
             add_q(p + "ple_key.weight", rnd(64, N_EMBD), QT.Q8_0)
             add_q(p + "ple_value.weight", rnd(64, N_EMBD), QT.BF16)
