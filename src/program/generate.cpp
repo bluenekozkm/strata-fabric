@@ -5281,10 +5281,12 @@ int main(int argc, char** argv) {
             // separately (ple_table.open below), so there is no shard to add: adding it would also drag its
             // split.* metadata into the dense check, which the sfarbic's header does not carry
             bool ple_only = !o.sfarbic.empty();
-            try {
-                strata::GgufFile pg(o.ple_gguf);
-                if (const strata::MetaValue* v = pg.get("general.architecture")) ple_only = v->s == "strata-ple";
-            } catch (const std::exception&) {}
+            if (o.sfarbic.empty()) {
+                try {
+                    strata::GgufFile pg(o.ple_gguf);
+                    if (const strata::MetaValue* v = pg.get("general.architecture")) ple_only = v->s == "strata-ple";
+                } catch (const std::exception&) {}
+            }
             if (!ple_only &&
                 std::find(o.native_dense_gguf.begin(), o.native_dense_gguf.end(), o.ple_gguf) == o.native_dense_gguf.end())
                 o.native_dense_gguf.push_back(o.ple_gguf);
