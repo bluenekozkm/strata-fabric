@@ -248,8 +248,15 @@ def build(path, seed: int = 7, n_embd: int | None = None, n_ffx: int | None = No
 
     def add_q(name, arr, qtype):
         """Quantized tensor: the vendored quants' quantizers where they exist (Q8_0, BF16), the fixture's
-        hand-rolled ones where they do not (IQ2_XS, IQ4_NL, NVFP4, Q2_0); raw uint8 blocks + the byte shape."""
+        hand-rolled ones where they do not (IQ2_XS, IQ4_NL, NVFP4, Q2_0); raw uint8 blocks + the byte shape.
+        F32 keeps its float bytes with the row structure (quantize returns float32, which a uint8 cast would
+        truncate), so the tensor directory gets [rows, cols] exactly as add_f32 writes it."""
         arr = np.asarray(arr, np.float32)
+        if qtype == QT.F32:
+            b = arr.view(np.uint8)
+            w.add_tensor(name, b.reshape(-1) if arr.ndim == 1 else b.reshape(arr.shape[0], arr.shape[1] * 4),
+                         raw_shape=None, raw_dtype=QT.F32)
+            return
         if qtype == QT.IQ4_NL:
             blocks = iq4_nl_rows(arr)
         elif qtype == QT.IQ2_XS:
@@ -291,7 +298,10 @@ def build(path, seed: int = 7, n_embd: int | None = None, n_ffx: int | None = No
         add_q(p + "hc_ffn_norm.weight", rnd(HCD), QT.F32)
         add_q(p + "hc_ffn_up.weight", rnd(HCD, HC_LR), QT.BF16)
         add_q(p + "ffn_gate_inp.weight", rnd(N_EXPERT, N_EMBD), QT.BF16)         # the router: BF16, dense kind 4
-        add_q(p + "ffn_gate_inp_shexp.weight", rnd(N_EMBD), QT.F32)
+        # the shared-expert router gate is F32 in the real files but the engine runs it BF16; store values that are
+        # exactly BF16-representable (the same trick ssm_beta_alpha uses) so no --compat-bf16 rounding is needed
+        add_q(p + "ffn_gate_inp_shexp.weight",
+              gdq(gq(rnd(N_EMBD), QT.BF16), QT.BF16).astype(np.float32), QT.F32)
         add_q(p + "ffn_gate_shexp.weight", rnd(N_FFX, N_EMBD), QT.Q8_0)
         add_q(p + "ffn_up_shexp.weight", rnd(N_FFX, N_EMBD), QT.Q8_0)
         add_q(p + "ffn_down_shexp.weight", rnd(N_EMBD, N_FFX), QT.Q8_0)

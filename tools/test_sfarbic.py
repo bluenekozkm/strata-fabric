@@ -100,6 +100,7 @@ class SfarbicTest(unittest.TestCase):
     # ------------------------------------------------------------------ the round trip
     FUSED_PARTS = {"attn_qkv_gate.weight": ("attn_qkv.weight", "attn_gate.weight"),
                    "hc_attn_down_inject.weight": ("hc_attn_down.weight", "hc_attn_inject.weight"),
+                   "hc_ffn_down_inject.weight": ("hc_ffn_down.weight", "hc_ffn_inject.weight"),
                    "ssm_beta_alpha.weight": ("ssm_beta.weight", "ssm_alpha.weight")}
 
     def test_round_trip_tensor_payloads_byte_equal(self):
@@ -122,7 +123,7 @@ class SfarbicTest(unittest.TestCase):
                     cut = FIX.CONV * (FIX.N_EMBD // 32 * 34)
                     self.assertEqual(t2[n1][1], payload[:cut])
                     self.assertEqual(t2[n2][1], payload[cut:])
-                elif suffix == "hc_attn_down_inject.weight": # BF16 rows, split hc_lr | hc
+                elif suffix in ("hc_attn_down_inject.weight", "hc_ffn_down_inject.weight"):  # BF16 rows, split hc_lr | hc
                     cut = FIX.HC_LR * (FIX.HC * FIX.N_EMBD * 2)
                     self.assertEqual(t2[n1][1], payload[:cut])
                     self.assertEqual(t2[n2][1], payload[cut:])
@@ -134,12 +135,16 @@ class SfarbicTest(unittest.TestCase):
                         self.assertEqual(out.view(np.float32).tolist(),
                                          src[off * FIX.N_EMBD:off * FIX.N_EMBD + n].tolist())
                 continue
+            if suffix == "ffn_gate_inp_shexp.weight":   # F32 in the file, BF16 in the engine: compare values
+                out = np.frombuffer(t2[name][1], dtype="<u2").astype(np.uint32) << 16
+                self.assertEqual(out.view(np.float32).tolist(), np.frombuffer(payload, dtype="<f4").tolist())
+                continue
             self.assertIn(name, t2, "%s missing from the rebuilt GGUF" % name)
             self.assertEqual(t2[name][1], payload, "%s differs after the round trip" % name)
         # the split names exist exactly once each, in every trunk layer
         for l in range(FIX.TRUNK):
             for part in ("attn_qkv.weight", "attn_gate.weight", "hc_attn_down.weight", "hc_attn_inject.weight",
-                         "ssm_beta.weight", "ssm_alpha.weight"):
+                         "hc_ffn_down.weight", "hc_ffn_inject.weight", "ssm_beta.weight", "ssm_alpha.weight"):
                 self.assertIn("blk.%d.%s" % (l, part), t2)
         # and the rebuilt GGUF carries nothing the fixture did not have (beyond the splits)
         expected = {n for n in t1 if n != "per_layer_token_embd.weight" and not n.startswith("blk.3.")}
