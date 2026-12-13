@@ -121,6 +121,11 @@ def _gguf_kv_str(key: str, val: str) -> bytes:
     return _gguf_str(key) + struct.pack("<I", 8) + _gguf_str(val)
 
 
+def _gguf_kv_uint(key: str, val: int) -> bytes:
+    """A GGUF uint32 metadata key (value type 4) - used to rewrite block_count / nextn_predict_layers."""
+    return _gguf_str(key) + struct.pack("<II", 4, val & 0xFFFFFFFF)
+
+
 def _gguf_kv_str_array(key: str, vals: list) -> bytes:
     out = _gguf_str(key) + struct.pack("<II", 9, 8) + struct.pack("<Q", len(vals))
     return out + b"".join(_gguf_str(v) for v in vals)
@@ -180,8 +185,18 @@ def _native_gguf_head(model: IP.Model, native_rows: list, geo: dict, tensor_orde
     for key in g.metadata:
         if key.startswith("split.") or key.startswith("sfarbic."):
             continue
-        a, b = g.kv_spans[key]
-        kv.extend(mm[a:b])
+        # The in-file MTP drafter (nextn_predict_layers) stays out of this pack - the engine's --mtp runs it from a
+        # separate pack - so the native header reports the trunk: block_count is the layer count the expert table
+        # actually has, and nextn_predict_layers is 0.  Without this the engine reads the source block_count and
+        # expects expert rows for the dropped MTP layers ("layer N is missing or not contiguous").  A model with no
+        # in-file MTP has geo["nextn"] == 0 and is copied verbatim.
+        if geo["nextn"] and key.endswith(".block_count"):
+            kv += _gguf_kv_uint(key, geo["layers"])
+        elif geo["nextn"] and key.endswith(".nextn_predict_layers"):
+            kv += _gguf_kv_uint(key, 0)
+        else:
+            a, b = g.kv_spans[key]
+            kv.extend(mm[a:b])
         n_kv += 1
     kv += _gguf_kv_str_array("sfarbic.tensor_order", tensor_order)
     kv += _gguf_kv_str("sfarbic.experts", json.dumps(experts_meta, separators=(",", ":")))

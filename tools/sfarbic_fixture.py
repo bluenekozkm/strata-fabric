@@ -175,15 +175,18 @@ def tokenizer():
 def build(path, seed: int = 7, n_embd: int | None = None, n_ffx: int | None = None,
           n_expert: int | None = None, state: int | None = None, groups: int | None = None,
           vheads: int | None = None, hc_lr: int | None = None, n_head: int | None = None,
-          n_head_kv: int | None = None, exp_used: int | None = None) -> pathlib.Path:
+          n_head_kv: int | None = None, exp_used: int | None = None,
+          trunk: int | None = None, mtp: int | None = None) -> pathlib.Path:
     """Write the fixture GGUF; return its path.  Deterministic for a given seed.
 
     The geometry arguments override the module defaults and pick the shape the fixture is written for.  The
     engine's kernels are compiled for one geometry (geometry.hpp's kCompiledGeometry: flash_next 2560/640/512, or
     q4_lite 2048/512/256 for the Qwen4-35B-A3B class), and read_geometry refuses a model whose keys differ, so an
-    end-to-end run that actually executes the model needs a fixture at the compiled geometry.  The defaults keep
+    end-to-end run that actually executes the model needs a fixture at the compiled geometry.  trunk / mtp override
+    the block counts: the engine's expert table is indexed by the COMPILED n_layers (q4_lite: 40), so an engine run
+    needs trunk == that count (mtp=0, as the real model has no in-file MTP).  The defaults keep
     tools/test_sfarbic.py's tiny shape; the engine run passes the q4_lite values (n_embd=2048, n_ffx=512,
-    n_expert=256, state=128, groups=16, vheads=32, hc_lr=256)."""
+    n_expert=256, state=128, groups=16, vheads=32, hc_lr=256, trunk=40, mtp=0)."""
     G = globals()
     N_EMBD = n_embd if n_embd is not None else G["N_EMBD"]
     N_FFX = n_ffx if n_ffx is not None else G["N_FFX"]
@@ -192,6 +195,8 @@ def build(path, seed: int = 7, n_embd: int | None = None, n_ffx: int | None = No
     GROUPS = groups if groups is not None else G["GROUPS"]
     VHEADS = vheads if vheads is not None else G["VHEADS"]
     HC_LR = hc_lr if hc_lr is not None else G["HC_LR"]
+    TRUNK = trunk if trunk is not None else G["TRUNK"]
+    MTP = mtp if mtp is not None else G["MTP"]
     N_HEAD = n_head if n_head is not None else 16
     N_HEAD_KV = n_head_kv if n_head_kv is not None else 2
     EXP_USED = exp_used if exp_used is not None else 8
