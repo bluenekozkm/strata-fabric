@@ -5,6 +5,7 @@ its API server; the Terminal, the desktop app, the update feed and the installer
 
   python3 prepare.py --list                       the catalog
   python3 prepare.py --model Gyro-M               download + pack + MTP draft + write strata-gyro-gyro-m.json
+  python3 prepare.py --model Gyro-M --sfarbic     the same, ending in ONE file (data/packs/gyro-gyro-m.sfarbic)
   python3 prepare.py --build hip                  compile the engine (gfx arch auto-detected, or --arch)
   python3 prepare.py --model Gyro-M --build hip   both
 
@@ -301,16 +302,27 @@ def prepare_model(a) -> None:
             shards.append(dst)
     ok(f"model files: {models}")
 
-    pack = data / "packs" / tag.lower()
     env = gguf_py_env()
-    if a.low_ram and not (pack / "experts.bin").exists():
-        say(f"  writing the experts into one file for the low-RAM mode (one time, ~{CATALOG[name]['gb']:.0f} GB written) ...")
-        run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(shards[0]), "--out", str(pack),
-             "--experts-bin", *fam.get("pack_args", [])], env=env)
-    if not (pack / "tokenizer" / "vocab.json").exists():
-        run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(shards[0]), "--out", str(pack)],
-            env=env)                      # writes <pack>/tokenizer/
-    ok(f"pack: {pack}")
+    if a.sfarbic:
+        # the one-file model: iq_pack.py --sfarbic (tools/sfarbic.py's to_sfarbic) folds the index, the dense
+        # arena, the expert arena, the expert table and the tokenizer into ONE file.  The GGUF shards stay as
+        # the source it was built from; the run config then names the file, not the pack folder.
+        pack = data / "packs" / (tag.lower() + ".sfarbic")
+        if not pack.exists():
+            say(f"  writing the one-file model (~{CATALOG[name]['gb']:.0f} GB of shards in, one file out) ...")
+            run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(shards[0]),
+                 "--sfarbic", str(pack), *fam.get("pack_args", [])], env=env)
+        ok(f"sfarbic: {pack}")
+    else:
+        pack = data / "packs" / tag.lower()
+        if a.low_ram and not (pack / "experts.bin").exists():
+            say(f"  writing the experts into one file for the low-RAM mode (one time, ~{CATALOG[name]['gb']:.0f} GB written) ...")
+            run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(shards[0]), "--out", str(pack),
+                 "--experts-bin", *fam.get("pack_args", [])], env=env)
+        if not (pack / "tokenizer" / "vocab.json").exists():
+            run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(shards[0]), "--out", str(pack)],
+                env=env)                      # writes <pack>/tokenizer/
+        ok(f"pack: {pack}")
 
     mtp = data / "mtp"
     if not (mtp / "rt" / "experts.bin").exists():
@@ -331,16 +343,22 @@ def write_config(a, fam: dict, tag: str, pack: Path, shards: list[Path], mtp: Pa
         eng = Path(a.engine_path).resolve()
         if not eng.is_file():
             fail(f"--engine-path {eng} is not a file")
-    args = ["--pack", str(pack), "--native", str(shards[0]),
-            "--expert-cache", "auto", "--prefill", "auto",
+    if pack.suffix == ".sfarbic":
+        head = ["--sfarbic", str(pack)]
+        tokenizer = str(pack)               # the tokenizer rides inside the file (its TAG_TOKEN section)
+    else:
+        head = ["--pack", str(pack), "--native", str(shards[0])]
+        tokenizer = str(pack / "tokenizer")
+    args = [*head, "--expert-cache", "auto", "--prefill", "auto",
             "--spec", "4", "--spec-min-p", "0.5", "--mtp", str(mtp / "rt"),
             "--max-context", str(a.context), "--kv", "int8", "--mmap-experts"]
-    if CATALOG[a.model]["family"] == "gyro":
-        args[4:4] = ["--ple-gguf", str(shards[0])]       # the n-gram table rides inside the Gyro GGUF
+    if CATALOG[a.model]["family"] == "gyro" and pack.suffix != ".sfarbic":
+        # the n-gram table rides inside the Gyro GGUF; a sfarbic is always noPLE, so it gets no --ple-gguf
+        args[len(head):len(head)] = ["--ple-gguf", str(shards[0])]
     profile = fam.get("profile")
     if profile and (ROOT / "data" / profile).exists():
         args += ["--expert-profile", str(ROOT / "data" / profile)]
-    cfg = {"exe": str(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
+    cfg = {"exe": str(eng), "args": args, "cwd": str(ROOT), "tokenizer": tokenizer,
            "model_name": f"{fam['name']}-{tag.lower()}", "port": a.port}
     if fam.get("license"):
         cfg["license"] = fam["license"]
@@ -477,6 +495,10 @@ def main() -> int:
     ap.add_argument("--context", type=int, default=131072, help="max context for the run config (default 131072)")
     ap.add_argument("--low-ram", action="store_true", help="write the experts into one file (packs/experts.bin) "
                                                           "for PCs whose RAM does not hold them")
+    ap.add_argument("--sfarbic", action="store_true", help="end the model in ONE file (data/packs/<tag>.sfarbic): "
+                                                           "the run config's engine takes --sfarbic <file> instead of "
+                                                           "--pack + --native, and the tokenizer rides inside the file "
+                                                           "(docs/SFARBIC.md); --low-ram does not apply")
     ap.add_argument("--no-vision", action="store_true", help="leave pictures off in the run config")
     ap.add_argument("--engine-path", help="use this engine binary in the run config instead of engine/strata")
     ap.add_argument("--force", action="store_true", help="overwrite an existing strata-<name>.json")
@@ -502,7 +524,7 @@ def main() -> int:
 
     if a.list or not (a.model or a.build):
         say("strata-fabric catalog (the engine reads the GGUF; the pack holds the tokenizer, and with --low-ram "
-            "the experts):\n")
+            "the experts; --sfarbic ends the model in one file):\n")
         for name, m in CATALOG.items():
             say(f"  {name:<14} {m['gb']:6.1f} GB  {m['about']}")
         say("\nNVFP4 variants are not in this slim catalog (ready-made packs, NVIDIA-only).")

@@ -9771,6 +9771,64 @@ def parse_config_text(text: str, path) -> dict:
                          '"--ple-io", "mmap",) and that no entry is followed by a comma at the end of a list.') from None
 
 
+def config_sfarbic(cfg: dict):
+    """The one-file model (sfarbic, tools/sfarbic.py) the config's engine args name with --sfarbic, or None.
+    Its TAG_TOKEN section carries the tokenizer, so a run config may leave the "tokenizer" key out."""
+    args = cfg.get("args")
+    if not isinstance(args, list):
+        return None
+    for i, x in enumerate(args):
+        if x == "--sfarbic" and i + 1 < len(args):
+            return Path(str(args[i + 1]))
+        if isinstance(x, str) and x.startswith("--sfarbic="):
+            return Path(x.split("=", 1)[1])
+    return None
+
+
+def load_run_tokenizer(a, cfg: dict, ap):
+    """The run's tokenizer: the pack's tokenizer/ directory (the --tokenizer default, or the config's "tokenizer"
+    key), or the one-file model's TAG_TOKEN section when the config names a sfarbic - the "tokenizer" key pointing
+    at the file, or the engine args' --sfarbic (a sfarbic run has no tokenizer/ directory of its own).  The byte
+    tokenizer when nothing is there (the mock engine's default).
+
+    Returns (tok, tcfg, tpl_path, tpl_text): the model's chat template as a file path (the directory case) or as
+    the text inside the sfarbic (tpl_text; None when the file carries no template), so the caller can render with
+    the model's own template instead of the default one."""
+    tok = ByteTokenizer()
+    tcfg = {}
+    tpath = Path(a.tokenizer)
+    sf = tpath if tpath.is_file() and tpath.suffix == ".sfarbic" else config_sfarbic(cfg)
+    tpl_path, tpl_text = tpath / "chat_template.jinja", None
+    if a.engine == "strata" and sf is None and not (tpath / "vocab.json").exists():
+        ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
+    if (tpath / "vocab.json").exists():
+        import strata_tokenizer as ST
+        vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
+        tokens = [None] * len(vocab)
+        for t, i in vocab.items():
+            tokens[i] = t
+        merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
+        types = json.loads((tpath / "token_type.json").read_text())
+        try:                                            # the pack's pre-tokenizer name and special ids
+            tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        try:
+            tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
+        except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
+            ap.error(f"the model's tokenizer ({tpath}): {e}")
+    elif sf is not None:
+        import strata_tokenizer as ST
+        try:
+            files = ST._sfarbic_token_files(sf)         # the tokenizer files (and the chat template) in the file
+            tok = ST.tokenizer_from_files(files)
+            tpl_path = None
+            tpl_text = files["chat_template.jinja"].decode("utf-8") if "chat_template.jinja" in files else None
+        except (OSError, ValueError, KeyError) as e:
+            ap.error(f"the model's tokenizer ({sf}): {e}")
+    return tok, tcfg, tpl_path, tpl_text
+
+
 def lift_reasoning_effort_arg(cfg: dict) -> None:
     """#1641: "--reasoning-effort high" in a config's "args" is meant for the thinking level, which is not an engine
     option (the engine stopped at the unknown flag).  It is the config's "reasoning_effort" (none, low, medium or high:
@@ -10552,27 +10610,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         ap.error(listen_problem(a.host, a.port, e))
     if cfg.get("tokenizer"):
         a.tokenizer = cfg["tokenizer"]
-    tok = ByteTokenizer()
-    tcfg = {}
-    tpath = Path(a.tokenizer)
-    if a.engine == "strata" and not (tpath / "vocab.json").exists():
-        ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
-    if (tpath / "vocab.json").exists():
-        import strata_tokenizer as ST
-        vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
-        tokens = [None] * len(vocab)
-        for t, i in vocab.items():
-            tokens[i] = t
-        merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
-        types = json.loads((tpath / "token_type.json").read_text())
-        try:                                            # the pack's pre-tokenizer name and special ids
-            tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
-        try:
-            tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
-        except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
-            ap.error(f"the model's tokenizer ({tpath}): {e}")
+    tok, tcfg, tpl_path, tpl_text = load_run_tokenizer(a, cfg, ap)
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.offline and (hub is not None or cfg.get("before_load") or a.before_load):
         ap.error("--offline requires MCP servers and before_load commands to be disabled in this profile")
@@ -10688,8 +10726,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             "Thinking about it.</think>\n\nHello from the mock engine."],
             cycle=getattr(a, "script_cycle", False),
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
-    # the model's own chat template (exported with its tokenizer), else the original model's
-    tpl = tpath / "chat_template.jinja"
+    # the model's own chat template (exported with its tokenizer, or inside the sfarbic), else the original model's
+    if tpl_text is not None:
+        template = ChatTemplate(text=tpl_text)
+    else:
+        template = ChatTemplate(tpl_path if tpl_path.exists() else ROOT / "serve/chat_template.jinja")
     exp_tkv_val = a.exp_tiered_kv if a.exp_tiered_kv is not None else cfg.get("exp_tiered_kv")
     if exp_tkv_val is None:
         args_list = cfg.get("args", [])
@@ -10726,7 +10767,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   "cached KV states are volatile and will be lost on engine exit or restart!", flush=True)
     else:
         tkv_dir = None
-    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
+    svc = Service(engine, tok, template,
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False),

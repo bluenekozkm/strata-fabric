@@ -34,7 +34,7 @@ model sizes are not in this slim catalog.
   `bench/` (micro-benchmarks and results) is local only — it is in `.gitignore`, never commit it. Keep
   measured claims with what they were measured on; make no claim without a measurement.
 - Keep the docs' style: plain words, short sentences. The docs kept are DETAILS.md, the paper, AMD_HIP,
-  MULTI_GPU, NVFP4 and TIERED_KV; anything else upstream writes stays unmerged (see below).
+  MULTI_GPU, NVFP4, TIERED_KV and SFARBIC; anything else upstream writes stays unmerged (see below).
 
 ## Upstream policy (one-way)
 

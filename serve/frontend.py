@@ -38,9 +38,10 @@ class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
 
 
 class ChatTemplate:
-    """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
+    """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template.
+    `path`: the template file; `text`: the template text itself (a sfarbic carries the model's own inside the file)."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path = None, *, text: str | None = None):
         def raise_exception(message):
             raise TemplateRequestError(message)
 
@@ -71,7 +72,7 @@ class ChatTemplate:
                                             extensions=["jinja2.ext.loopcontrols", GenerationTag])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
-        self.source = Path(path).read_text(encoding="utf-8")
+        self.source = text if text is not None else Path(path).read_text(encoding="utf-8")
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
 

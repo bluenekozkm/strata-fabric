@@ -17,13 +17,17 @@ model, no GPU.  What it pins:
 """
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
 import pathlib
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -254,6 +258,54 @@ class SfarbicTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual((pack / "experts.bin").read_bytes(),
                          SF.section_bytes(self.s1, SF.read_header(self.s1), SF.TAG_EXPERTS))
+
+    def test_prepare_sfarbic_is_one_file_and_inspect_accepts_it(self):
+        # prepare.py --model --sfarbic, end to end on the fixture (no download: the shard and the mmproj are
+        # pre-placed with their .done marks, the MTP draft pre-created).  The pack step ends in ONE file and the
+        # run config's engine args use --sfarbic <file> instead of --pack/--native; the tokenizer key names the
+        # file, so the server's from-sfarbic path reads it.
+        import prepare as P
+        data = self.dir / "prep"
+        models = data / "models" / "SFX"
+        models.mkdir(parents=True)
+        shard = models / "sfx-SFX.gguf"
+        shutil.copyfile(self.fixture, shard)
+        sha = hashlib.sha256(shard.read_bytes()).hexdigest()
+        shard.with_name(shard.name + ".done").write_text("sha256 %s\n" % sha, encoding="utf-8")
+        mmproj = data / "models" / "mmproj-sfx.gguf"
+        mmproj.write_bytes(b"mmproj-sfx")
+        msha = hashlib.sha256(mmproj.read_bytes()).hexdigest()
+        mmproj.with_name(mmproj.name + ".done").write_text("sha256 %s\n" % msha, encoding="utf-8")
+        (data / "mtp" / "rt").mkdir(parents=True)
+        (data / "mtp" / "rt" / "experts.bin").write_bytes(b"mtp")     # the draft is there: no fetch
+        P.CATALOG["SFX"] = {"family": "sfx", "about": "test", "gb": 0.001}
+        P.FAMILY["sfx"] = {"repo": "test/sfx", "file": "sfx-{q}.gguf", "shards": 1,
+                           "mmproj": ("mmproj-sfx.gguf", mmproj.stat().st_size, msha), "tag": "", "name": "sfx-test"}
+        P.REVISIONS["test/sfx"] = "0" * 40
+        P.PINS["test/sfx"] = {"sfx-SFX.gguf": (shard.stat().st_size, sha)}
+        for d, k in ((P.CATALOG, "SFX"), (P.FAMILY, "sfx"), (P.REVISIONS, "test/sfx"), (P.PINS, "test/sfx")):
+            self.addCleanup(d.pop, k, None)
+        cfg_out = P.ROOT / "strata-sfx.json"
+        self.addCleanup(cfg_out.unlink, missing_ok=True)
+        a = argparse.Namespace(model="SFX", data_dir=str(data), low_ram=False, sfarbic=True, context=4096,
+                               port=0, no_vision=True, engine_path=None, force=True, backend="cuda", rocm=None)
+        P.prepare_model(a)
+        sf = data / "packs" / "sfx.sfarbic"
+        self.assertTrue(sf.is_file(), "the pack step did not land the one file")
+        r = subprocess.run([sys.executable, str(ROOT / "tools" / "sfarbic.py"), "inspect", str(sf)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)        # inspect accepts it
+        self.assertIn("TAG_TOKEN", r.stdout)
+        cfg = json.loads(cfg_out.read_text(encoding="utf-8"))
+        args = cfg["args"]
+        self.assertEqual(args[:2], ["--sfarbic", str(sf)])            # --sfarbic, not --pack/--native
+        self.assertNotIn("--pack", args)
+        self.assertNotIn("--native", args)
+        self.assertIn("--mtp", args)                                  # the MTP draft stays a separate flag
+        self.assertEqual(cfg["tokenizer"], str(sf))                   # the tokenizer key names the file
+        # the server's from-sfarbic path reads the tokenizer straight out of it
+        tk = ST.Tokenizer.from_sfarbic(sf)
+        self.assertEqual(tk.encode("hello"), ST.Tokenizer.from_gguf(self.fixture).encode("hello"))
 
 
 if __name__ == "__main__":
