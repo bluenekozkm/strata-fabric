@@ -2,6 +2,9 @@
 //
 //   * the architecture guard accepts qwen4exp and qwen35moe and refuses anything else; the engine's guard refuses
 //     qwen35moe with "not ... yet" (no engine path for Qwen3.6 before T1);
+//   * the gemma4 / gemma4-assistant guards accept the real headers' metadata values and refuse a malformed one
+//     by key; the engine's guard refuses both (gemma4: its dedicated src/gemma4 path; the assistant: "MTP not
+//     supported yet");
 //   * geometry_from_gguf reads Qwen3.6-35B-A3B's real metadata values (hidden 2048, 40 + 1 MTP layers, 32 GDN V
 //     heads, conv 8192, no hyper-connections, no indexer) and Flash-Next's as exactly the compiled defaults;
 //   * the layout tables, on tiny files of either family: a complete file passes, a wrong shape, a missing tensor
@@ -88,6 +91,66 @@ std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
     for (uint64_t i = 0; i < vocab; ++i) tokens.push_back("t" + std::to_string(i));
     kv.push_back(fixture::str_array("tokenizer.ggml.tokens", tokens));
     return kv;
+}
+
+/// The Gemma 4 26B-A4B main file's metadata: the values its real header carries (30 blocks, layers 5, 11, 17, 23
+/// and 29 the full-attention ones with 2 KV heads, the rest 8; no PLE, no nextn block).
+std::vector<Kv> gemma4_metadata() {
+    std::vector<uint64_t> kv_heads, swa;
+    for (uint64_t l = 0; l < 30; ++l) {
+        const bool full = l % 6 == 5;
+        kv_heads.push_back(full ? 2 : 8);
+        swa.push_back(full ? 0 : 1);
+    }
+    return {fixture::str("general.architecture", "gemma4"),
+            fixture::u32("gemma4.block_count", 30),
+            fixture::u32("gemma4.embedding_length", 2816),
+            fixture::u32("gemma4.context_length", 262144),
+            fixture::u32("gemma4.attention.head_count", 16),
+            fixture::u32s("gemma4.attention.head_count_kv", kv_heads),
+            fixture::u32("gemma4.attention.key_length", 512),
+            fixture::u32("gemma4.attention.value_length", 512),
+            fixture::u32("gemma4.attention.key_length_swa", 256),
+            fixture::u32("gemma4.attention.value_length_swa", 256),
+            fixture::u32("gemma4.attention.sliding_window", 1024),
+            fixture::u32s("gemma4.attention.sliding_window_pattern", swa),
+            fixture::u32("gemma4.rope.dimension_count", 512),
+            fixture::f32("gemma4.rope.freq_base", 1000000.0f),
+            fixture::u32("gemma4.expert_count", 128),
+            fixture::u32("gemma4.expert_used_count", 8),
+            fixture::u32("gemma4.expert_feed_forward_length", 704),
+            fixture::u32("gemma4.feed_forward_length", 2112),
+            fixture::u32("gemma4.embedding_length_per_layer_input", 0)};
+}
+
+/// The MTP assistant file's metadata (mtp-gemma-4-26B-A4B-it.gguf): the keys its recognition guard asks for.
+std::vector<Kv> gemma4_assistant_metadata() {
+    return {fixture::str("general.architecture", "gemma4-assistant"),
+            fixture::u32("gemma4-assistant.block_count", 4),
+            fixture::u32("gemma4-assistant.embedding_length", 1024),
+            fixture::u32("gemma4-assistant.embedding_length_out", 2816),
+            fixture::u32("gemma4-assistant.feed_forward_length", 8192),
+            fixture::u32("gemma4-assistant.attention.head_count", 16),
+            fixture::u32s("gemma4-assistant.attention.head_count_kv", {8, 8, 8, 2}),
+            fixture::u32("gemma4-assistant.attention.key_length", 512),
+            fixture::u32("gemma4-assistant.attention.key_length_swa", 256),
+            fixture::u32("gemma4-assistant.rope.dimension_count", 512)};
+}
+
+std::vector<Kv> without(std::vector<Kv> kv, const std::string& key) {
+    for (auto it = kv.begin(); it != kv.end(); ++it)
+        if (it->key == key) { kv.erase(it); break; }
+    return kv;
+}
+
+void set_u32(std::vector<Kv>& kv, const std::string& key, uint64_t v) {
+    for (auto& e : kv)
+        if (e.key == key) { e.u = v; return; }
+}
+
+void set_arr(std::vector<Kv>& kv, const std::string& key, std::vector<uint64_t> v) {
+    for (auto& e : kv)
+        if (e.key == key) { e.arr = std::move(v); return; }
 }
 
 /// The tensors the layout table of `g` names, as F32 fixtures.
@@ -218,6 +281,82 @@ int main(int argc, char** argv) {
         fixture::write(miss, kv, {});
         check(strata::check_architecture(strata::GgufFile(miss.string())).find("ssm.time_step_rank") != std::string::npos,
               "a qwen35moe file without ssm.time_step_rank is refused, naming the key");
+    }
+    {
+        // the gemma4 families: recognition, the guards, and the engine refusing both
+        check(strata::model_family_from_arch("gemma4") == strata::ModelFamily::Gemma4 &&
+                  strata::model_family_from_arch("gemma4-assistant") == strata::ModelFamily::Gemma4Assistant,
+              "model_family_from_arch: gemma4, gemma4-assistant");
+        check(strata::model_family_from_arch(strata::model_family_arch(strata::ModelFamily::Gemma4)) ==
+                      strata::ModelFamily::Gemma4 &&
+                  strata::model_family_from_arch(strata::model_family_arch(strata::ModelFamily::Gemma4Assistant)) ==
+                      strata::ModelFamily::Gemma4Assistant &&
+                  strata::model_family_from_arch(strata::model_family_arch(strata::ModelFamily::Qwen4Exp)) ==
+                      strata::ModelFamily::Qwen4Exp,
+              "model_family_arch round-trips through model_family_from_arch");
+        check(std::string(strata::model_family_title(strata::ModelFamily::Gemma4)) == "Gemma 4 26B-A4B" &&
+                  std::string(strata::model_family_title(strata::ModelFamily::Gemma4Assistant)) ==
+                      "Gemma 4 26B-A4B MTP assistant",
+              "the titles name Gemma 4 and its assistant");
+        check(!strata::model_family_runs(strata::ModelFamily::Gemma4) &&
+                  !strata::model_family_runs(strata::ModelFamily::Gemma4Assistant),
+              "the main engine runs neither gemma4 family");
+        const std::string g4 = strata::model_family_not_supported(strata::ModelFamily::Gemma4),
+                        asst = strata::model_family_not_supported(strata::ModelFamily::Gemma4Assistant);
+        check(g4.find("src/gemma4") != std::string::npos && g4.find("requires 'qwen4exp'") == std::string::npos,
+              "the gemma4 refusal names the dedicated src/gemma4 path, not 'requires qwen4exp'");
+        check(asst.find("MTP not supported yet") != std::string::npos,
+              "the assistant refusal says MTP is not supported yet");
+
+        const fs::path gp = d.path / "gemma4.gguf", ap = d.path / "assistant.gguf";
+        fixture::write(gp, gemma4_metadata(), {});
+        fixture::write(ap, gemma4_assistant_metadata(), {});
+        const strata::GgufFile a(gp.string()), b(ap.string());
+        check(strata::model_family(a) == strata::ModelFamily::Gemma4 &&
+                  strata::model_family(b) == strata::ModelFamily::Gemma4Assistant,
+              "model_family: gemma4, gemma4-assistant");
+        check(strata::check_architecture(a).empty(), "the architecture guard accepts the gemma4 header");
+        check(strata::check_architecture(b).empty(), "and the gemma4-assistant header");
+        check(strata::check_engine_architecture(a).find("src/gemma4") != std::string::npos,
+              "the engine guard refuses gemma4, naming its dedicated path");
+        check(strata::check_engine_architecture(b).find("MTP not supported yet") != std::string::npos,
+              "and refuses the assistant as MTP");
+
+        // the guards' own checks: the real headers with one thing wrong, refused by key
+        auto gemma4_refuses = [&](const std::vector<Kv>& kv, const std::string& want) {
+            const fs::path p = d.path / "gemma4-bad.gguf";
+            fixture::write(p, kv, {});
+            const std::string e = strata::check_architecture(strata::GgufFile(p.string()));
+            check(!e.empty() && e.find(want) != std::string::npos,
+                  "the gemma4 guard refuses it, naming " + want + (e.empty() ? std::string() : " (got: " + e + ")"));
+        };
+        gemma4_refuses(without(gemma4_metadata(), "gemma4.attention.value_length_swa"),
+                       "missing gemma4.attention.value_length_swa");
+        {
+            std::vector<Kv> kv = gemma4_metadata();
+            set_arr(kv, "gemma4.attention.head_count_kv", {8, 8, 8, 2});   // 4 entries, the file has 30
+            gemma4_refuses(kv, "gemma4.attention.head_count_kv");
+        }
+        {
+            std::vector<Kv> kv = gemma4_metadata();
+            set_arr(kv, "gemma4.attention.sliding_window_pattern", {1, 1, 1, 1});
+            gemma4_refuses(kv, "gemma4.attention.sliding_window_pattern");
+        }
+        {
+            std::vector<Kv> kv = gemma4_metadata();
+            set_u32(kv, "gemma4.attention.value_length", 256);   // the key head is 512
+            gemma4_refuses(kv, "gemma4.attention.value_length = 256");
+        }
+        {
+            std::vector<Kv> kv = gemma4_metadata();
+            set_u32(kv, "gemma4.embedding_length_per_layer_input", 42);   // the real file carries 0: no PLE
+            gemma4_refuses(kv, "PLE (per-layer inputs) is not supported");
+        }
+        const fs::path ab = d.path / "assistant-bad.gguf";
+        fixture::write(ab, without(gemma4_assistant_metadata(), "gemma4-assistant.embedding_length_out"), {});
+        check(strata::check_architecture(strata::GgufFile(ab.string())) ==
+                  "missing gemma4-assistant.embedding_length_out",
+              "the assistant guard refuses a missing key, naming it");
     }
     {
         // the geometry of the real models, from their metadata values

@@ -711,6 +711,107 @@ inline std::string check_architecture_qwen35moe(const GgufFile& g) {
     return {};
 }
 
+/// Gemma 4 26B-A4B's guard: every key the dedicated gemma4 engine (src/gemma4) reads must be present, and the
+/// ones that must agree do (the key / value head widths, the per-layer KV and sliding-window lists, the MoE
+/// counts).  The main engine does not run the family; this names the file and checks it, so a Gemma 4 GGUF is
+/// refused as gemma4 and never mis-read as Qwen.
+inline std::string check_architecture_gemma4(const GgufFile& g) {
+    static const char* const ints[] = {
+        "gemma4.block_count", "gemma4.embedding_length", "gemma4.context_length",
+        "gemma4.attention.head_count", "gemma4.attention.key_length", "gemma4.attention.value_length",
+        "gemma4.attention.key_length_swa", "gemma4.attention.value_length_swa",
+        "gemma4.attention.sliding_window", "gemma4.rope.dimension_count",
+        "gemma4.expert_count", "gemma4.expert_used_count",
+        "gemma4.expert_feed_forward_length", "gemma4.feed_forward_length",
+    };
+    for (const char* k : ints) {
+        const MetaValue* v = g.get(k);
+        if (!v) return std::string("missing ") + k;
+        if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->type == MetaType::BOOL)
+            return std::string(k) + " is not an integer";
+    }
+    const MetaValue* fb = g.get("gemma4.rope.freq_base");   // a float in the files (1e6 full / 1e4 SWA)
+    if (!fb) return "missing gemma4.rope.freq_base";
+    if (!fb->is_num()) return "gemma4.rope.freq_base is not a number";
+
+    const uint64_t blocks = g.get("gemma4.block_count")->u;
+    const uint64_t heads = g.get("gemma4.attention.head_count")->u;
+
+    // the key and the value head are one width, full attention and SWA alike
+    const uint64_t kl = g.get("gemma4.attention.key_length")->u, vl = g.get("gemma4.attention.value_length")->u;
+    if (kl != vl)
+        return "gemma4.attention.key_length = " + std::to_string(kl) + " and gemma4.attention.value_length = " +
+               std::to_string(vl) + ": the attention heads are one width for keys and values";
+    const uint64_t kl_swa = g.get("gemma4.attention.key_length_swa")->u;
+    const uint64_t vl_swa = g.get("gemma4.attention.value_length_swa")->u;
+    if (kl_swa != vl_swa)
+        return "gemma4.attention.key_length_swa = " + std::to_string(kl_swa) +
+               " and gemma4.attention.value_length_swa = " + std::to_string(vl_swa) +
+               ": the SWA attention heads are one width for keys and values";
+
+    // head_count_kv: one entry per block, or a single entry broadcast to every layer (the file carries 30)
+    const MetaValue* kv = g.get("gemma4.attention.head_count_kv");
+    if (kv->type == MetaType::ARRAY) {
+        if (kv->count != blocks && kv->count != 1)
+            return "gemma4.attention.head_count_kv has " + std::to_string(kv->count) + " entries, one for each of "
+                   "the " + std::to_string(blocks) + " blocks (or one entry for every layer)";
+        for (uint64_t i = 0; i < kv->items.size(); ++i) {
+            const uint64_t h = kv->items[i].u;
+            if (h == 0 || heads % h != 0)
+                return "gemma4.attention.head_count_kv[" + std::to_string(i) + "] = " + std::to_string(h) +
+                       ": every entry must be > 0 and divide gemma4.attention.head_count = " + std::to_string(heads);
+        }
+    } else if (!kv->is_num() || kv->type == MetaType::F32 || kv->type == MetaType::F64 || kv->type == MetaType::BOOL) {
+        return "gemma4.attention.head_count_kv is not an integer (one per block, or one for every layer)";
+    } else if (kv->u == 0 || heads % kv->u != 0) {
+        return "gemma4.attention.head_count_kv = " + std::to_string(kv->u) +
+               ": it must be > 0 and divide gemma4.attention.head_count = " + std::to_string(heads);
+    }
+
+    // the sliding-window pattern: a bool per block (False on the full-attention layers)
+    const MetaValue* swa = g.get("gemma4.attention.sliding_window_pattern");
+    if (swa->type != MetaType::ARRAY)
+        return "gemma4.attention.sliding_window_pattern is not a list, one bool for each block";
+    if (swa->count != blocks)
+        return "gemma4.attention.sliding_window_pattern has " + std::to_string(swa->count) + " entries, one for "
+               "each of the " + std::to_string(blocks) + " blocks";
+    for (uint64_t i = 0; i < swa->items.size(); ++i) {
+        const MetaValue& e = swa->items[i];
+        if (!e.is_num() || e.u > 1)
+            return "gemma4.attention.sliding_window_pattern[" + std::to_string(i) + "] is not a bool (0 or 1)";
+    }
+
+    // PLE (per-layer inputs) is out of scope for gemma4 v1: the key is absent or 0
+    if (const MetaValue* ple = g.get("gemma4.embedding_length_per_layer_input")) {
+        if (!ple->is_num() || ple->type == MetaType::F32 || ple->type == MetaType::F64 || ple->type == MetaType::BOOL)
+            return "gemma4.embedding_length_per_layer_input is not an integer";
+        if (ple->u != 0)
+            return "gemma4.embedding_length_per_layer_input = " + std::to_string(ple->u) +
+                   ": PLE (per-layer inputs) is not supported";
+    }
+
+    const uint64_t used = g.get("gemma4.expert_used_count")->u, total = g.get("gemma4.expert_count")->u;
+    if (used == 0 || used > total)
+        return "gemma4.expert_used_count = " + std::to_string(used) + ", expert_count = " + std::to_string(total) +
+               ": the router takes at most expert_count of the experts";
+    return {};
+}
+
+/// Gemma 4's MTP assistant (gemma4-assistant) guard: recognition only.  The assistant engine is out of scope, so
+/// no geometry is filled; the keys below are the ones every assistant file carries, and the family is named and
+/// refused as MTP (model_family_not_supported) -- never mistaken for a main model.
+inline std::string check_architecture_gemma4_assistant(const GgufFile& g) {
+    static const char* const keys[] = {
+        "gemma4-assistant.block_count", "gemma4-assistant.embedding_length", "gemma4-assistant.embedding_length_out",
+        "gemma4-assistant.feed_forward_length", "gemma4-assistant.attention.head_count",
+        "gemma4-assistant.attention.head_count_kv", "gemma4-assistant.attention.key_length",
+        "gemma4-assistant.attention.key_length_swa", "gemma4-assistant.rope.dimension_count",
+    };
+    for (const char* k : keys)
+        if (!g.get(k)) return std::string("missing ") + k;
+    return {};
+}
+
 // ---- the model's geometry from its metadata, and the architecture guard (P1.S2).  The engine runs ONE
 // architecture, qwen4exp.  Its dimensions are read from the file (llama.cpp's key names under the arch prefix)
 // and then checked against the shape the kernels are compiled for (core/geometry.hpp), so a file of another
@@ -918,12 +1019,16 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
 
 /// The architecture guard: "" when the engine can read the model whose metadata shard is `f`.  Qwen3.8-Flash-Next
 /// (qwen4exp) is read and checked against the shape the kernels are compiled for; Qwen3.6-35B-A3B (qwen35moe) must
-/// carry every key its geometry is read from (core::geometry_from_gguf).
+/// carry every key its geometry is read from (core::geometry_from_gguf); Gemma 4 (gemma4) and its MTP assistant
+/// (gemma4-assistant) are checked by their own guards -- the engine refuses both families later
+/// (model_family_not_supported), so their guards only name the file and check its metadata.
 inline std::string check_architecture(const GgufFile& f) {
     const MetaValue* arch = f.get("general.architecture");
     if (!arch) return "missing general.architecture";
     const ModelFamily family = model_family_from_arch(arch->s);
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
+    if (family == ModelFamily::Gemma4) return check_architecture_gemma4(f);
+    if (family == ModelFamily::Gemma4Assistant) return check_architecture_gemma4_assistant(f);
     core::ModelGeometry g;   // anything else is refused by name by read_geometry
     std::string err = read_geometry(f, g);
     if (err.empty()) err = geometry_unsupported(g);
