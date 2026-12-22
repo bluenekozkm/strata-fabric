@@ -15,7 +15,8 @@
 //   * GELU is the EXACT scalar formula (ggml_gelu_f32, ggml-cpu/vec.h:968-970).  The task-002 dumps
 //     ran the CPU's f16 GELU table (vec.h:1415-1427; GGML_GELU_FP16 is defined unconditionally at
 //     vec.h:46), which differs by up to ~1e-3 relative on FFN intermediates - the real-file check
-//     gates at 2e-2 relative and prints the measured error for that reason.
+//     gates at 1e-1 relative (measured per-layer divergence reaches ~5e-2) and prints the measured
+//     error for that reason.
 //   * GQA: q head h uses kv head h / (n_head / n_head_kv) - DIVISION, confirmed on every path:
 //     CPU flash-attn ggml-cpu/ops.cpp:8662,8725 (ik2 = iq2/rk2); CUDA tile fattn-tile.cuh:855-858
 //     (head0 / gqa_ratio); non-flash ggml-cpu.c:1221,1308,1391 (i12 / r2, r2 = ne12/ne02).

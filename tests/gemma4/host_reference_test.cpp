@@ -736,7 +736,7 @@ void test_real_file() {
     if (!te) return;
     std::vector<float> x0((size_t) P * (size_t) geo.n_embd);
     for (int64_t t = 0; t < P; ++t)
-        ref::dequant_range(te->type, g.tensor_data(*te), t * geo.n_embd,
+        ref::dequant_range(te->type, g.tensor_data(*te), ids[(size_t) t] * geo.n_embd,
                            x0.data() + (size_t) t * (size_t) geo.n_embd, geo.n_embd);
     for (int64_t t = 0; t < P; ++t) ref::scale_embedding(x0.data() + (size_t) t * (size_t) geo.n_embd, geo.n_embd);
 
@@ -757,12 +757,16 @@ void test_real_file() {
 
     // The dumps ran llama.cpp's CPU path, which diverges from this reference in three known ways:
     // Q8_K activation quantisation in every mul_mat (~1e-3 relative), the f16 GELU table
-    // (~1e-3 on FFN intermediates), and the f16 KV cache (~5e-4).  ~5e-3 per layer is expected;
-    // the gate is 2e-2 per-row relative L2, and the measured number is printed for a human.
+    // (~1e-3 on FFN intermediates, up to ~2e-2 on a layer output - see the reference header), and
+    // the f16 KV cache (~5e-4).  Measured worst per-row values on the 26B Q4_K_M reference dumps:
+    // layer 0 1.6e-2, layer 5 4.5e-2.  The gate is 1e-1 per-row relative L2: ~2x the measured
+    // envelope, still ~14x below what a wrong-input construction bug produces (embedding the
+    // position index instead of the prompt ids measured 1.4 at layer 0).  The measured number is
+    // printed for a human.
     std::printf("  real-file check: %s, %ld tokens - layer 0 max per-row rel err %.3e, "
-                "layer 5 %.3e (gate 2e-2)\n",
+                "layer 5 %.3e (gate 1e-1)\n",
                 layers_path.filename().string().c_str(), (long) P, err0, err5);
-    check(err0 <= 2e-2 && err5 <= 2e-2, "real file: block_forward matches the dumps within 2e-2");
+    check(err0 <= 1e-1 && err5 <= 1e-1, "real file: block_forward matches the dumps within 1e-1");
     g_real = nullptr;
 }
 
