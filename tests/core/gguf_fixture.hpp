@@ -1,7 +1,7 @@
 // tests/core/gguf_fixture.hpp - synthetic GGUF v3 files for the loader tests (no gguf-py, no model, no GPU).
 //
-// A file is a header, metadata (strings, integers, f32, and arrays of u32 or strings), a tensor directory whose offsets are 32-byte aligned
-// in the data section, and the tensors' payloads, each filled with a pattern the test can recognise.
+// A file is a header, metadata (strings, integers, f32, and arrays of u32, strings or bools), a tensor directory whose offsets are 32-byte
+// aligned in the data section, and the tensors' payloads, each filled with a pattern the test can recognise.
 #pragma once
 
 #include "strata/artifact/gguf_reader.hpp"
@@ -22,9 +22,10 @@ struct Kv {
     std::string s;
     uint64_t u = 0;
     float f = 0;
-    uint32_t elem = 4;                 ///< arrays: 4 u32 (`arr`) or 8 string (`sarr`)
+    uint32_t elem = 4;                 ///< arrays: 4 u32 (`arr`), 8 string (`sarr`) or 7 bool (`barr`)
     std::vector<uint64_t> arr;
     std::vector<std::string> sarr;
+    std::vector<uint8_t> barr;         ///< bool arrays: one byte per element, 0 or 1 (GGUF type 7)
 };
 // fields set by name: a braced Kv{...} that stops short warns under -Wmissing-field-initializers (clang -Wextra)
 inline Kv make_kv(const std::string& k, uint32_t type) {
@@ -46,6 +47,14 @@ inline Kv strs(const std::string& k, std::vector<std::string> v) {
     return r;
 }
 inline Kv str_array(const std::string& k, std::vector<std::string> v) { return strs(k, std::move(v)); }
+/// A bool array (GGUF array element type 7, one byte per element): what the real files carry for
+/// attention.sliding_window_pattern (tools/sfarbic.py writes them the same way).
+inline Kv bools(const std::string& k, std::vector<uint8_t> v) {
+    Kv r = make_kv(k, 9);
+    r.elem = 7;
+    r.barr = std::move(v);
+    return r;
+}
 
 struct Tensor {
     std::string name;
@@ -94,6 +103,13 @@ inline Written write(const std::filesystem::path& path, const std::vector<Kv>& k
             put32(8);
             put64(k.sarr.size());
             for (const auto& x : k.sarr) puts(x);
+        } else if (k.type == 9 && k.elem == 7) {
+            put32(7);
+            put64(k.barr.size());
+            for (uint8_t x : k.barr) {
+                const uint8_t v = x ? 1 : 0;
+                put(&v, 1);
+            }
         } else throw std::runtime_error("fixture: unsupported metadata type");
     }
     Written w;

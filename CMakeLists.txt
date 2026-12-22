@@ -367,6 +367,12 @@ if(STRATA_BUILD_TESTS)
   add_executable(model_family_test tests/core/model_family_test.cpp)
   target_link_libraries(model_family_test PRIVATE strata_artifact)
   add_test(NAME model_family_test COMMAND model_family_test)
+  # gemma4: the per-layer geometry contract and the tensor layout tables (synthetic GGUFs; the real file when
+  # STRATA_GEMMA4_GGUF points at one, else a stated skip): header-only, no GPU, no model load
+  add_executable(gemma4_geometry_test tests/gemma4/geometry_test.cpp)
+  target_include_directories(gemma4_geometry_test PRIVATE tests/core)
+  target_link_libraries(gemma4_geometry_test PRIVATE strata_artifact)
+  add_test(NAME gemma4_geometry_test COMMAND gemma4_geometry_test)
   # RingWait's table: a quiet wait fires at the limit, a busy file tier holds (the slow-storage allowance)
   add_executable(ring_wait_test tests/core/ring_wait_test.cpp)
   target_include_directories(ring_wait_test PRIVATE include)
