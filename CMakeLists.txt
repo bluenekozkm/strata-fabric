@@ -373,6 +373,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(gemma4_geometry_test PRIVATE tests/core)
   target_link_libraries(gemma4_geometry_test PRIVATE strata_artifact)
   add_test(NAME gemma4_geometry_test COMMAND gemma4_geometry_test)
+  # gemma4: the host scalar reference (the oracle for the GPU kernel tasks): per-op hand vectors,
+  # dequant units, a tiny synthetic block_forward, and the real-file check gated on
+  # STRATA_GEMMA4_GGUF + STRATA_GEMMA4_DUMPS (stated skips when unset/absent): no GPU, no model load
+  add_executable(gemma4_host_reference_test tests/gemma4/host_reference_test.cpp)
+  target_link_libraries(gemma4_host_reference_test PRIVATE strata_artifact)
+  add_test(NAME gemma4_host_reference_test COMMAND gemma4_host_reference_test)
   # RingWait's table: a quiet wait fires at the limit, a busy file tier holds (the slow-storage allowance)
   add_executable(ring_wait_test tests/core/ring_wait_test.cpp)
   target_include_directories(ring_wait_test PRIVATE include)
