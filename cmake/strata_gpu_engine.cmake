@@ -685,6 +685,21 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       set_tests_properties(gemma4_kernels_test PROPERTIES SKIP_RETURN_CODE 77)
       list(APPEND _strata_hip_tests gemma4_kernels_test)
     endif()
+    # Gemma 4's attention kernel (task 008): attn_fwd_f32 (src/gemma4/gemma4_kernels.cuh) - dense
+    # causal attention, GQA by DIVISION, SWA window, score scale 1.0 - against a host reference that
+    # mirrors the block_forward:357-382 attention block (host_reference.hpp), at the real shapes
+    # (16q/8kv/256 window 1024; 16q/2kv/512 full) plus the window-eviction, scale and GQA-division
+    # guards.  GPU, synthetic, no model; exit 77 without a device.  The .cpp pulls in __global__
+    # kernels through the header, so it compiles as HIP.
+    if(STRATA_BUILD_TESTS)
+      set_source_files_properties(tests/gemma4/attention_test.cpp PROPERTIES LANGUAGE HIP)
+      add_executable(gemma4_attention_test tests/gemma4/attention_test.cpp)
+      target_include_directories(gemma4_attention_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/gemma4)
+      target_link_libraries(gemma4_attention_test PRIVATE strata_kernels strata_hip_runtime)
+      add_test(NAME gemma4_attention_test COMMAND gemma4_attention_test)
+      set_tests_properties(gemma4_attention_test PROPERTIES SKIP_RETURN_CODE 77)
+      list(APPEND _strata_hip_tests gemma4_attention_test)
+    endif()
     # S6: the RDNA4 matrix-core prompt attention (STRATA_HIP_WMMA) against the FP32 kernel and FP64; skips off gfx12
     # the prompt attention on a recorded selection (STRATA_QSA_DUMP), for A/B of kernel variants (STRATA_QSA_UNION=1)
     add_executable(hip_pa_bench tests/cuda/pa_bench.cpp)

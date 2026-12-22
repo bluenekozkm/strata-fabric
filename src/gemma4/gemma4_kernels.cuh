@@ -1,6 +1,8 @@
-// gemma4_kernels.cuh - the Gemma 4 26B-A4B engine's first kernel batch (task 007): the ops every layer
-// uses - weighted / unweighted RMS norm, per-layer RoPE with proportional freq factors, GELU tanh - in
-// the style of src/qwen35/q36_kernels.cuh (same include discipline, same namespace-per-engine shape, the
+// gemma4_kernels.cuh - the Gemma 4 26B-A4B engine's kernel batches.  Task 007: the ops every layer
+// uses - weighted / unweighted RMS norm, per-layer RoPE with proportional freq factors, GELU tanh.
+// Task 008: the attention kernel (attn_fwd_f32 - dense causal attention, GQA by DIVISION, SWA
+// window, score scale 1.0; see its section at the bottom of this file).  In the style of
+// src/qwen35/q36_kernels.cuh (same include discipline, same namespace-per-engine shape, the
 // host launch wrappers next to the kernels).  Every kernel is checked against the host reference,
 // include/strata/gemma4/host_reference.hpp (strata::gemma4::ref), on fixed-seed random vectors at the
 // real shapes (tests/gemma4/kernels_test.cpp): the reference is the ORACLE - its comments carry the
@@ -204,6 +206,146 @@ inline void gelu_tanh_f32(const float* x, float* y, int64_t n, void* stream) {
     const int64_t want = (n + 255) / 256;
     const int blocks = (int)(want < 8192 ? want : 8192);
     k_gelu<<<(unsigned)blocks, 256, 0, (cudaStream_t)stream>>>(x, y, n);
+}
+
+// --------------------------------------------------------------------------------------------
+// Attention (task 008): scores -> mask -> softmax -> weighted sum.  The kernel receives ALREADY-
+// PREPARED Q/K/V - the caller (task 010's driver) does the per-head norms, RoPE on Q/K, the V norm
+// (V on the full-attention layers is the raw K projection, gemma4.cpp:245-247) and applies the
+// output projection wo itself.  This kernel does none of that; it reads the buffers it is handed.
+//
+// Layout contract (task 013's KV cache must match):
+//   q   [n_q, head_dim]              token-major, the same [n_tokens][n_rows][dim] contract as
+//                                    rope_f32 above: row r = t * n_head + h is the head-h row of
+//                                    token t.  Decode: n_q = n_head (one token, pos[0] is used).
+//                                    Prefill: n_q = n_tokens_q * n_head, pos[t] per token - ONE
+//                                    kernel serves both (the per-row range below).
+//   k   [n_kv, n_head_kv, head_dim]  cache slot j at k + (j * n_head_kv + kvh) * head_dim, i.e.
+//                                    contiguous per position.
+//   v   the same shape as k.
+//   pos one int32 per TOKEN: pos[t] is the ABSOLUTE position of token t's q rows (the same pos
+//       array rope_f32 consumes).
+//   out [n_q, head_dim], the layout of q.
+//   Cache slot j <-> ABSOLUTE position kv_start + j; the cache holds [kv_start, kv_start + n_kv - 1].
+//
+// Semantics - the oracle is the attention block INLINE in host_reference.hpp's block_forward
+// (:357-382; there is no standalone oracle attention function - recorded deviation):
+//   * GQA mapping is DIVISION: q head h uses kv head h / (n_head / n_head_kv) - consecutive q heads
+//     share a kv head.  Verified on every llama.cpp path: ggml-cpu/ops.cpp:8662 (rk2 = neq2/nek2),
+//     8725 (ik2 = iq2/rk2); fattn-tile.cuh:855-858 (head0 / gqa_ratio); repack.cpp:4220-4226;
+//     fattn-mkl.cpp:544 (kvh_base_head = ikvh * gqa_ratio).  MODULO (h % n_head_kv) is a DIFFERENT
+//     mapping and fails the oracle - the task-008 spec's "h % n_head_kv" claim is wrong.
+//   * Score = q . k with NO 1/sqrt(head_dim) scaling: gemma4.cpp:11 f_attention_scale = 1.0
+//     ("Gemma4 uses self.scaling = 1.0 (no pre-attn scaling)").
+//   * Attended ABSOLUTE positions for q row (t, h), p = pos[t]:
+//       [max(kv_start, p - window + 1), min(p, kv_start + n_kv - 1)]     (window == 0: full history)
+//     the oracle's j0 = max(0, t - (win - 1)) (:364) with the cache clip above; causal = j <= p.
+//   * Softmax fp32, the oracle's exact shape: max, exp(s - max) accumulated in DOUBLE
+//     (host_reference.hpp:88), inv = 1/(float)sum (:93), then the weighted sum of V accumulated in
+//     f32, j ascending (:376-380).  An EMPTY attended set (pos outside the cache) writes zeros -
+//     the oracle never hits it (its cache holds every position 0..t); the kernel defines it as
+//     zeros so a mis-wired driver fails loudly instead of reading garbage.
+//
+// Structure - one block per q row, 256 threads, THREE streaming passes over the attended cache
+// range (max; the double sum of exp; p * V), the score recomputed per pass.  Each score is a
+// block-reduced dot: the f32 products of the oracle's :370 accumulated in double (exact f32
+// products - wsum_d tree + the 8 warp partials, the k_rms_norm pattern), cast to f32 to match the
+// oracle's f32 scores.  K is read three times - the correctness-first shape (the oracle's own f32
+// sequential dot is the accuracy floor; a flash-style single pass with online softmax is the
+// follow-up optimization, the signature stays).  fp32 in/out, fp32 accumulation; fp16/bf16 inputs
+// are deliberately not here yet (the parity tolerance decides - task 014).
+// --------------------------------------------------------------------------------------------
+
+/// Block-reduced dot of the shared q row against one K row: the f32 products (the oracle's
+/// qr[d] * kr[d], host_reference.hpp:370) accumulated in double, warp tree + the 8 warp partials
+/// (the k_rms_norm pattern), cast to f32 - the oracle's scores are f32.  Every thread gets the
+/// score back; the two __syncthreads must be reached by ALL threads of the block (uniform control
+/// flow - the caller guarantees it).
+__device__ float block_dot(const float* qs, const float* kr, int head_dim, int tid,
+                           double* warp_part, float* s_sh) {
+    double acc = 0.0;
+    for (int d = tid; d < head_dim; d += 256) acc += (double)(qs[d] * kr[d]);
+    acc = wsum_d(acc);
+    if ((tid & 31) == 0) warp_part[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        double s = 0.0;
+        for (int i = 0; i < 8; ++i) s += warp_part[i];   // the 8 warp partials, in order
+        *s_sh = (float)s;
+    }
+    __syncthreads();
+    return *s_sh;
+}
+
+__global__ void __launch_bounds__(256) k_attn_fwd(const float* __restrict__ q, const float* __restrict__ k,
+                                                  const float* __restrict__ v, float* __restrict__ out,
+                                                  const int32_t* __restrict__ pos, int n_q, int n_kv,
+                                                  int n_head, int n_head_kv, int head_dim, int window,
+                                                  int kv_start) {
+    extern __shared__ float smem[];   // [head_dim] the q row, then [head_dim] the V accumulator
+    __shared__ float s_sh;
+    __shared__ double warp_part[8];
+    float* qs = smem;
+    float* accs = smem + head_dim;
+    const int tid = threadIdx.x;
+    const int gqa = n_head / n_head_kv;
+    for (int row = blockIdx.x; row < n_q; row += gridDim.x) {
+        const int t = row / n_head;              // the token this row belongs to
+        const int h = row - t * n_head;          // the head
+        const int kvh = h / gqa;                 // DIVISION mapping (the section header)
+        const int p = pos[t];                    // this token's ABSOLUTE position
+        const int lo = window > 0 ? max(kv_start, p - window + 1) : kv_start;
+        const int hi = min(p, kv_start + n_kv - 1);
+        for (int d = tid; d < head_dim; d += 256) {
+            qs[d] = q[(size_t)row * (size_t)head_dim + d];
+            accs[d] = 0.0f;
+        }
+        __syncthreads();
+        if (hi < lo) {   // the token's position is outside the cache: zeros (the section header)
+            for (int d = tid; d < head_dim; d += 256) out[(size_t)row * (size_t)head_dim + d] = 0.0f;
+            __syncthreads();
+            continue;
+        }
+        const int j_lo = lo - kv_start, j_hi = hi - kv_start;
+        float m = -INFINITY;                     // pass 1: the max score (exact)
+        for (int j = j_lo; j <= j_hi; ++j) {
+            const float s = block_dot(qs, k + ((size_t)j * n_head_kv + kvh) * (size_t)head_dim,
+                                      head_dim, tid, warp_part, &s_sh);
+            m = max(m, s);
+        }
+        double l = 0.0;                          // pass 2: sum exp(s - m), double (oracle :88)
+        for (int j = j_lo; j <= j_hi; ++j) {
+            const float s = block_dot(qs, k + ((size_t)j * n_head_kv + kvh) * (size_t)head_dim,
+                                      head_dim, tid, warp_part, &s_sh);
+            l += (double)expf(s - m);
+        }
+        const float inv = 1.0f / (float)l;       // oracle :93
+        for (int j = j_lo; j <= j_hi; ++j) {     // pass 3: p = exp(s - m) * inv, acc += p * V
+            const float s = block_dot(qs, k + ((size_t)j * n_head_kv + kvh) * (size_t)head_dim,
+                                      head_dim, tid, warp_part, &s_sh);
+            const float pj = expf(s - m) * inv;
+            const float* vr = v + ((size_t)j * n_head_kv + kvh) * (size_t)head_dim;
+            for (int d = tid; d < head_dim; d += 256) accs[d] += pj * vr[d];   // j ascending, :376-380
+        }
+        for (int d = tid; d < head_dim; d += 256) out[(size_t)row * (size_t)head_dim + d] = accs[d];
+        __syncthreads();
+    }
+}
+
+/// One launch of k_attn_fwd - the section header carries the full layout contract and semantics.
+/// window == 0 is full history, window > 0 the SWA window (the attended lower bound is
+/// p - window + 1).  kv_start is the cache's first ABSOLUTE position (slot j <-> kv_start + j).
+/// n_q = n_head for one decode token, n_q = n_tokens_q * n_head for a prefill chunk (row r =
+/// t * n_head + h, pos[t] per token).  No launch for a degenerate shape (n_q / n_head / n_head_kv /
+/// head_dim <= 0); n_kv == 0 leaves every range empty and writes zeros (no k/v read).
+inline void attn_fwd_f32(const float* q, const float* k, const float* v, float* out, const int32_t* pos,
+                         int n_q, int n_kv, int n_head, int n_head_kv, int head_dim, int window,
+                         int kv_start, void* stream) {
+    if (n_q <= 0 || n_head <= 0 || n_head_kv <= 0 || head_dim <= 0) return;
+    const int blocks = n_q < 65535 ? n_q : 65535;
+    const int smem_bytes = 2 * head_dim * (int)sizeof(float);
+    k_attn_fwd<<<(unsigned)blocks, 256, smem_bytes, (cudaStream_t)stream>>>(
+        q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start);
 }
 
 }  // namespace gemma4k
