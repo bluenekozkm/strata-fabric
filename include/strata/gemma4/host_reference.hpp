@@ -453,15 +453,17 @@ inline void block_forward(const Gemma4Geometry& geo, int64_t layer, int64_t n_to
     // ---- the MoE branch (skipped on a non-MoE layer: ffn_gate_inp absent) ----
     const float* router = get((B + "ffn_gate_inp.weight").c_str(), -1);
     if (router) {
-        // The router weight [n_embd][n_expert] and the two scale vectors are small (1.4 KB / 0.5 KB
-        // at 26B scale); they are copied out of the getter's result immediately so every fetch
-        // below is consumed before the next one (the >5 GB rule is about the big tensors: the
-        // expert slabs, which are the only results held across a fetch, one pair at a time).
+        // The router weight [n_embd][n_expert] and the two scale vectors are small at 26B scale
+        // (rscale = ffn_gate_inp.scale [n_embd] ~ 11 KB, dscale = ffn_down_exps.scale [n_expert]
+        // ~ 0.5 KB); they are copied out of the getter's result immediately so every fetch below is
+        // consumed before the next one (the >5 GB rule is about the big tensors: the expert slabs,
+        // which are the only results held across a fetch, one pair at a time).  rscale is indexed by
+        // the INPUT channel below (i < n_embd), so it must carry n_embd entries -- NOT n_expert.
         std::vector<float> rmat(router, router + (size_t)ne * geo.n_expert);
         std::vector<float> rscale;
         {
             const float* s = get((B + "ffn_gate_inp.scale").c_str(), -1);
-            if (s) rscale.assign(s, s + geo.n_expert);
+            if (s) rscale.assign(s, s + geo.n_embd);
         }
         std::vector<float> dscale;
         {
