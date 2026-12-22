@@ -700,6 +700,21 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       set_tests_properties(gemma4_attention_test PROPERTIES SKIP_RETURN_CODE 77)
       list(APPEND _strata_hip_tests gemma4_attention_test)
     endif()
+    # Gemma 4's MoE kernels (task 009): router_gemma4 (the LOCAL (128, 8) router - rms+scale
+    # prologue, matvec, softmax, top-k), expert_ffn_gelu and dense_ffn_gelu (GELU, NOT SwiGLU, with
+    # on-device scalar dequant) against the host oracle's MoE branch (host_reference.hpp:453-536),
+    # expert_ffn, the block_forward dense FFN and the dequantizers.  GPU, synthetic, no model; exit
+    # 77 without a device.  The .cpp pulls in __global__ kernels through the header, so it compiles
+    # as HIP.
+    if(STRATA_BUILD_TESTS)
+      set_source_files_properties(tests/gemma4/moe_test.cpp PROPERTIES LANGUAGE HIP)
+      add_executable(gemma4_moe_test tests/gemma4/moe_test.cpp)
+      target_include_directories(gemma4_moe_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/gemma4)
+      target_link_libraries(gemma4_moe_test PRIVATE strata_kernels strata_hip_runtime)
+      add_test(NAME gemma4_moe_test COMMAND gemma4_moe_test)
+      set_tests_properties(gemma4_moe_test PROPERTIES SKIP_RETURN_CODE 77)
+      list(APPEND _strata_hip_tests gemma4_moe_test)
+    endif()
     # S6: the RDNA4 matrix-core prompt attention (STRATA_HIP_WMMA) against the FP32 kernel and FP64; skips off gfx12
     # the prompt attention on a recorded selection (STRATA_QSA_DUMP), for A/B of kernel variants (STRATA_QSA_UNION=1)
     add_executable(hip_pa_bench tests/cuda/pa_bench.cpp)

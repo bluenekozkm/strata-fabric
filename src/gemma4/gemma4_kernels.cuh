@@ -1,12 +1,16 @@
 // gemma4_kernels.cuh - the Gemma 4 26B-A4B engine's kernel batches.  Task 007: the ops every layer
 // uses - weighted / unweighted RMS norm, per-layer RoPE with proportional freq factors, GELU tanh.
 // Task 008: the attention kernel (attn_fwd_f32 - dense causal attention, GQA by DIVISION, SWA
-// window, score scale 1.0; see its section at the bottom of this file).  In the style of
+// window, score scale 1.0).  Task 009: the MoE path - router_gemma4 (the LOCAL (128, 8) router:
+// rms+scale prologue, matvec, softmax, top-k), expert_ffn_gelu and dense_ffn_gelu (GELU, NOT
+// SwiGLU, with on-device scalar dequant of the quantised weight blobs; see their section at the
+// bottom of this file).  In the style of
 // src/qwen35/q36_kernels.cuh (same include discipline, same namespace-per-engine shape, the
 // host launch wrappers next to the kernels).  Every kernel is checked against the host reference,
 // include/strata/gemma4/host_reference.hpp (strata::gemma4::ref), on fixed-seed random vectors at the
-// real shapes (tests/gemma4/kernels_test.cpp): the reference is the ORACLE - its comments carry the
-// llama.cpp citations and the exact f32 semantics each kernel below mirrors.
+// real shapes (tests/gemma4/kernels_test.cpp, tests/gemma4/moe_test.cpp): the reference is the
+// ORACLE - its comments carry the llama.cpp citations and the exact f32 semantics each kernel below
+// mirrors.
 //
 // Arithmetic contract: this TU is compiled WITHOUT --use_fast_math (neither the CUDA nor the HIP flag
 // set selects it for the gemma4 targets, mirroring q36_kernels.cuh's note), so every operator below is
@@ -138,12 +142,19 @@ __global__ void __launch_bounds__(256) k_rope(float* qk, const int32_t* __restri
 /// GELU (tanh approximation), the EXACT scalar formula of the oracle (host_reference.hpp's gelu_tanh;
 /// ggml-cpu/vec.h:963-970 - NOT the f16 table the CPU dumps used): the same constants, the same
 /// left-associative order, tanhf against the oracle's std::tanh(float) (the C++11 float overload).
+/// One source for the formula: k_gelu below and the task-009 FFN kernels (expert_ffn_gelu /
+/// dense_ffn_gelu) all call it - a SwiGLU/silu epilogue anywhere would fail the moe_test hand case
+/// (gelu(-1) = -0.1587 vs silu(-1) = -0.2689).
+__device__ __forceinline__ float gelu_tanh_dev(float v) {
+    return 0.5f * v * (1.0f + tanhf(0.79788456080286535587989211986876f * v *
+                                        (1.0f + 0.044715f * v * v)));
+}
+
 __global__ void k_gelu(const float* x, float* y, int64_t n) {
     const int64_t stride = (int64_t)gridDim.x * (int64_t)blockDim.x;
     for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
         const float v = x[i];
-        y[i] = 0.5f * v * (1.0f + tanhf(0.79788456080286535587989211986876f * v *
-                                            (1.0f + 0.044715f * v * v)));
+        y[i] = gelu_tanh_dev(v);
     }
 }
 
@@ -346,6 +357,531 @@ inline void attn_fwd_f32(const float* q, const float* k, const float* v, float* 
     const int smem_bytes = 2 * head_dim * (int)sizeof(float);
     k_attn_fwd<<<(unsigned)blocks, 256, smem_bytes, (cudaStream_t)stream>>>(
         q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start);
+}
+
+// --------------------------------------------------------------------------------------------
+// MoE (task 009): the LOCAL router (128 experts / top-8), the GELU-gated expert FFN and the GELU
+// dense FFN.  All three are checked in tests/gemma4/moe_test.cpp against the oracle's MoE branch
+// (host_reference.hpp:453-538), its expert_ffn (:156-172), its inline dense FFN (block_forward
+// :404-451) and its dequant (strata::dequantize_* via ref::dequant_range).
+//
+// Why a LOCAL router and not the native top-k router (decision, recorded): the native router is a
+// fixed allowlist - native_router_topk_supported is (n_expert == 512 && k == 10) ||
+// (n_expert == 256 && k == 8) (src/kernels/cuda/native_router.cu:236, verified; the 256/8 path
+// instantiates route_topk<256, 8>) - so gemma4's (128, 8) is unsupported, and the router here
+// carries the rms+scale prologue anyway (gemma4.cpp:317-320: unweighted rms_norm, then
+// * 1/sqrt(n_embd), then * ffn_gate_inp.scale).  Keeping it in this file leaves src/kernels/
+// untouched; moe_test asserts the allowlist state so the decision gets revisited if it changes.
+//
+// Layout contracts (verified against include/strata/gemma4/layout.hpp and the GGUF dim0-contiguous
+// convention - layout.hpp:50 "GGUF shapes are element counts, dim 0 contiguous"; a repack that
+// copies a slab verbatim therefore needs NO transpose anywhere):
+//   inp_w      [n_expert][n_embd] f32 row-major - expert e's row at inp_w + e * n_embd.  This is
+//              byte-identical to the GGUF ffn_gate_inp.weight [n_embd, n_expert] (layout.hpp:74-77,
+//              dim0 = n_embd contiguous) and to the oracle's rmat indexing (host_reference.hpp:503).
+//              The engine dequantises it to f32 first (the router weight is F32 in this file; the
+//              table also allows Q8_0/F16/BF16 for it, types::kRouter - layout.hpp:33).
+//   inp_scale  [n_embd] f32, PER INPUT CHANNEL (gemma4.cpp:115 create_tensor {n_embd}; the graph
+//              multiplies it into the [n_embd] tmp at gemma4.cpp:319; layout.hpp:133 d_n_embd;
+//              block_forward copies the same n_embd entries, host_reference.hpp:466).  nullptr =
+//              no scale.
+//   gate_up    per expert: [2 * n_ff][n_embd] row-major QUANTISED - rows [0, n_ff) the gate,
+//              [n_ff, 2 * n_ff) the up (the oracle's fused split, host_reference.hpp:151-155;
+//              llama-graph.cpp:2183-2187).  The GGUF ffn_gate_up_exps.weight [n_embd, 2 * n_ff,
+//              n_expert] (layout.hpp:79-83) dim0-contiguous IS this layout per expert slab.
+//   down       per expert: [n_embd][n_ff] row-major QUANTISED (the oracle's down, :168).  The GGUF
+//              ffn_down_exps.weight [n_ff, n_embd, n_expert] (layout.hpp:84-88) dim0-contiguous IS
+//              this, verbatim.  down_scales (ffn_down_exps.scale, F32 [n_expert]) may be null
+//              (the oracle's empty-scale case, :525).
+//   The task-012 repack blob stays [gate rows][up rows][down rows] per expert: gate_up points at
+//   the gate rows (the fused gate+up section), down at the down rows - two pointers into one blob.
+//   Types are PARAMETRIC: the ids below are the ggml numbers host_reference.hpp's Gemma4RefType
+//   uses.  This file's experts are Q4_K gate/up + Q8_0 down, but the layout table allows
+//   Q4_K/Q5_K/Q6_K/Q8_0/Q5_0/F16/BF16/F32 (types::kProj, layout.hpp:34) and ffn_down /
+//   ffn_down_exps are a per-layer Q8_0/Q5_0 mix (layout.hpp:28; task 003: the Q5_0 down layers
+//   3,4,6,7,9,...).  Supported here: F32, F16, BF16, Q8_0, Q5_0, Q4_K, Q6_K - everything the 26B
+//   file carries plus the spec's minimums; Q5_K is in the table but no gemma4 file carries it.
+//
+// Dequant decision (recorded): SCALAR device dequant in this file (dev_dequant_elem), bit-exact
+//   mirrors of the host strata::dequantize_* (include/strata/artifact/dequant.hpp, itself
+//   transcribed from ggml-quants.c and verified by task 006) - NOT the iq_kernels machinery: the
+//   native expert path's epilogue is SwiGLU and its f16 intermediate layout belongs to the prompt
+//   path, while gemma4 needs GELU on f32 (the spec's option (b)).  The repo precedent for
+//   bit-exact device dequant is src/image/te/te_dequant.cu: every multiply/subtract is
+//   __fmul_rn / __fsub_rn / __fadd_rn so no compiler fuses "d1 * q - m1" into one FMA (one
+//   rounding instead of two would give other bits than the host's).  The host reference on
+//   x86-64 baseline cannot contract either (no FMA ISA), so the bits agree; moe_test cross-checks
+//   every supported type element-by-element, BITWISE, against ref::dequant_range.
+//
+// Arithmetic: the router's matvec mirrors the oracle's f32 SEQUENTIAL accumulation
+//   (host_reference.hpp:502-505) with the *_rn intrinsics - bit-exact against the host.  A
+//   double-accumulated matvec would differ from the oracle by the oracle's OWN f32 rounding
+//   (~1e-5 absolute on logits of this width at N(0, 0.1) weights - the attention_test's measured
+//   scaling law), which the 1e-5 weight agreement and the exact-id requirement cannot afford.
+//   The FFN dots keep the house's double block-reduction pattern (k_attn_fwd's block_dot) because
+//   moe_test scales its synthetic weights so the oracle's own f32 error stays far inside the gate
+//   (attention_test.cpp's kQkScale precedent - the oracle's f32 dot is the accuracy floor and
+//   task 014's parity tolerance has to live with it; same note as there).  GELU is the SAME tanh
+//   formula as k_gelu (gelu_tanh_dev) - NOT SwiGLU/silu.
+//
+// Structure: one block per token for the router (grid-stride; the multi-row prefill variant is
+//   the same kernel at n_rows > 1 - the spec's "multi-row if cheap").  The expert/dense FFNs are
+//   ONE block for the decode token: the k experts are summed SEQUENTIALLY (the oracle's order,
+//   host_reference.hpp:517-527 - (oe[o] * sc) * wts[s], the DOWN scale FIRST, then the router
+//   weight), which keeps the f32 accumulation order deterministic without atomics.  Throughput is
+//   deliberately not the point here (correctness first, the spec's option (b)); the report notes
+//   what prefill (task 010/011) should do instead.
+// --------------------------------------------------------------------------------------------
+
+/// ggml type ids - the same numbers host_reference.hpp's Gemma4RefType uses (this header does not
+/// include the oracle; the test uses ref::kType* and the values agree).
+enum Gemma4QuantType : uint32_t {
+    kTypeF32 = 0, kTypeF16 = 1, kTypeQ5_0 = 6, kTypeQ8_0 = 8,
+    kTypeQ4_K = 12, kTypeQ6_K = 14, kTypeBF16 = 30,
+};
+
+/// Bytes one quantised blob of n elements occupies - the per-expert slab stride.  The block sizes
+/// are the ones host_reference.hpp's dequant_range uses (Q8_0 34/32, Q5_0 22/32, Q4_K 144/256,
+/// Q6_K 210/256).  -1 for a type the kernels do not dequant (the caller validates; the layout
+/// table does the same at load).
+__host__ __device__ inline int64_t quant_blob_bytes(uint32_t type, int64_t n) {
+    switch (type) {
+        case kTypeF32: return n * 4;
+        case kTypeF16:
+        case kTypeBF16: return n * 2;
+        case kTypeQ8_0: return ((n + 31) / 32) * 34;
+        case kTypeQ5_0: return ((n + 31) / 32) * 22;
+        case kTypeQ4_K: return ((n + 255) / 256) * 144;
+        case kTypeQ6_K: return ((n + 255) / 256) * 210;
+        default: return -1;
+    }
+}
+
+__device__ __forceinline__ uint16_t dev_read_u16(const uint8_t* p) {
+    return (uint16_t)(p[0] | ((uint32_t) p[1] << 8));
+}
+
+/// Bit-exact mirror of strata::fp16_to_fp32 (dequant.hpp:33-55): subnormals normalised by the
+/// same shift loop, infinities/NaNs re-assembled the same way, bit-cast (not a conversion).
+/// (No std::memcpy here: the HIP device pass has no <cstring> - the union is the bit-cast.)
+__device__ __forceinline__ float dev_fp16_to_fp32(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h >> 15) & 1u;
+    uint32_t exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu, f;
+    if (exp == 0) {
+        if (man == 0)
+            f = sign << 31;
+        else {
+            exp = 127 - 15 + 1;
+            while (!(man & 0x400u)) {
+                man <<= 1;
+                --exp;
+            }
+            man &= 0x3FFu;
+            f = (sign << 31) | (exp << 23) | (man << 13);
+        }
+    } else if (exp == 31)
+        f = (sign << 31) | 0x7F800000u | (man << 13);
+    else
+        f = (sign << 31) | ((exp - 15 + 127) << 23) | (man << 13);
+    union { uint32_t u; float f; } bits;
+    bits.u = f;
+    return bits.f;
+}
+
+/// Bit-exact mirror of strata::bf16_to_fp32 (dequant.hpp:57-62).
+__device__ __forceinline__ float dev_bf16_to_fp32(uint16_t h) {
+    union { uint32_t u; float f; } bits;
+    bits.u = (uint32_t)h << 16;
+    return bits.f;
+}
+
+/// Bit-exact mirror of strata::get_scale_min_k4 (dequant.hpp:178-186).  The q[j - 0] in the m
+/// branch is VERBATIM (ggml-quants.c's own; the dequant.hpp comment: the high 2 bits of the
+/// second half come from the low halves' top bits, q[j-4] and q[j]).
+__device__ __forceinline__ void dev_get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+    if (j < 4) {
+        d = q[j] & 63;
+        m = q[j + 4] & 63;
+    } else {
+        d = (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >> 4) | ((q[j - 0] >> 6) << 4);
+    }
+}
+
+/// ONE element of a quantised blob, bit-exact against strata::dequantize_* (dequant.hpp) for the
+/// supported types: every f32 multiply/subtract that feeds an add/sub is the *_rn intrinsic so no
+/// FMA fusion happens (the te_dequant.cu precedent; the host reference cannot contract on
+/// x86-64 baseline either, so the bits agree - moe_test checks this bitwise per type).  off is an
+/// ELEMENT offset; the quantised types need block-aligned rows (true for every gemma4 shape:
+/// n_embd is a multiple of 256 and n_ff of 32 - the oracle's dequant_range requires the same).
+__device__ float dev_dequant_elem(uint32_t type, const uint8_t* data, int64_t off) {
+    switch (type) {
+        case kTypeF32: {   // strata::dequantize_f32 is a straight bit copy (dequant.hpp:298-300)
+            const uint8_t* p = data + off * 4;
+            union { uint32_t u; float f; } bits;
+            bits.u = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+                     ((uint32_t)p[3] << 24);   // little-endian, like the host's memcpy on LE
+            return bits.f;
+        }
+        case kTypeF16:
+            return dev_fp16_to_fp32(dev_read_u16(data + off * 2));
+        case kTypeBF16:
+            return dev_bf16_to_fp32(dev_read_u16(data + off * 2));
+        case kTypeQ8_0: {   // dequant.hpp:81-85
+            const uint8_t* b = data + (off / 32) * 34;
+            const float d = dev_fp16_to_fp32(dev_read_u16(b));
+            const int8_t q = ((const int8_t*)(b + 2))[off % 32];
+            return __fmul_rn((float)q, d);
+        }
+        case kTypeQ5_0: {   // dequant.hpp:99-111: the 5th bit of element j is bit j of qh[4]
+            const uint8_t* b = data + (off / 32) * 22;
+            const float d = dev_fp16_to_fp32(dev_read_u16(b));
+            const uint8_t* qh = b + 2;
+            const uint8_t* qs = b + 6;
+            const uint32_t h =
+                (uint32_t)qh[0] | ((uint32_t)qh[1] << 8) | ((uint32_t)qh[2] << 16) | ((uint32_t)qh[3] << 24);
+            const int64_t j = off % 32;
+            const int x = j < 16
+                              ? (int)(qs[j] & 0x0F) | (int)(((h >> j) & 1u) << 4)
+                              : (int)(qs[j - 16] >> 4) | (int)(((h >> j) & 1u) << 4);
+            return __fmul_rn((float)(x - 16), d);
+        }
+        case kTypeQ4_K: {   // dequant.hpp:188-206: fp16 d, fp16 dmin, scales[12], qs[128]
+            const uint8_t* b = data + (off / 256) * 144;
+            const float d = dev_fp16_to_fp32(dev_read_u16(b));        // d
+            const float mn = dev_fp16_to_fp32(dev_read_u16(b + 2));   // dmin
+            const uint8_t* scales = b + 4;   // 12 bytes
+            const uint8_t* q = b + 16;       // 128 bytes
+            const int64_t j = off % 256;
+            const int g = (int)(j / 64);          // the 64-element group (4 per super-block)
+            const int l = (int)(j % 64);
+            const int half = l / 32, ll = l - half * 32;   // low nibble / high nibble half
+            uint8_t sc, m;
+            dev_get_scale_min_k4(2 * g + half, scales, sc, m);
+            const float d1 = d * (float)sc, m1 = mn * (float)m;
+            const float code = (float)(half ? (q[g * 32 + ll] >> 4) : (q[g * 32 + ll] & 0x0F));
+            return __fsub_rn(__fmul_rn(d1, code), m1);   // the FMA-shaped expression, unfused
+        }
+        case kTypeQ6_K: {   // dequant.hpp:149-172: ql[128], qh[64], scales[16] int8, fp16 d LAST
+            const uint8_t* b = data + (off / 256) * 210;
+            const uint8_t* ql = b;                        // 128 bytes
+            const uint8_t* qh = b + 128;                  // 64
+            const int8_t* sc = (const int8_t*)(b + 192);  // 16
+            const float d = dev_fp16_to_fp32(dev_read_u16(b + 208));
+            const int64_t j = off % 256;
+            const int nhalf = (int)(j / 128), w = (int)(j % 128);
+            const int l = w % 32, slot = w / 32;   // the two 128-halves; the 4 positions in a 32-group
+            const int is = l / 16;
+            const uint8_t qb = ql[nhalf * 64 + l + 32 * (slot & 1)];
+            const int nib = (slot >> 1) ? (qb >> 4) : (qb & 0x0F);   // slots 2,3 take the HIGH nibble
+            const int qv = nib | (((qh[nhalf * 32 + l] >> (2 * slot)) & 3) << 4);
+            const int q = qv - 32;
+            // (d * sc) * q, left-associative like the host (dequant.hpp:162-165)
+            return __fmul_rn(__fmul_rn(d, (float)sc[nhalf * 8 + is + 2 * slot]), (float)q);
+        }
+        default:
+            return 0.0f;   // an unsupported type: the caller validates (the layout table does)
+    }
+}
+
+/// The full-warp xor tree over a float max (the wsum_d pattern): for the router's softmax max.
+__device__ __forceinline__ float wmax_f(float x) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, o, 32));
+    return x;
+}
+
+/// One block per token (grid-stride over rows), 256 threads.  Phase 1: the router input
+/// r = unweighted rms_norm(x) * (1 / sqrt(n_embd)) * inp_scale[i] - the THREE separate f32 steps
+/// of gemma4.cpp:317-320 / host_reference.hpp:496-500, in that order (the rms result into shared,
+/// then the two in-place multiplies; fusing them would change the rounding).  The rms itself is
+/// the k_rms_norm pattern (f32 squares in double, the warp tree).  Phase 2: logits[e] = r .
+/// inp_w[e], f32 SEQUENTIAL in the oracle's order (host_reference.hpp:502-505) with the *_rn
+/// intrinsics - bit-exact against the host (the section header explains why not double).  Phase
+/// 3: softmax over ALL experts, the oracle's exact shape (:85-95: f32 max, expf(x - max), the
+/// sum in DOUBLE, inv = 1 / (float)sum, probs *= inv).  Phase 4: top-k DESC, ties by SMALLER
+/// INDEX FIRST, kept weights renormalised with the sum clamped to >= 2^-14 (softmax_top8,
+/// :128-149) - thread 0 alone: kk = min(k, n_expert) selection passes over the shared probs
+/// (the strict > scan keeps the smallest index on ties by construction; a taken expert is masked
+/// to -1), then the double sum, the clamp, the divide - the oracle's :139-148 line by line.
+__global__ void __launch_bounds__(256) k_router(const float* __restrict__ x,
+                                                const float* __restrict__ inp_w,
+                                                const float* __restrict__ inp_scale, int n_embd,
+                                                int n_expert, int k, float eps, int n_rows,
+                                                int32_t* __restrict__ ids,
+                                                float* __restrict__ weights) {
+    extern __shared__ float smem[];   // r[n_embd] then probs[n_expert] (logits, then probs)
+    __shared__ double warp_part[8];
+    __shared__ float warp_max[8];
+    __shared__ float scale_sh, max_sh, sum_sh;
+    float* r = smem;
+    float* probs = smem + n_embd;
+    const int tid = threadIdx.x;
+    const float inv_sqrt = 1.0f / sqrtf((float)n_embd);   // gemma4.cpp:318, f32 like the oracle :493
+    for (int row = blockIdx.x; row < n_rows; row += gridDim.x) {
+        const float* xr = x + (size_t)row * (size_t)n_embd;
+        // phase 1: the unweighted rms norm into shared
+        double acc = 0.0;
+        for (int i = tid; i < n_embd; i += 256) {
+            const float v = xr[i];
+            acc += (double)(v * v);
+        }
+        acc = wsum_d(acc);
+        if ((tid & 31) == 0) warp_part[tid >> 5] = acc;
+        __syncthreads();
+        if (tid == 0) {
+            double s = 0.0;
+            for (int i = 0; i < 8; ++i) s += warp_part[i];
+            const float mean = (float)(s / (double)n_embd);
+            scale_sh = 1.0f / sqrtf(mean + eps);
+        }
+        __syncthreads();
+        const float scale = scale_sh;
+        for (int i = tid; i < n_embd; i += 256) {
+            float v = xr[i] * scale;                    // the unweighted rms result (:496)
+            v = v * inv_sqrt;                           // gemma4.cpp:318, a separate step (:498)
+            if (inp_scale) v = v * inp_scale[i];        // gemma4.cpp:319, a separate step (:499)
+            r[i] = v;
+        }
+        // phase 2: the matvec - one thread per expert, f32 sequential (the section header)
+        for (int e = tid; e < n_expert; e += 256) {
+            const float* wr = inp_w + (size_t)e * (size_t)n_embd;
+            float a = 0.0f;
+            for (int i = 0; i < n_embd; ++i) a = __fadd_rn(a, __fmul_rn(wr[i], r[i]));
+            probs[e] = a;
+        }
+        __syncthreads();
+        // phase 3: softmax over ALL experts
+        float m = -INFINITY;
+        for (int i = tid; i < n_expert; i += 256) m = fmaxf(m, probs[i]);
+        m = wmax_f(m);
+        if ((tid & 31) == 0) warp_max[tid >> 5] = m;
+        __syncthreads();
+        if (tid == 0) {
+            float mm = warp_max[0];
+            for (int i = 1; i < 8; ++i) mm = fmaxf(mm, warp_max[i]);
+            max_sh = mm;
+        }
+        __syncthreads();
+        const float maxv = max_sh;
+        double l = 0.0;
+        for (int i = tid; i < n_expert; i += 256) {
+            probs[i] = expf(probs[i] - maxv);           // :90 (std::exp(float) -> expf)
+            l += (double)probs[i];                      // :91, the sum in double
+        }
+        l = wsum_d(l);
+        if ((tid & 31) == 0) warp_part[tid >> 5] = l;
+        __syncthreads();
+        if (tid == 0) {
+            double s = 0.0;
+            for (int i = 0; i < 8; ++i) s += warp_part[i];
+            sum_sh = (float)s;
+        }
+        __syncthreads();
+        const float inv = 1.0f / sum_sh;                // :93
+        for (int i = tid; i < n_expert; i += 256) probs[i] = probs[i] * inv;   // :94
+        __syncthreads();
+        // phase 4: top-k + renorm (thread 0; the section header)
+        if (tid == 0) {
+            const int kk = k < n_expert ? k : n_expert;   // softmax_top8 :129: k > n_expert clamps
+            for (int s = 0; s < kk; ++s) {
+                float best = -1.0f;
+                int be = -1;
+                for (int e = 0; e < n_expert; ++e) {
+                    const float p = probs[e];
+                    if (p > best) { best = p; be = e; }   // strict >: ties keep the smaller index
+                }
+                ids[(size_t)row * (size_t)k + s] = be;
+                weights[(size_t)row * (size_t)k + s] = best;
+                probs[be] = -1.0f;                        // taken
+            }
+            double sum = 0.0;
+            for (int s = 0; s < kk; ++s)
+                sum += (double)weights[(size_t)row * (size_t)k + s];   // :139-144, double
+            if (sum < 6.103515625e-5) sum = 6.103515625e-5;            // :146 (2^-14)
+            const float winv = 1.0f / (float)sum;                      // :147
+            for (int s = 0; s < kk; ++s) {
+                float* w = weights + (size_t)row * (size_t)k + s;
+                *w = *w * winv;                                        // :148
+            }
+        }
+        __syncthreads();
+    }
+}
+
+/// n_rows rows (prefill): x [n_rows][n_embd] token-major, ids / weights [n_rows][k].  Only kk =
+/// min(k, n_expert) entries per row are written (the oracle's clamp - the caller's arrays are
+/// [n_rows][k] wide either way).  k and eps are parameters (the spec's sketch omitted them; the
+/// k > n_expert edge and the geometry's rms_eps need them).
+inline void router_gemma4_multi(const float* x, const float* inp_w, const float* inp_scale,
+                                int n_embd, int n_expert, int k, float eps, int32_t* ids,
+                                float* weights, int n_rows, void* stream) {
+    if (!x || !inp_w || !ids || !weights || n_rows <= 0 || n_embd <= 0 || n_expert <= 0) return;
+    const int blocks = n_rows < 65535 ? n_rows : 65535;
+    const int smem_bytes = (n_embd + n_expert) * (int)sizeof(float);
+    k_router<<<(unsigned)blocks, 256, smem_bytes, (cudaStream_t)stream>>>(
+        x, inp_w, inp_scale, n_embd, n_expert, k, eps, n_rows, ids, weights);
+}
+
+/// One row (the decode token): x [n_embd], ids / weights [k].  The multi-row form above is the
+/// same kernel at n_rows = 1; both exist so the caller picks by shape (the spec's decode
+/// signature + its "multi-row variant for prefill if cheap").
+inline void router_gemma4(const float* x, const float* inp_w, const float* inp_scale, int n_embd,
+                          int n_expert, int k, float eps, int32_t* ids, float* weights,
+                          void* stream) {
+    router_gemma4_multi(x, inp_w, inp_scale, n_embd, n_expert, k, eps, ids, weights, 1, stream);
+}
+
+/// Fused-dequant block dot: the row is DEQUANTISED on the fly (dev_dequant_elem at element offset
+/// elem_off + i) against the shared h row; the f32 products (the oracle's gr[i] * h[i],
+/// host_reference.hpp:163) accumulate in DOUBLE, warp tree + the 8 warp partials (the
+/// k_attn_fwd block_dot pattern), cast to f32 - the oracle's g / u / acc are f32.  Every thread
+/// gets the value back; the two __syncthreads must be reached by ALL threads of the block.
+__device__ float block_dot_dequant(uint32_t type, const uint8_t* __restrict__ row, int64_t elem_off,
+                                   const float* __restrict__ hs, int n, int tid, double* warp_part,
+                                   float* s_sh) {
+    double acc = 0.0;
+    for (int i = tid; i < n; i += 256) {
+        const float v = dev_dequant_elem(type, row, elem_off + (int64_t)i);
+        acc += (double)(v * hs[i]);
+    }
+    acc = wsum_d(acc);
+    if ((tid & 31) == 0) warp_part[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        double s = 0.0;
+        for (int i = 0; i < 8; ++i) s += warp_part[i];
+        *s_sh = (float)s;
+    }
+    __syncthreads();
+    return *s_sh;
+}
+
+/// One block for the decode token, 256 threads: h2 [n_embd] into shared, then for each of the k
+/// selected experts IN ORDER (the oracle's sequential loop, host_reference.hpp:517-527): the n_ff
+/// act rows - act[r] = gelu_tanh(gate_r . h2) * (up_r . h2), the fused gate_up split (:161-164,
+/// llama-graph.cpp:2269's geglu) - then the down projection folded straight into out:
+/// out[o] += (oe[o] * sc) * w, the DOWN scale FIRST, then the router weight (:525-527), with the
+/// *_rn intrinsics so the two f32 muls and the f32 add keep the oracle's bits.  Sequential
+/// experts in ONE block keep the f32 accumulation order deterministic without atomics - decode
+/// correctness first (the section header); out is ZEROED here, then accumulated (overwrite, not
+/// merge).  ids[s] must be in [0, n_expert) (the router guarantees it); down_scales may be null
+/// (the oracle's empty-scale case, :525 -> sc = 1).
+__global__ void __launch_bounds__(256) k_expert_ffn_gelu(const float* __restrict__ h2,
+                                                         const uint8_t* __restrict__ gate_up,
+                                                         uint32_t gu_type,
+                                                         const uint8_t* __restrict__ down,
+                                                         uint32_t dn_type,
+                                                         const float* __restrict__ down_scales,
+                                                         const int32_t* __restrict__ ids,
+                                                         const float* __restrict__ weights,
+                                                         int n_embd, int n_ff, int k,
+                                                         float* __restrict__ out) {
+    extern __shared__ float smem[];   // h2[n_embd] then act[n_ff]
+    __shared__ double warp_part[8];
+    __shared__ float dot_sh;
+    float* hs = smem;
+    float* act = smem + n_embd;
+    const int tid = threadIdx.x;
+    const int64_t gu_slab = quant_blob_bytes(gu_type, (int64_t)2 * (int64_t)n_ff * (int64_t)n_embd);
+    const int64_t dn_slab = quant_blob_bytes(dn_type, (int64_t)n_embd * (int64_t)n_ff);
+    for (int i = tid; i < n_embd; i += 256) {
+        hs[i] = h2[i];
+        out[i] = 0.0f;
+    }
+    __syncthreads();
+    for (int s = 0; s < k; ++s) {
+        const int e = ids[s];
+        const uint8_t* gu = gate_up + (size_t)e * (size_t)gu_slab;
+        const uint8_t* dn = down + (size_t)e * (size_t)dn_slab;
+        const float sc = down_scales ? down_scales[e] : 1.0f;   // :525
+        const float w = weights[s];
+        for (int r = 0; r < n_ff; ++r) {
+            const float g = block_dot_dequant(gu_type, gu, (int64_t)r * (int64_t)n_embd, hs, n_embd,
+                                              tid, warp_part, &dot_sh);
+            const float u = block_dot_dequant(gu_type, gu,
+                                              (int64_t)(n_ff + r) * (int64_t)n_embd, hs, n_embd,
+                                              tid, warp_part, &dot_sh);
+            act[r] = gelu_tanh_dev(g) * u;                      // geglu = gelu(gate) * up (:164)
+        }
+        __syncthreads();
+        for (int o = tid; o < n_embd; o += 256) {
+            double acc = 0.0;
+            for (int r = 0; r < n_ff; ++r)
+                acc += (double)(dev_dequant_elem(dn_type, dn, (int64_t)o * (int64_t)n_ff + r) * act[r]);
+            const float oe = (float)acc;
+            out[o] = __fadd_rn(out[o], __fmul_rn(__fmul_rn(oe, sc), w));   // (oe * sc) * w, :527
+        }
+        __syncthreads();
+    }
+}
+
+/// The top-k weighted expert sum, decode (ONE token): out = sum_s (expert_ffn(h2, e_s) * sc_s) *
+/// w_s, the oracle's order (:517-527).  The blobs are the task-012 per-expert slabs (the section
+/// header's layout contract); gate_up / down are element-type-parametric (the section header's
+/// supported set).  n_expert is carried for the contract (ids in [0, n_expert)); the kernel reads
+/// only ids / weights.
+inline void expert_ffn_gelu(const float* h2, const void* gate_up, uint32_t gu_type, const void* down,
+                            uint32_t dn_type, const float* down_scales, const int32_t* ids,
+                            const float* weights, int n_embd, int n_ff, int n_expert, int k,
+                            float* out, void* stream) {
+    if (!h2 || !gate_up || !down || !ids || !weights || !out || n_embd <= 0 || n_ff <= 0 ||
+        n_expert <= 0)
+        return;
+    const int smem_bytes = (n_embd + n_ff) * (int)sizeof(float);
+    k_expert_ffn_gelu<<<1, 256, smem_bytes, (cudaStream_t)stream>>>(
+        h2, (const uint8_t*)gate_up, gu_type, (const uint8_t*)down, dn_type, down_scales, ids,
+        weights, n_embd, n_ff, k, out);
+}
+
+/// One block for the decode token: the shared-branch (dense) FFN - NO scales anywhere (the
+/// oracle's block_forward:404-451 has none: ffn_gate / ffn_up / ffn_down plain, act = gelu(gate)
+/// * up elementwise (:436-442), then down @ act (:443-450)).  Same structure as k_expert_ffn_gelu
+/// minus the expert loop; out is WRITTEN (not accumulated).  gate / up are [n_ff][n_embd]
+/// row-major (the GGUF ffn_gate / ffn_up [n_embd, n_ff] dim0-contiguous, layout.hpp:66-69), down
+/// [n_embd][n_ff] row-major (the GGUF ffn_down [n_ff, n_embd] dim0-contiguous, :70-73).
+__global__ void __launch_bounds__(256) k_dense_ffn_gelu(const float* __restrict__ h,
+                                                        const uint8_t* __restrict__ gate,
+                                                        uint32_t g_type, const uint8_t* __restrict__ up,
+                                                        uint32_t u_type,
+                                                        const uint8_t* __restrict__ down,
+                                                        uint32_t d_type, int n_embd, int n_ff,
+                                                        float* __restrict__ out) {
+    extern __shared__ float smem[];   // h[n_embd] then act[n_ff]
+    __shared__ double warp_part[8];
+    __shared__ float dot_sh;
+    float* hs = smem;
+    float* act = smem + n_embd;
+    const int tid = threadIdx.x;
+    for (int i = tid; i < n_embd; i += 256) hs[i] = h[i];
+    __syncthreads();
+    for (int r = 0; r < n_ff; ++r) {
+        const float g = block_dot_dequant(g_type, gate, (int64_t)r * (int64_t)n_embd, hs, n_embd,
+                                          tid, warp_part, &dot_sh);
+        const float u = block_dot_dequant(u_type, up, (int64_t)r * (int64_t)n_embd, hs, n_embd,
+                                          tid, warp_part, &dot_sh);
+        act[r] = gelu_tanh_dev(g) * u;
+    }
+    __syncthreads();
+    for (int o = tid; o < n_embd; o += 256) {
+        double acc = 0.0;
+        for (int r = 0; r < n_ff; ++r)
+            acc += (double)(dev_dequant_elem(d_type, down, (int64_t)o * (int64_t)n_ff + r) * act[r]);
+        out[o] = (float)acc;
+    }
+}
+
+/// The dense (shared-branch) FFN, decode (ONE token): out = down @ (gelu(gate @ h) * (up @ h)),
+/// no scales (the oracle's block_forward:404-451).  n_ff is parametric (2112 dense / 704 expert
+/// in this file); the element types are per-tensor parameters.
+inline void dense_ffn_gelu(const float* h, const void* gate, uint32_t g_type, const void* up,
+                           uint32_t u_type, const void* down, uint32_t d_type, int n_embd, int n_ff,
+                           float* out, void* stream) {
+    if (!h || !gate || !up || !down || !out || n_embd <= 0 || n_ff <= 0) return;
+    const int smem_bytes = (n_embd + n_ff) * (int)sizeof(float);
+    k_dense_ffn_gelu<<<1, 256, smem_bytes, (cudaStream_t)stream>>>(
+        h, (const uint8_t*)gate, g_type, (const uint8_t*)up, u_type, (const uint8_t*)down, d_type,
+        n_embd, n_ff, out);
 }
 
 }  // namespace gemma4k
