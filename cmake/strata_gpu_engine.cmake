@@ -671,6 +671,20 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(hip_router_fast PRIVATE strata_kernels strata_hip_runtime)
     add_test(NAME hip_router_fast COMMAND hip_router_fast)
     list(APPEND _strata_hip_tests hip_router_fast)
+    # Gemma 4's first kernel batch (task 007): the rms norms, the per-layer RoPE with freq factors and
+    # GELU tanh (src/gemma4/gemma4_kernels.cuh) against the task-006 host reference
+    # (include/strata/gemma4/host_reference.hpp) - fixed-seed random + hand vectors at the real shapes
+    # (n_embd 2816, head_dim 512/256, 256 rope factors).  GPU, synthetic, no model; exit 77 without a
+    # device.  The .cpp pulls in __global__ kernels through the header, so it compiles as HIP.
+    if(STRATA_BUILD_TESTS)
+      set_source_files_properties(tests/gemma4/kernels_test.cpp PROPERTIES LANGUAGE HIP)
+      add_executable(gemma4_kernels_test tests/gemma4/kernels_test.cpp)
+      target_include_directories(gemma4_kernels_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/gemma4)
+      target_link_libraries(gemma4_kernels_test PRIVATE strata_kernels strata_hip_runtime)
+      add_test(NAME gemma4_kernels_test COMMAND gemma4_kernels_test)
+      set_tests_properties(gemma4_kernels_test PROPERTIES SKIP_RETURN_CODE 77)
+      list(APPEND _strata_hip_tests gemma4_kernels_test)
+    endif()
     # S6: the RDNA4 matrix-core prompt attention (STRATA_HIP_WMMA) against the FP32 kernel and FP64; skips off gfx12
     # the prompt attention on a recorded selection (STRATA_QSA_DUMP), for A/B of kernel variants (STRATA_QSA_UNION=1)
     add_executable(hip_pa_bench tests/cuda/pa_bench.cpp)
