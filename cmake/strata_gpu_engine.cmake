@@ -549,6 +549,18 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_compile_definitions(strata PRIVATE STRATA_HAVE_QWEN35=1)
   endif()
 
+  # Gemma 4 26B-A4B's engine path (the same shape as Qwen3.6's above): a library that `strata` switches to for a
+  # gemma4 model (the family switch at the top of its main) and that strata-gemma4 wraps on its own.  Its kernels are
+  # plain (no cuBLAS entry points), so - unlike strata_qwen35 - this block is NOT inside the gfx906 guard above.
+  add_library(strata_gemma4 STATIC src/gemma4/gemma4_engine.cu)
+  target_include_directories(strata_gemma4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(strata_gemma4 PRIVATE strata_kernels strata_warnings ${_strata_gpu_runtime_target})
+  add_executable(strata-gemma4 src/gemma4/gemma4_main.cpp)
+  strata_utf8_manifest(strata-gemma4)
+  target_link_libraries(strata-gemma4 PRIVATE strata_gemma4 ${_strata_gpu_runtime_target})
+  target_link_libraries(strata PRIVATE strata_gemma4)
+  target_compile_definitions(strata PRIVATE STRATA_HAVE_GEMMA4=1)
+
   if(STRATA_ENABLE_HIP)
     enable_testing()
     set(_strata_hip_tests)
