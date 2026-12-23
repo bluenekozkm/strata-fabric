@@ -18,14 +18,19 @@
 // Memory: the GGUF is mmap'd (strata::GgufModel) and only its metadata and tensor directory are read at open -
 // the 16.8 GB model file is never materialised here.  The loader uploads the small tensors (every norm, the
 // router weight/scales, output_norm, rope_freqs) as f32 and every projection / the embedding as its GGUF
-// bytes (cudaMalloc + cudaMemcpy, task 004's pattern).  The experts are the exception: 128 fused gate_up
-// slabs + 128 down slabs per layer are ~14.4 GB - more than the VRAM - so they STAY HOST-MAPPED (the mmap)
-// and the driver streams the selected experts' slabs into a device scratch laid out at expert-id slab offsets
-// (k_expert_ffn_gelu indexes gate_up + e * slab, so the scratch mimics the file's per-expert layout) before
-// each layer's top-8 launch.  Slow but correct by construction; the resident-budget planner is a later task.
+// bytes (cudaMalloc + cudaMemcpy, task 004's pattern).  The experts are the exception (STEP-1a, qwen4's
+// management logic): 128 fused gate_up slabs + 128 down slabs per layer are ~14.4 GB - more than the VRAM -
+// so they live in the VRAM expert cache (strata::core::ExpertCache, the same class the Qwen4 path uses:
+// slot arena + residency table + per-layer admission + compulsory-miss fills), a RAM complement
+// (--resident-budget-gib) holds the experts no slot holds, and the file's own mmap streams the rest.  One
+// expert's blob is its GGUF bytes unchanged - [gate_up slab][down slab] - no repack.  The kernel takes one
+// device pointer per routed expert (expert_ffn_gelu_ptrs), so a cache hit reads its slot with no copy at
+// all.  --expert-cache 0 falls back to staging every routed expert (the pre-cache path's bytes).
 // Nothing is dequantised on the host anywhere: every quantised tensor is dequantised in the kernels
 // (gemma4k::dev_dequant_elem, bitwise against the host reference's strata::dequantize_*).
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/expert_cache.hpp"    // STEP-1a: the VRAM expert tier (qwen4's ExpertCache)
+#include "strata/core/expert_source.hpp"   // host_available_memory: the RAM guard for the complement
 #include "strata/gemma4/engine.hpp"
 #include "strata/gemma4/geometry.hpp"
 #include "strata/gemma4/layout.hpp"
@@ -197,6 +202,217 @@ struct Model {
     uint32_t token_embd_type = 0;
     std::vector<LayerWeights> layers;
     uint64_t uploaded = 0;               // device bytes uploaded at load (for the log line)
+};
+
+// --------------------------------------------------------------------------------------------
+// The expert tier (STEP-1a): qwen4's VRAM expert cache on this engine - the same mechanism as
+// src/program/generate.cpp's --expert-cache, on this model's shapes.  strata::core::ExpertCache is
+// the slot arena + residency table + per-layer admission (R4.2g) + compulsory-miss fills; a RAM
+// complement (--resident-budget-gib) holds whole the experts no slot holds, so a miss reads RAM
+// instead of the file; the GGUF's own mmap streams what neither holds.  One expert's blob is its
+// GGUF bytes unchanged - [gate_up slab][down slab] - NO repack.
+//
+// The kernel (gemma4k::expert_ffn_gelu_ptrs) gets one device pointer per routed expert: a hit's is
+// its VRAM slot (no copy at all), a miss's is a staging slot (one H2D, from the RAM complement
+// when it fits, else from the file).  The first fill of a run is read back and compared (the
+// cache's verify_slot - qwen4's startup check, once), so a residency table that is right about
+// indices and wrong about bytes cannot produce a plausible token.
+// --------------------------------------------------------------------------------------------
+struct ExpertTier {
+    bool on = false;                       // --expert-cache 0: the tier is off, every expert is staged
+    strata::core::ExpertCache cache;       // the VRAM slots + residency table (qwen4's class)
+    int64_t max_gu = 0, max_dn = 0;        // the widest gate_up / down slab across the layers (staging sizing);
+                                           // the down slab's quantisation differs by layer, so every layer's
+                                           // blob is its own [gate_up][down] and the cache is opened SIZED
+    int64_t quota = 0;                     // slots per layer (per-layer admission, R4.2g)
+    // The RAM complement: append-only host copies of the experts no slot holds, up to
+    // --resident-budget-gib (qwen4's resident mode), so a miss reads RAM instead of the file.
+    uint8_t* ram = nullptr;
+    int64_t ram_size = 0;
+    std::vector<int64_t> ram_at;           // [n_layers * n_expert] -> offset in ram, -1 when not there
+    int64_t ram_used = 0;
+    // Staging: k slots (one per routed expert) for the misses a saturated layer serves - and for
+    // every expert when the tier is off.
+    uint8_t* stage_gu = nullptr;
+    uint8_t* stage_dn = nullptr;
+    // The kernel's pointer tables (device): one blob address per routed expert, this layer's.
+    const uint8_t** gu_ptrs = nullptr;     // device, k entries
+    const uint8_t** dn_ptrs = nullptr;     // device, k entries
+    std::vector<const uint8_t*> h_gu, h_dn;   // the host side, k entries
+    // Counters for the end-of-run report.
+    int64_t hits = 0, admits = 0, staged = 0, ram_served = 0, file_served = 0;
+    bool verified = false;                 // the first fill has been read back
+
+    ~ExpertTier() {
+        if (gu_ptrs) (void) cudaFree((void*) gu_ptrs);
+        if (dn_ptrs) (void) cudaFree((void*) dn_ptrs);
+        if (stage_gu) (void) cudaFree(stage_gu);
+        if (stage_dn) (void) cudaFree(stage_dn);
+        if (ram) std::free(ram);
+        cache.close();
+    }
+
+    /// Open the tier: the slot arena (auto-sized from the free VRAM less --vram-reserve-mib, or
+    /// --expert-cache N slots), the staging slots, the pointer tables and the RAM complement.
+    /// want_slots < 0 = auto.  Returns false with err when the cache cannot be opened.
+    bool open(const Model& m, int64_t want_slots, double resident_gib, int64_t reserve_mib, std::string& err) {
+        const strata::gemma4::Gemma4Geometry& g = m.g;
+        on = want_slots != 0;
+        // Every layer's expert blob is its own [gate_up][down]: the fused gate_up slabs are uniform here,
+        // but the down slab's quantisation differs by layer (this GGUF mixes Q8_0 with a smaller type), so
+        // the slabs are NOT one size and the cache is opened SIZED (qwen4's open_sized: "blobs differ per
+        // layer").  max_gu / max_dn size the staging buffers (the widest slab of any layer).
+        std::vector<int64_t> blob_of((size_t) g.n_layers, 0);
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            blob_of[(size_t) l] = m.layers[(size_t) l].gu_slab + m.layers[(size_t) l].dn_slab;
+            max_gu = std::max(max_gu, m.layers[(size_t) l].gu_slab);
+            max_dn = std::max(max_dn, m.layers[(size_t) l].dn_slab);
+        }
+        // Staging (k slots, the widest slab) and the pointer tables - also with the tier off (the
+        // --expert-cache 0 path stages every routed expert).
+        const int64_t k = g.n_expert_used;
+        CK(cudaMalloc(&stage_gu, (size_t) k * (size_t) max_gu));
+        CK(cudaMalloc(&stage_dn, (size_t) k * (size_t) max_dn));
+        CK(cudaMalloc((void**) &gu_ptrs, (size_t) k * sizeof(const uint8_t*)));
+        CK(cudaMalloc((void**) &dn_ptrs, (size_t) k * sizeof(const uint8_t*)));
+        h_gu.resize((size_t) k);
+        h_dn.resize((size_t) k);
+        if (!on) return true;
+        // Slots per layer.  open_sized lays the layers' slots out back to back at their OWN sizes, so one
+        // "set" of per-layer slots costs the sum of the layers' strides; auto fits that in the free VRAM
+        // less the reserve (qwen4's --expert-cache auto shape).  An explicit --expert-cache N is that
+        // per-layer quota.
+        int64_t quota_slots = want_slots;
+        if (quota_slots < 0) {
+            int64_t per = 0;   // bytes one full set of per-layer slots costs
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                per += strata::core::ExpertCache::slot_stride(blob_of[(size_t) l]);
+            const uint64_t free_b = strata::core::device_free_bytes();
+            const int64_t avail = (int64_t) free_b - reserve_mib * (1ll << 20);
+            quota_slots = per > 0 ? avail / per : 0;
+            if (quota_slots <= 0) {
+                err = "no VRAM for the expert cache: " + std::to_string((int64_t) (free_b >> 20)) +
+                      " MiB free, " + std::to_string(reserve_mib) + " MiB reserved, one set of per-layer "
+                      "slots is " + std::to_string(per) + " B - lower --vram-reserve-mib or set --expert-cache 0";
+                return false;
+            }
+        }
+        quota_slots = std::min<int64_t>(quota_slots, g.n_expert);   // beyond one per expert no slot is used
+        // The slot table: layer l's quota_slots slots, each blob_of[l] bytes (open_sized pads each to a
+        // 256-byte stride).  Per-layer admission then gives each layer its own range of them (R4.2g).
+        std::vector<int64_t> slot_bytes;
+        slot_bytes.reserve((size_t) (g.n_layers * quota_slots));
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            for (int64_t s = 0; s < quota_slots; ++s) slot_bytes.push_back(blob_of[(size_t) l]);
+        if (!cache.open_sized(slot_bytes, g.n_layers, g.n_expert, err)) return false;
+        cache.set_per_layer_admission(true);   // qwen4 measured 2.97% hits global vs 54.4% per-layer
+        quota = quota_slots;
+        // The RAM complement, guarded by the host's RAM (expert_source.hpp's host_available_memory -
+        // qwen4's resident-mode guard): the complement takes what the host can give beside the OS
+        // and the engine's own host side.
+        uint64_t want = resident_gib > 0.0 ? (uint64_t) (resident_gib * 1073741824.0) : 0;
+        if (want > 0) {
+            strata::core::detail::HostMemory hm;
+            if (strata::core::detail::host_available_memory(hm)) {
+                const uint64_t headroom = 4ull << 30;
+                want = hm.available > headroom ? std::min(want, hm.available - headroom) : 0;
+            }
+            if (want > 0) {
+                ram = (uint8_t*) std::malloc((size_t) want);   // not zeroed: written before read
+                if (!ram) want = 0;
+                else ram_size = (int64_t) want;
+            }
+        }
+        ram_at.assign((size_t) (g.n_layers * g.n_expert), -1);
+        return true;
+    }
+
+    /// Resolve one routed expert (layer l, expert e) to the two device blob addresses this layer's
+    /// kernel launch reads; stage_i is the routed expert's staging slot (used when the layer's
+    /// quota is full, or always when the tier is off).  A HIT reads the VRAM slot with no copy; a
+    /// compulsory MISS is admitted into a free slot of its layer's quota and filled on the way
+    /// (queued on stream 0, ordered before the kernel), the first fill read back and compared (the
+    /// cache's own verify_slot).  The RAM complement (--resident-budget-gib) backs the experts a full
+    /// quota cannot admit, so those read RAM instead of the file.  Returns false with err when a fill
+    /// or the read-back failed.
+    bool resolve(int64_t l, int64_t e, int64_t stage_i, const LayerWeights& L, int64_t n_expert,
+                 const uint8_t** gu_out, const uint8_t** dn_out, std::string& err) {
+        // This layer's OWN slabs: the down slab's quantisation differs by layer, so the file offsets, the
+        // slot fill and the RAM complement all use L's sizes, never a uniform guess.
+        const int64_t gu_slab = L.gu_slab;
+        const int64_t dn_slab = L.dn_slab;
+        const int64_t bl = gu_slab + dn_slab;   // this expert's whole blob
+        const uint8_t* file_gu = L.gate_up_exps + (size_t) e * (size_t) gu_slab;
+        const uint8_t* file_dn = L.down_exps + (size_t) e * (size_t) dn_slab;
+        if (!on) {   // --expert-cache 0: stage every routed expert (the pre-cache path's bytes)
+            file_served++;
+            CK(cudaMemcpyAsync(stage_gu + (size_t) stage_i * (size_t) max_gu, file_gu,
+                               (size_t) gu_slab, cudaMemcpyHostToDevice, nullptr));
+            CK(cudaMemcpyAsync(stage_dn + (size_t) stage_i * (size_t) max_dn, file_dn,
+                               (size_t) dn_slab, cudaMemcpyHostToDevice, nullptr));
+            *gu_out = stage_gu + (size_t) stage_i * (size_t) max_gu;
+            *dn_out = stage_dn + (size_t) stage_i * (size_t) max_dn;
+            staged++;
+            return true;
+        }
+        // A HIT: the expert is already in a VRAM slot - the kernel reads it, NO copy at all.
+        int32_t slot = cache.slot_of(l, e);
+        if (slot >= 0) {
+            hits++;
+            *gu_out = cache.device_slot(slot);
+            *dn_out = *gu_out + gu_slab;
+            return true;
+        }
+        // A MISS.  Try the VRAM quota first: a free slot of this layer's is claimed and filled
+        // straight from the file (the compulsory miss - the bytes must come from somewhere; one NVMe
+        // read per distinct expert, then it is a hit for the rest of the run).
+        slot = cache.admit(l, e);
+        if (slot >= 0) {
+            strata::core::BlobPart parts[2] = {{file_gu, (uint64_t) gu_slab, 0},
+                                               {file_dn, (uint64_t) dn_slab, (uint64_t) gu_slab}};
+            if (!cache.fill_slot_queued_parts(slot, parts, 2, err)) return false;
+            if (!verified) {   // qwen4's startup check, once: the slot holds the file's bytes
+                verified = true;
+                if (!cache.verify_slot(slot, file_gu, err, gu_slab)) return false;
+            }
+            admits++;
+            file_served++;
+            *gu_out = cache.device_slot(slot);
+            *dn_out = *gu_out + gu_slab;
+            return true;
+        }
+        // This layer's quota is full: the expert cannot live in VRAM.  qwen4's resident complement -
+        // keep it in RAM (if there is room) so the REST of the run reads RAM, not NVMe - then stage it
+        // for this launch (one H2D), from the complement when it holds it, else from the file.
+        const size_t at = (size_t) (l * n_expert + e);
+        const uint8_t* src_gu = file_gu;
+        const uint8_t* src_dn = file_dn;
+        bool from_ram = false;
+        if (ram) {
+            if (ram_at[at] >= 0) {
+                src_gu = ram + (size_t) ram_at[at];
+                src_dn = src_gu + gu_slab;
+                from_ram = true;
+            } else if (ram_used + bl <= ram_size) {
+                std::memcpy(ram + (size_t) ram_used, file_gu, (size_t) bl);   // file -> RAM, once
+                ram_at[at] = ram_used;
+                ram_used += bl;
+                src_gu = ram + (size_t) ram_at[at];
+                src_dn = src_gu + gu_slab;
+                from_ram = true;
+            }
+        }
+        if (from_ram) ram_served++;
+        else file_served++;
+        CK(cudaMemcpyAsync(stage_gu + (size_t) stage_i * (size_t) max_gu, src_gu,
+                           (size_t) gu_slab, cudaMemcpyHostToDevice, nullptr));
+        CK(cudaMemcpyAsync(stage_dn + (size_t) stage_i * (size_t) max_dn, src_dn,
+                           (size_t) dn_slab, cudaMemcpyHostToDevice, nullptr));
+        *gu_out = stage_gu + (size_t) stage_i * (size_t) max_gu;
+        *dn_out = stage_dn + (size_t) stage_i * (size_t) max_dn;
+        staged++;
+        return true;
+    }
 };
 
 bool load(const std::string& path, Model& m, std::string& err) {
@@ -559,10 +775,10 @@ inline void argmax(const float* x, int n, int* out, void* stream) {
 // --------------------------------------------------------------------------------------------
 // The session: one forward's device state.  The activations are a handful of [n_embd] buffers; the KV
 // cache is a plain per-layer in-memory vector (task 013 gives it a structure - here it simply grows with
-// the positions run, and the attention kernel's window handles the SWA layers over it).  The expert
-// scratch mimics the GGUF's per-expert slab layout at expert-id offsets so the UNMODIFIED
-// gemma4k::expert_ffn_gelu (which indexes gate_up + e * slab) can read streamed slabs: one launch per
-// layer covers the top-8 in the oracle's sequential order (host_reference.hpp:517-527).
+// the positions run, and the attention kernel's window handles the SWA layers over it).  The MoE
+// branch's expert bytes live in the ExpertTier (STEP-1a): the kernel reads them through per-expert
+// device pointers, one launch per layer covers the top-8 in the oracle's sequential order
+// (host_reference.hpp:517-527).
 // --------------------------------------------------------------------------------------------
 struct Session {
     float *x = nullptr, *hn = nullptr, *head_in = nullptr, *q = nullptr, *k = nullptr, *v = nullptr;
@@ -573,15 +789,15 @@ struct Session {
     int32_t* pos = nullptr;      // [1] the absolute position of the token being run
     int32_t* top1 = nullptr;     // [1] the argmax of the last head_logits()
     float* dump_buf = nullptr;   // [n_layers][n_embd] the per-position layer dump (--dump-layers only)
-    uint8_t* gu_scratch = nullptr;
-    uint8_t* dn_scratch = nullptr;
+    ExpertTier tier;             // the VRAM expert tier (STEP-1a): slots + RAM complement + staging
+    std::vector<int32_t> ids_h;  // the router's top-k ids, host side (the tier resolves them)
     std::vector<float*> k_cache, v_cache;   // per layer [total_pos][n_head_kv * head_dim]
 
     ~Session() {
         void** all[] = {(void**) &x, (void**) &hn, (void**) &head_in, (void**) &q, (void**) &k, (void**) &v,
                         (void**) &attn_buf, (void**) &wo, (void**) &h1, (void**) &mlp, (void**) &moe_out,
                         (void**) &moe_in, (void**) &logits, (void**) &ids, (void**) &wts, (void**) &pos,
-                        (void**) &top1, (void**) &dump_buf, (void**) &gu_scratch, (void**) &dn_scratch};
+                        (void**) &top1, (void**) &dump_buf};
         // (void): a destructor cannot report a failed free (the house CK would exit(1) mid-unload)
         for (void** p : all)
             if (*p) (void) cudaFree(*p);
@@ -594,12 +810,10 @@ struct Session {
     bool alloc(const Model& m, int64_t total_pos, bool want_dump_layers) {
         const strata::gemma4::Gemma4Geometry& g = m.g;
         const int64_t ne = g.n_embd;
-        int64_t max_q = 0, max_kv = 0, gu_max = 0, dn_max = 0;
+        int64_t max_q = 0, max_kv = 0;
         for (int64_t l = 0; l < g.n_layers; ++l) {
             max_q = std::max(max_q, g.n_head * g.head_dim[(size_t) l]);
             max_kv = std::max(max_kv, g.n_head_kv[(size_t) l] * g.head_dim[(size_t) l]);
-            gu_max = std::max(gu_max, g.n_expert * m.layers[(size_t) l].gu_slab);
-            dn_max = std::max(dn_max, g.n_expert * m.layers[(size_t) l].dn_slab);
         }
         auto fbuf = [&](float*& p, int64_t n) { CK(cudaMalloc(&p, (size_t) n * 4)); };
         fbuf(x, ne); fbuf(hn, ne); fbuf(head_in, ne); fbuf(q, max_q); fbuf(k, max_kv); fbuf(v, max_kv);
@@ -610,8 +824,7 @@ struct Session {
         CK(cudaMalloc(&pos, sizeof(int32_t)));
         CK(cudaMalloc(&top1, sizeof(int32_t)));
         if (want_dump_layers) fbuf(dump_buf, g.n_layers * ne);
-        CK(cudaMalloc(&gu_scratch, (size_t) gu_max));
-        CK(cudaMalloc(&dn_scratch, (size_t) dn_max));
+        ids_h.resize((size_t) g.n_expert_used);
         k_cache.resize((size_t) g.n_layers);
         v_cache.resize((size_t) g.n_layers);
         for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -687,22 +900,33 @@ void block_forward(const Model& m, Session& s, int64_t l, int pos) {
         // its input * 1/sqrt(n_embd) * ffn_gate_inp.scale (:317-320)
         gemma4k::router_gemma4(s.x, L.router_inp, L.router_scale, ne, (int) g.n_expert, (int) g.n_expert_used, eps,
                                s.ids, s.wts, nullptr);
-        // the expert ids come to the host: the slab copies below address the file by expert id
-        std::vector<int32_t> ids_h((size_t) g.n_expert_used);
-        CK(cudaMemcpy(ids_h.data(), s.ids, (size_t) g.n_expert_used * sizeof(int32_t), cudaMemcpyDeviceToHost));
-        // stream the selected experts' slabs into the id-offset scratch, then ONE top-8 launch: the
-        // kernel zeroes out and accumulates (oe * down_scale) * weight per expert IN ORDER
-        // (host_reference.hpp:517-527) - the oracle's own order, no extra rounding anywhere
+        // the expert ids come to the host: the tier resolves each routed expert to the two device blob
+        // addresses this launch reads - a VRAM slot on a cache hit (NO copy at all), a staging slot on a
+        // miss (one H2D, from the RAM complement when it fits, else the file's mmap).  The fills are
+        // queued on the default stream, ordered before this layer's kernel; the kernel then runs the
+        // oracle's sequential top-8 in routing order (host_reference.hpp:517-527), no extra rounding.
+        s.ids_h.resize((size_t) g.n_expert_used);
+        CK(cudaMemcpy(s.ids_h.data(), s.ids, (size_t) g.n_expert_used * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        std::string terr;
         for (int64_t i = 0; i < g.n_expert_used; ++i) {
-            const int64_t e = ids_h[(size_t) i];
-            CK(cudaMemcpyAsync(s.gu_scratch + (size_t) e * L.gu_slab, L.gate_up_exps + (size_t) e * L.gu_slab,
-                               (size_t) L.gu_slab, cudaMemcpyHostToDevice));
-            CK(cudaMemcpyAsync(s.dn_scratch + (size_t) e * L.dn_slab, L.down_exps + (size_t) e * L.dn_slab,
-                               (size_t) L.dn_slab, cudaMemcpyHostToDevice));
+            const uint8_t *gu = nullptr, *dn = nullptr;
+            if (!s.tier.resolve(l, s.ids_h[(size_t) i], i, L, g.n_expert, &gu, &dn, terr)) {
+                std::fprintf(stderr, "strata-gemma4: expert tier resolve(layer %lld, expert %lld) failed: %s\n",
+                             (long long) l, (long long) s.ids_h[(size_t) i], terr.c_str());
+                std::exit(1);
+            }
+            s.tier.h_gu[(size_t) i] = gu;
+            s.tier.h_dn[(size_t) i] = dn;
         }
-        gemma4k::expert_ffn_gelu(s.moe_in, s.gu_scratch, L.gate_up_exps_type, s.dn_scratch, L.down_exps_type,
-                                 L.down_exps_scale, s.ids, s.wts, ne, (int) g.n_ff_exp, (int) g.n_expert,
-                                 (int) g.n_expert_used, s.moe_out, nullptr);
+        // the pointer tables to the device (a synchronous copy: it orders after this layer's fills and
+        // lands the addresses where the kernel reads them), then ONE top-8 launch
+        CK(cudaMemcpy(s.tier.gu_ptrs, s.tier.h_gu.data(), (size_t) g.n_expert_used * sizeof(const uint8_t*),
+                      cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(s.tier.dn_ptrs, s.tier.h_dn.data(), (size_t) g.n_expert_used * sizeof(const uint8_t*),
+                      cudaMemcpyHostToDevice));
+        gemma4k::expert_ffn_gelu_ptrs(s.moe_in, s.tier.gu_ptrs, L.gate_up_exps_type, s.tier.dn_ptrs,
+                                      L.down_exps_type, L.down_exps_scale, s.ids, s.wts, ne,
+                                      (int) g.n_ff_exp, (int) g.n_expert_used, s.moe_out, nullptr);
         // post_ffw_norm_2 on the expert sum, then mlp + moe (:531-537)
         gemma4k::rms_norm_f32(s.moe_out, s.moe_out, L.post_ffw_norm_2, 1, ne, eps, nullptr);
         vec_add(s.mlp, s.moe_out, ne, nullptr);
@@ -718,6 +942,11 @@ int strata::gemma4::run(int argc, char** argv) {
     std::string model, tokens, force, dump_full, dump_layers;
     int ctx = 32768, n_gen = 64;
     bool serve_mode = false;
+    // STEP-1a: the VRAM expert tier (qwen4's management logic).  Names and defaults match the
+    // qwen4.json config the family switch passes on, so one config drives both engines.
+    int64_t expert_cache_slots = -1;   // --expert-cache: auto (-1), 0 (off), or N slots
+    double resident_gib = 6.0;         // --resident-budget-gib (qwen4.json's default)
+    int64_t vram_reserve_mib = 3072;   // --vram-reserve-mib (qwen4.json's default)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -736,6 +965,15 @@ int strata::gemma4::run(int argc, char** argv) {
         else if (a == "--serve") serve_mode = true;
         else if (a == "--vision") {}   // pictures: the encoder comes with it; accepted, unused until then
         else if (a == "--sfarbic") (void) next();   // the whole model in one file: accepted, unused until then
+        // STEP-1a: the expert tier's knobs (qwen4's names).  --mmap-experts is the GGUF's own mapping
+        // (always on here), accepted so a qwen4-style config passes through untouched.
+        else if (a == "--expert-cache") {
+            const std::string v = next();
+            expert_cache_slots = (v == "auto") ? -1 : (int64_t) std::atoll(v.c_str());
+        }
+        else if (a == "--resident-budget-gib") resident_gib = std::atof(next().c_str());
+        else if (a == "--vram-reserve-mib") vram_reserve_mib = (int64_t) std::atoll(next().c_str());
+        else if (a == "--mmap-experts") {}
         else if (a == "--mtp" || a == "--spec") {
             (void) next();
             std::fprintf(stderr,
@@ -800,6 +1038,17 @@ int strata::gemma4::run(int argc, char** argv) {
         std::fprintf(stderr, "strata-gemma4: session allocation failed\n");
         return 1;
     }
+    // STEP-1a: the VRAM expert tier.  --expert-cache 0 disables it (every routed expert is staged,
+    // the pre-cache path's bytes); auto sizes the slot arena from the free VRAM less the reserve.
+    if (!sess.tier.open(m, expert_cache_slots, resident_gib, vram_reserve_mib, err)) {
+        std::fprintf(stderr, "strata-gemma4: %s\n", err.c_str());
+        return 1;
+    }
+    if (sess.tier.on)
+        std::fprintf(stderr,
+                     "strata-gemma4: expert tier: %lld VRAM slots (%.2f GiB, %lld/layer) + %.1f GiB RAM complement\n",
+                     (long long) sess.tier.cache.slots(), sess.tier.cache.gib(), (long long) sess.tier.quota,
+                     (double) sess.tier.ram_size / 1073741824.0);
     const strata::gemma4::Gemma4Geometry& g = m.g;
     const float emb_scale = std::sqrt((float) g.n_embd);   // gemma4.cpp:164
     std::vector<int32_t> gen;
@@ -868,5 +1117,13 @@ int strata::gemma4::run(int argc, char** argv) {
                  "strata-gemma4: prompt %zu tokens in %.1f ms (%.1f tok/s), %zu generated in %.1f ms (%.1f tok/s)\n",
                  (size_t) P, pp_ms, pp_ms > 0 ? (double) P / (pp_ms / 1000.0) : 0.0, gen.size(), gen_ms,
                  gen_ms > 0 ? (double) gen.size() / (gen_ms / 1000.0) : 0.0);
+    if (sess.tier.on)
+        std::fprintf(stderr,
+                     "strata-gemma4: expert tier: %lld resident of %lld slots, hits %lld, admits %lld, staged %lld "
+                     "(ram %lld, file %lld), RAM complement %lld/%lld MiB\n",
+                     (long long) sess.tier.cache.resident(), (long long) sess.tier.cache.slots(),
+                     (long long) sess.tier.hits, (long long) sess.tier.admits, (long long) sess.tier.staged,
+                     (long long) sess.tier.ram_served, (long long) sess.tier.file_served,
+                     (long long) (sess.tier.ram_used >> 20), (long long) (sess.tier.ram_size >> 20));
     return 0;
 }

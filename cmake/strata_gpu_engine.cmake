@@ -554,7 +554,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # plain (no cuBLAS entry points), so - unlike strata_qwen35 - this block is NOT inside the gfx906 guard above.
   add_library(strata_gemma4 STATIC src/gemma4/gemma4_engine.cu)
   target_include_directories(strata_gemma4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(strata_gemma4 PRIVATE strata_kernels strata_warnings ${_strata_gpu_runtime_target})
+  # STEP-1a: the VRAM expert tier reuses qwen4's management machinery - strata::core::ExpertCache
+  # (slot arena + residency + per-layer admission) and expert_source.hpp's host_available_memory live in
+  # strata_engine, so this engine links it.  strata_engine does not depend on gemma4 (one-way), and the
+  # main `strata` binary already links strata_engine itself, so this adds no duplicate symbols.
+  target_link_libraries(strata_gemma4 PRIVATE strata_engine strata_kernels strata_warnings ${_strata_gpu_runtime_target})
   add_executable(strata-gemma4 src/gemma4/gemma4_main.cpp)
   strata_utf8_manifest(strata-gemma4)
   target_link_libraries(strata-gemma4 PRIVATE strata_gemma4 ${_strata_gpu_runtime_target})

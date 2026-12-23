@@ -757,16 +757,37 @@ __device__ float block_dot_dequant(uint32_t type, const uint8_t* __restrict__ ro
     return *s_sh;
 }
 
-/// One block for the decode token, 256 threads: h2 [n_embd] into shared, then for each of the k
-/// selected experts IN ORDER (the oracle's sequential loop, host_reference.hpp:517-527): the n_ff
-/// act rows - act[r] = gelu_tanh(gate_r . h2) * (up_r . h2), the fused gate_up split (:161-164,
-/// llama-graph.cpp:2269's geglu) - then the down projection folded straight into out:
-/// out[o] += (oe[o] * sc) * w, the DOWN scale FIRST, then the router weight (:525-527), with the
-/// *_rn intrinsics so the two f32 muls and the f32 add keep the oracle's bits.  Sequential
-/// experts in ONE block keep the f32 accumulation order deterministic without atomics - decode
-/// correctness first (the section header); out is ZEROED here, then accumulated (overwrite, not
-/// merge).  ids[s] must be in [0, n_expert) (the router guarantees it); down_scales may be null
-/// (the oracle's empty-scale case, :525 -> sc = 1).
+/// The per-expert body of expert_ffn, shared by BOTH kernels below so the arithmetic cannot drift
+/// between them: the n_ff act rows (act[r] = gelu(gate_r . h2) * (up_r . h2), the fused gate_up
+/// split, :161-164), then the down projection folded straight into out as (oe * sc) * w (the DOWN
+/// scale FIRST, then the router weight, :525-527) with the *_rn intrinsics so the two f32 muls and
+/// the f32 add keep the oracle's bits.  out is ZEROED by the caller before the first expert and
+/// accumulated after (overwrite, not merge); the sequential experts keep the f32 accumulation order
+/// deterministic without atomics.
+__device__ __forceinline__ void expert_ffn_one(const uint8_t* __restrict__ gu, uint32_t gu_type,
+                                               const uint8_t* __restrict__ dn, uint32_t dn_type,
+                                               float sc, float w, float* hs, float* act, int n_embd,
+                                               int n_ff, float* __restrict__ out, int tid,
+                                               double* warp_part, float* dot_sh) {
+    for (int r = 0; r < n_ff; ++r) {
+        const float g = block_dot_dequant(gu_type, gu, (int64_t)r * (int64_t)n_embd, hs, n_embd,
+                                          tid, warp_part, dot_sh);
+        const float u = block_dot_dequant(gu_type, gu,
+                                          (int64_t)(n_ff + r) * (int64_t)n_embd, hs, n_embd,
+                                          tid, warp_part, dot_sh);
+        act[r] = gelu_tanh_dev(g) * u;                          // geglu = gelu(gate) * up (:164)
+    }
+    __syncthreads();
+    for (int o = tid; o < n_embd; o += 256) {
+        double acc = 0.0;
+        for (int r = 0; r < n_ff; ++r)
+            acc += (double)(dev_dequant_elem(dn_type, dn, (int64_t)o * (int64_t)n_ff + r) * act[r]);
+        const float oe = (float)acc;
+        out[o] = __fadd_rn(out[o], __fmul_rn(__fmul_rn(oe, sc), w));   // (oe * sc) * w, :527
+    }
+    __syncthreads();
+}
+
 __global__ void __launch_bounds__(256) k_expert_ffn_gelu(const float* __restrict__ h2,
                                                          const uint8_t* __restrict__ gate_up,
                                                          uint32_t gu_type,
@@ -795,24 +816,43 @@ __global__ void __launch_bounds__(256) k_expert_ffn_gelu(const float* __restrict
         const uint8_t* gu = gate_up + (size_t)e * (size_t)gu_slab;
         const uint8_t* dn = down + (size_t)e * (size_t)dn_slab;
         const float sc = down_scales ? down_scales[e] : 1.0f;   // :525
-        const float w = weights[s];
-        for (int r = 0; r < n_ff; ++r) {
-            const float g = block_dot_dequant(gu_type, gu, (int64_t)r * (int64_t)n_embd, hs, n_embd,
-                                              tid, warp_part, &dot_sh);
-            const float u = block_dot_dequant(gu_type, gu,
-                                              (int64_t)(n_ff + r) * (int64_t)n_embd, hs, n_embd,
-                                              tid, warp_part, &dot_sh);
-            act[r] = gelu_tanh_dev(g) * u;                      // geglu = gelu(gate) * up (:164)
-        }
-        __syncthreads();
-        for (int o = tid; o < n_embd; o += 256) {
-            double acc = 0.0;
-            for (int r = 0; r < n_ff; ++r)
-                acc += (double)(dev_dequant_elem(dn_type, dn, (int64_t)o * (int64_t)n_ff + r) * act[r]);
-            const float oe = (float)acc;
-            out[o] = __fadd_rn(out[o], __fmul_rn(__fmul_rn(oe, sc), w));   // (oe * sc) * w, :527
-        }
-        __syncthreads();
+        expert_ffn_one(gu, gu_type, dn, dn_type, sc, weights[s], hs, act, n_embd, n_ff, out, tid,
+                       warp_part, &dot_sh);
+    }
+}
+
+/// The engine's expert-tier kernel (STEP-1a): the SAME arithmetic as k_expert_ffn_gelu - one block,
+/// the k routed experts in routing order, expert_ffn_one per expert - but each expert's two blobs
+/// come from a per-expert DEVICE POINTER (gu_ptrs[s] / dn_ptrs[s]) instead of id * slab offsets.
+/// The tier (src/gemma4/gemma4_engine.cu's ExpertTier) hands the kernel its VRAM slot (a cache
+/// hit: no copy at all), or a staging buffer (a miss: one H2D), so the id-indexed scratch layout is
+/// gone and the same launch covers hits and misses.  ids stays for the down_scales lookup.
+__global__ void __launch_bounds__(256) k_expert_ffn_gelu_ptrs(const float* __restrict__ h2,
+                                                              const uint8_t* const* __restrict__ gu_ptrs,
+                                                              uint32_t gu_type,
+                                                              const uint8_t* const* __restrict__ dn_ptrs,
+                                                              uint32_t dn_type,
+                                                              const float* __restrict__ down_scales,
+                                                              const int32_t* __restrict__ ids,
+                                                              const float* __restrict__ weights,
+                                                              int n_embd, int n_ff, int k,
+                                                              float* __restrict__ out) {
+    extern __shared__ float smem[];   // h2[n_embd] then act[n_ff]
+    __shared__ double warp_part[8];
+    __shared__ float dot_sh;
+    float* hs = smem;
+    float* act = smem + n_embd;
+    const int tid = threadIdx.x;
+    for (int i = tid; i < n_embd; i += 256) {
+        hs[i] = h2[i];
+        out[i] = 0.0f;
+    }
+    __syncthreads();
+    for (int s = 0; s < k; ++s) {
+        const int e = ids[s];
+        const float sc = down_scales ? down_scales[e] : 1.0f;   // :525
+        expert_ffn_one(gu_ptrs[s], gu_type, dn_ptrs[s], dn_type, sc, weights[s], hs, act, n_embd,
+                       n_ff, out, tid, warp_part, &dot_sh);
     }
 }
 
@@ -832,6 +872,21 @@ inline void expert_ffn_gelu(const float* h2, const void* gate_up, uint32_t gu_ty
     k_expert_ffn_gelu<<<1, 256, smem_bytes, (cudaStream_t)stream>>>(
         h2, (const uint8_t*)gate_up, gu_type, (const uint8_t*)down, dn_type, down_scales, ids,
         weights, n_embd, n_ff, k, out);
+}
+
+/// The expert-tier launch (k_expert_ffn_gelu_ptrs): gu_ptrs / dn_ptrs are DEVICE arrays of k blob
+/// pointers (one per routed expert, in routing order); everything else is expert_ffn_gelu's.
+inline void expert_ffn_gelu_ptrs(const float* h2, const uint8_t* const* gu_ptrs, uint32_t gu_type,
+                                 const uint8_t* const* dn_ptrs, uint32_t dn_type,
+                                 const float* down_scales, const int32_t* ids,
+                                 const float* weights, int n_embd, int n_ff, int k, float* out,
+                                 void* stream) {
+    if (!h2 || !gu_ptrs || !dn_ptrs || !ids || !weights || !out || n_embd <= 0 || n_ff <= 0 ||
+        k <= 0)
+        return;
+    const int smem_bytes = (n_embd + n_ff) * (int)sizeof(float);
+    k_expert_ffn_gelu_ptrs<<<1, 256, smem_bytes, (cudaStream_t)stream>>>(
+        h2, gu_ptrs, gu_type, dn_ptrs, dn_type, down_scales, ids, weights, n_embd, n_ff, k, out);
 }
 
 /// One block for the decode token: the shared-branch (dense) FFN - NO scales anywhere (the
