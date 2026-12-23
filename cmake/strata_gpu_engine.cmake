@@ -755,6 +755,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       add_test(NAME gemma4_batch_test COMMAND gemma4_batch_test)
       set_tests_properties(gemma4_batch_test PROPERTIES SKIP_RETURN_CODE 77)
       list(APPEND _strata_hip_tests gemma4_batch_test)
+      # step 3: the tensor-core attention (warp-per-row, online softmax) against the pair path's
+      # attn_fwd_f32 - bounded deviation (the reassociation is the documented deviation), the
+      # production shapes (16:2 / 16:8 GQA, 512 / 256 head_dim, window 1024), ring and linear.
+      set_source_files_properties(tests/gemma4/attn_tc_test.cpp PROPERTIES LANGUAGE HIP)
+      add_executable(gemma4_attn_tc_test tests/gemma4/attn_tc_test.cpp)
+      target_include_directories(gemma4_attn_tc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/gemma4)
+      target_link_libraries(gemma4_attn_tc_test PRIVATE strata_kernels strata_hip_runtime)
+      add_test(NAME gemma4_attn_tc_test COMMAND gemma4_attn_tc_test)
+      set_tests_properties(gemma4_attn_tc_test PROPERTIES SKIP_RETURN_CODE 77)
+      list(APPEND _strata_hip_tests gemma4_attn_tc_test)
     endif()
     # S6: the RDNA4 matrix-core prompt attention (STRATA_HIP_WMMA) against the FP32 kernel and FP64; skips off gfx12
     # the prompt attention on a recorded selection (STRATA_QSA_DUMP), for A/B of kernel variants (STRATA_QSA_UNION=1)

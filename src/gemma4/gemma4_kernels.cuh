@@ -479,6 +479,97 @@ inline void attn_fwd_f32(const float* q, const float* k, const float* v, float* 
 }
 
 // --------------------------------------------------------------------------------------------
+// Step 3 (prefill rebuild): the tensor-core path's attention - WARP-PER-ROW, online softmax.
+// The pair path's k_attn_fwd spends two __syncthreads and a DOUBLE tree per score; at prefill's
+// scale (2048 tokens x 16 heads x up to 2048 positions) the barriers dominate the phase.  This
+// kernel keeps the pair path's MATH CONTRACT (the same q/k/v/out layout, the same per-row lo/hi,
+// the same window/ring semantics, the same zero rows) but:
+//   * one WARP per output row (row r = t*n_head + h): the score is the warp's 32-lane partial
+//     dot of qr[d]*kr[d] (f32 products, the oracle's f32 dots) + a 5-step xor tree - no barrier,
+//   * the softmax is ONLINE (flash form): m/l rescale as scores stream, so no score storage and
+//     no second pass over the range - the reassociation is the documented deviation (the same
+//     class as steps 1-2's FP16 rounding; the pair path stays the default and bit-identical),
+//   * K/V rows stream from global per position: consecutive rows of a block are the same token's
+//     heads, which share each kv head's slice (the full layers are 8:1 GQA, kv_heads 2) - the L2
+//     serves the group from one read.
+// q/k/v stay FP32 here (the cache is FP32; converting would add rounding for no phase win - the
+// phase is barrier-bound, not bandwidth-bound).  Off unless STRATA_GEMMA4_TC=1.
+// --------------------------------------------------------------------------------------------
+
+/// Warp-per-row forward attention.  Same layout contract as k_attn_fwd's header above.
+__global__ void __launch_bounds__(256) k_attn_fwd_tc(const float* __restrict__ q,
+                                                     const float* __restrict__ k,
+                                                     const float* __restrict__ v,
+                                                     float* __restrict__ out,
+                                                     const int32_t* __restrict__ pos, int n_q,
+                                                     int n_kv, int n_head, int n_head_kv,
+                                                     int head_dim, int window, int kv_start,
+                                                     int ring) {
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (row >= n_q) return;
+    const int lane = threadIdx.x & 31;
+    const int t = row / n_head;
+    const int h = row - t * n_head;
+    const int kvh = h / (n_head / n_head_kv);          // DIVISION mapping (the section header)
+    const int p = pos[t];
+    const int lo = window > 0 ? max(kv_start, p - window + 1) : kv_start;
+    const int hi = min(p, kv_start + n_kv - 1);
+    if (hi < lo) {                                      // the position is outside the cache: zeros
+        for (int d = lane; d < head_dim; d += 32) out[(size_t) row * head_dim + d] = 0.0f;
+        return;
+    }
+    // this lane's q slice: d = lane + 32*i, i < head_dim/32 (head_dim is 256 or 512 here)
+    float qr[16];
+    const int nq = head_dim >> 5;
+#pragma unroll
+    for (int i = 0; i < 16; ++i)
+        qr[i] = (i < nq) ? q[(size_t) row * head_dim + lane + (i << 5)] : 0.0f;
+    float acc[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+    float m = -INFINITY, l = 0.0f;
+    for (int j = lo; j <= hi; ++j) {
+        const size_t phys = (ring > 0) ? (size_t) ((kv_start + j) % ring) : (size_t) j;
+        const float* kr = k + (phys * n_head_kv + kvh) * (size_t) head_dim;
+        const float* vr = v + (phys * n_head_kv + kvh) * (size_t) head_dim;
+        float s = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i)
+            if (i < nq) s += qr[i] * kr[lane + (i << 5)];
+        s = wsum_f(s);                                  // the score, f32 products, no barrier
+        const float mn = fmaxf(m, s);                   // online softmax (flash form)
+        const float sc = (m == -INFINITY) ? 0.0f : expf(m - mn);
+        const float pj = expf(s - mn);
+        l = l * sc + pj;
+#pragma unroll
+        for (int i = 0; i < 16; ++i)
+            if (i < nq) acc[i] = acc[i] * sc + pj * vr[lane + (i << 5)];
+        m = mn;
+    }
+    const float inv = 1.0f / l;
+    for (int i = 0; i < nq; ++i)
+        out[(size_t) row * head_dim + lane + (i << 5)] = acc[i] * inv;
+}
+
+/// One launch of k_attn_fwd_tc - the layout contract is k_attn_fwd's (same arguments minus
+/// score_cap).  8 rows (warps) per block; degenerate shapes write nothing, as there.  A head_dim
+/// past the register tile (512) falls back to the pair path's kernel - the TC path's shapes are
+/// 512 (full) and 256 (SWA).
+inline void attn_fwd_tc(const float* q, const float* k, const float* v, float* out,
+                        const int32_t* pos, int n_q, int n_kv, int n_head, int n_head_kv,
+                        int head_dim, int window, int kv_start, int ring, void* stream) {
+    if (n_q <= 0 || n_head <= 0 || n_head_kv <= 0 || head_dim <= 0) return;
+    if (head_dim > 512) {
+        attn_fwd_f32(q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start,
+                     ring, stream);
+        return;
+    }
+    const int blocks = (n_q + 7) / 8;
+    k_attn_fwd_tc<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
+        q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start, ring);
+}
+
+// --------------------------------------------------------------------------------------------
 // MoE (task 009): the LOCAL router (128 experts / top-8), the GELU-gated expert FFN and the GELU
 // dense FFN.  All three are checked in tests/gemma4/moe_test.cpp against the oracle's MoE branch
 // (host_reference.hpp:453-538), its expert_ffn (:156-172), its inline dense FFN (block_forward
@@ -1372,6 +1463,24 @@ __global__ void __launch_bounds__(256) k_expert_geglu_f16(const float* __restric
         const int64_t b = j * 2 * (int64_t) n_ff;
         act[i] = __float2half(gelu_tanh_dev(h[b + r]) * h[b + n_ff + r]);
     }
+}
+
+/// The dense FFN's geglu on TWO separate GEMM outputs (gate and up are separate blobs there):
+/// act[i] = fp16(gelu(g[i]) * u[i]) - the same :165 math, rounded to FP16 for the down GEMM.
+__global__ void __launch_bounds__(256) k_dense_geglu_f16(const float* __restrict__ g,
+                                                         const float* __restrict__ u,
+                                                         __half* __restrict__ act, int64_t total) {
+    for (int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x; i < total;
+         i += (int64_t) gridDim.x * 256)
+        act[i] = __float2half(gelu_tanh_dev(g[i]) * u[i]);
+}
+
+inline void dense_geglu_f16(const float* g, const float* u, void* act, int64_t total,
+                            void* stream) {
+    if (!g || !u || !act || total <= 0) return;
+    const int64_t want = (total + 255) / 256;
+    k_dense_geglu_f16<<<(unsigned) (want < 65535 ? want : 65535), 256, 0, (cudaStream_t) stream>>>(
+        g, u, (__half*) act, total);
 }
 
 /// Scatter: part[rows[base + j]*n_embd + o] = (y[j*n_embd + o] * sc) * w - the pair path's K2

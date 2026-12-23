@@ -1261,9 +1261,18 @@ void block_forward_batch(const Model& m, Session& s, int64_t l, int n_tok, int64
     gemma4k::kv_write_batch(s.kb, s.vb, s.kv.k[(size_t) l], s.kv.v[(size_t) l], s.posb,
                             (int) s.kv.width[(size_t) l], (int) s.kv.width[(size_t) l], ring, n_tok,
                             nullptr);
-    gemma4k::attn_fwd_f32(s.qb, s.kv.k[(size_t) l], s.kv.v[(size_t) l], s.attnb, s.posb, n_tok * nh,
-                          (int) (pos0 + n_tok), nh, nkv, hd, L.is_swa ? (int) g.sliding_window : 0,
-                          0, ring, nullptr);
+#if defined(STRATA_GEMMA4_TENSOR_CORE)
+    if (s.tc_on) {
+        // step 3: the warp-per-row online-softmax attention (same math contract, no per-score
+        // barriers) - the pair path's kernel's barriers dominated the phase at chunk scale.
+        gemma4k::attn_fwd_tc(s.qb, s.kv.k[(size_t) l], s.kv.v[(size_t) l], s.attnb, s.posb,
+                             n_tok * nh, (int) (pos0 + n_tok), nh, nkv, hd,
+                             L.is_swa ? (int) g.sliding_window : 0, 0, ring, nullptr);
+    } else
+#endif
+    gemma4k::attn_fwd_f32(s.qb, s.kv.k[(size_t) l], s.kv.v[(size_t) l], s.attnb, s.posb,
+                          n_tok * nh, (int) (pos0 + n_tok), nh, nkv, hd,
+                          L.is_swa ? (int) g.sliding_window : 0, 0, ring, nullptr);
 
     // ---- wo -> post_attention_norm + residual ----
     tc_matmul(s, L.attn_o, L.attn_o_type, s.attnb, s.wob, n_tok, ne, nh * hd);
@@ -1272,9 +1281,27 @@ void block_forward_batch(const Model& m, Session& s, int64_t l, int n_tok, int64
 
     // ---- the shared (dense) FFN: the decode pair's math at n_tok tokens ----
     gemma4k::rms_norm_f32(s.xb, s.h1b, L.ffn_norm, n_tok, ne, eps, nullptr);
-    gemma4k::dense_ffn_gelu_batch(s.h1b, L.ffn_gate, L.ffn_gate_type, L.ffn_up, L.ffn_up_type,
-                                  L.ffn_down, L.ffn_down_type, ne, (int) g.n_ff_dense, n_tok, s.dgb,
-                                  s.dub, s.dab, s.mlpb, nullptr);
+#if defined(STRATA_GEMMA4_TENSOR_CORE)
+    if (s.tc_on) {
+        // step 2b: the dense FFN on the tensor cores - gate and up as two GEMMs of the same
+        // FP16 activation, geglu rounded to FP16 (the documented deviation), down as the third.
+        // The types divide: gate/up are [n_ff, n_embd] (2816 = 11 Q4_K blocks), down
+        // [n_embd, n_ff] (2112 = 66 x a 32-value block - a Q4_K down cannot exist at this
+        // width, the GGUF row would not be block-aligned).
+        const int nffd = (int) g.n_ff_dense;
+        gemma4k::f32_to_f16(s.h1b, s.act16, (int64_t) n_tok * ne, nullptr);
+        s.tc_gemm.native(s.act16, (int) L.ffn_gate_type, L.ffn_gate, s.dgb, n_tok, nffd, ne);
+        s.tc_gemm.native(s.act16, (int) L.ffn_up_type, L.ffn_up, s.dub, n_tok, nffd, ne);
+        gemma4k::dense_geglu_f16(s.dgb, s.dub, s.act16, (int64_t) n_tok * nffd, nullptr);
+        s.tc_gemm.native(s.act16, (int) L.ffn_down_type, L.ffn_down, s.mlpb, n_tok, ne, nffd);
+    } else
+#endif
+    {
+        gemma4k::dense_ffn_gelu_batch(s.h1b, L.ffn_gate, L.ffn_gate_type, L.ffn_up,
+                                      L.ffn_up_type, L.ffn_down, L.ffn_down_type, ne,
+                                      (int) g.n_ff_dense, n_tok, s.dgb, s.dub, s.dab, s.mlpb,
+                                      nullptr);
+    }
     if (g_ph.on) ph_mark(g_ph.dense);
 
     // ---- the MoE branch: the router at n_tok rows, then the chunk's distinct experts resolved
