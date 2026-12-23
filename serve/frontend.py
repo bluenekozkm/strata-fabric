@@ -75,6 +75,7 @@ class ChatTemplate:
         self.source = text if text is not None else Path(path).read_text(encoding="utf-8")
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
+        self.thinks_by_default = self._detect_thinks_by_default()
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
@@ -133,6 +134,25 @@ class ChatTemplate:
                     [{"role": "system", "content": "strata_caps_system"}, user]),
                 "supports_parallel_tool_calls": calls_supported(2),
                 "supports_preserve_reasoning": "strata_caps_reasoning" in render(history)}
+
+    def _detect_thinks_by_default(self) -> bool:
+        """Whether this template renders a thinking block when `enable_thinking` is left unset.  A plain request
+        leaves `enable_thinking` to the template; the output parser must then start in the SAME state the template
+        leaves the model in, or a model that answers directly (a template defaulting thinking off, e.g. Gemma 4) has
+        its answer classified as reasoning and `content` comes back null.  The probe: render the generation prompt
+        unset and with the toggle explicit; unset matching "off" means the template defaults to off.  Any doubt - a
+        probe that raises, or a template that ignores the toggle (all three renders equal) - keeps the historical
+        default (True), so a model whose thinking the template cannot express is served as before."""
+        user = {"role": "user", "content": "strata_thinks_by_default_probe"}
+        try:
+            unset = self.render([user], add_generation_prompt=True)
+            off = self.render([user], add_generation_prompt=True, enable_thinking=False)
+            on = self.render([user], add_generation_prompt=True, enable_thinking=True)
+        except Exception:                              # noqa: BLE001 - a hint only: never stop the server
+            return True
+        if unset == off and unset == on:
+            return True                                # the template ignores the toggle: nothing to align
+        return unset != off                            # unset matches "on" -> True; matches "off" -> False
 
 
 # ------------------------------------------------------------------------------------------------ requests
