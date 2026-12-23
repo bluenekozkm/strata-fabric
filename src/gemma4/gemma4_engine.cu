@@ -875,6 +875,13 @@ inline void argmax(const float* x, int n, int* out, void* stream) {
 // device pointers, one launch per layer covers the top-8 in the oracle's sequential order
 // (host_reference.hpp:517-527).
 // --------------------------------------------------------------------------------------------
+#if defined(STRATA_GEMMA4_TENSOR_CORE)
+/// Step 2: the grouped expert path processes a distinct expert's pairs in slices of this many rows
+/// (the buffers below are sized for it; a typical chunk's experts hold far fewer - 2048 tokens x
+/// top-8 over 128 experts is ~128 rows each at batch 2048).
+constexpr int64_t kTCExpertRows = 512;
+#endif
+
 struct Session {
     float *x = nullptr, *hn = nullptr, *head_in = nullptr, *q = nullptr, *k = nullptr, *v = nullptr;
     float *attn_buf = nullptr, *wo = nullptr, *h1 = nullptr, *mlp = nullptr, *moe_out = nullptr;
@@ -928,6 +935,15 @@ struct Session {
     strata::prefill::Gemm tc_gemm;
     uint16_t* act16 = nullptr;   // [batch*max_q] the FP16 image of a GEMM's activation input
     bool tc_on = false;
+    // ---- step 2: the grouped tensor-core expert path's buffers.  A distinct expert's pairs are
+    // processed in slices of kTCExpertRows rows: its rows gathered to FP16 (tc_x), the gate_up
+    // product (tc_h, FP32), the geglu act (tc_act, FP16 - the down GEMM's input), the down product
+    // (tc_y, FP32) scattered into mpb.  tc_rows / tc_offs group the chunk's (token, slot) pairs by
+    // expert, built host-side from the router's ids (ids_bh) and uploaded per layer.
+    uint16_t *tc_x = nullptr, *tc_act = nullptr;
+    float *tc_h = nullptr, *tc_y = nullptr;
+    int32_t *tc_rows = nullptr, *tc_offs = nullptr;
+    std::vector<int32_t> tc_offs_h, tc_rows_h, tc_fill_h;
 #endif
 
     ~Session() {
@@ -946,6 +962,12 @@ struct Session {
             if (*p) (void) cudaFree(*p);
 #if defined(STRATA_GEMMA4_TENSOR_CORE)
         if (act16) (void) cudaFree(act16);   // tc_gemm frees its own scratch in ~Gemm
+        if (tc_x) (void) cudaFree(tc_x);
+        if (tc_act) (void) cudaFree(tc_act);
+        if (tc_h) (void) cudaFree(tc_h);
+        if (tc_y) (void) cudaFree(tc_y);
+        if (tc_rows) (void) cudaFree(tc_rows);
+        if (tc_offs) (void) cudaFree(tc_offs);
 #endif
         kv.close();
     }
@@ -1018,6 +1040,17 @@ struct Session {
                 } else {
                     tc_on = true;
                     CK(cudaMalloc(&act16, (size_t) B * max_q * sizeof(uint16_t)));
+                    // step 2: the grouped expert path's buffers - kTCExpertRows rows at a time.
+                    const int64_t R = kTCExpertRows;
+                    CK(cudaMalloc(&tc_x, (size_t) R * ne * sizeof(uint16_t)));
+                    CK(cudaMalloc(&tc_h, (size_t) R * 2 * (int64_t) g.n_ff_exp * sizeof(float)));
+                    CK(cudaMalloc(&tc_act, (size_t) R * (int64_t) g.n_ff_exp * sizeof(uint16_t)));
+                    CK(cudaMalloc(&tc_y, (size_t) R * ne * sizeof(float)));
+                    CK(cudaMalloc(&tc_rows, (size_t) B * (int64_t) g.n_expert_used * sizeof(int32_t)));
+                    CK(cudaMalloc(&tc_offs, ((size_t) g.n_expert + 1) * sizeof(int32_t)));
+                    tc_offs_h.resize((size_t) g.n_expert + 1);
+                    tc_rows_h.resize((size_t) B * (int64_t) g.n_expert_used);
+                    tc_fill_h.resize((size_t) g.n_expert);
                 }
             }
 #endif
@@ -1302,6 +1335,69 @@ void block_forward_batch(const Model& m, Session& s, int64_t l, int n_tok, int64
             s.gu_of[(size_t) e] = gu;
             s.dn_of[(size_t) e] = dn;
         }
+#if defined(STRATA_GEMMA4_TENSOR_CORE)
+        if (s.tc_on) {
+            // ---- step 2: the grouped tensor-core expert path.  The host groups the chunk's pairs
+            // by expert (ids_bh is host-side), then each distinct expert's blob runs ONCE: its rows
+            // gathered to FP16, the gate_up GEMM, geglu to FP16, the down GEMM, the scaled results
+            // scattered into the per-pair part buffer - the existing fold finishes in routing order.
+            // The pair path's on-the-fly per-pair dequant becomes one dequant per expert per chunk
+            // and the products run on the tensor cores (the FP16 rounding is the documented
+            // deviation, as in step 1's projections).
+            const int nff = (int) g.n_ff_exp;
+            const int64_t npairs = (int64_t) n_tok * k;
+            std::fill(s.tc_offs_h.begin(),
+                      s.tc_offs_h.begin() + (int64_t) s.distinct.size() + 1, 0);
+            for (int64_t i = 0; i < npairs; ++i)
+                ++s.tc_offs_h[(size_t) s.dedup_owner[(size_t) s.ids_bh[(size_t) i]] + 1];
+            for (size_t d = 1; d <= s.distinct.size(); ++d)
+                s.tc_offs_h[d] += s.tc_offs_h[d - 1];
+            for (size_t d = 0; d < s.distinct.size(); ++d) s.tc_fill_h[d] = s.tc_offs_h[d];
+            for (int64_t i = 0; i < npairs; ++i) {
+                const int32_t d = s.dedup_owner[(size_t) s.ids_bh[(size_t) i]];
+                s.tc_rows_h[(size_t) s.tc_fill_h[(size_t) d]++] = (int32_t) i;
+            }
+            CK(cudaMemcpy(s.tc_rows, s.tc_rows_h.data(), (size_t) npairs * sizeof(int32_t),
+                          cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(s.tc_offs, s.tc_offs_h.data(),
+                          (s.distinct.size() + 1) * sizeof(int32_t), cudaMemcpyHostToDevice));
+            if (g_ph.on) { ph_mark(g_ph.host); ++g_ph.n_moe; }
+            for (size_t d = 0; d < s.distinct.size(); ++d) {
+                const int64_t e = s.distinct[d];
+                const uint8_t* gu = s.gu_of[(size_t) e];
+                const uint8_t* dn = s.dn_of[(size_t) e];
+                for (int64_t r0 = s.tc_offs_h[d]; r0 < s.tc_offs_h[d + 1]; r0 += kTCExpertRows) {
+                    const int64_t nr = s.tc_offs_h[d + 1] - r0 < kTCExpertRows
+                                           ? s.tc_offs_h[d + 1] - r0
+                                           : kTCExpertRows;
+                    gemma4k::expert_gather_f16(s.moe_inb, s.tc_rows, (int) r0, (int) nr, k, ne,
+                                               s.tc_x, nullptr);
+                    s.tc_gemm.native(s.tc_x, (int) L.gate_up_exps_type, gu, s.tc_h, nr, 2 * nff,
+                                     ne);
+                    gemma4k::expert_geglu_f16(s.tc_h, s.tc_act, nff, nr * (int64_t) nff, nullptr);
+                    s.tc_gemm.native(s.tc_act, (int) L.down_exps_type, dn, s.tc_y, nr, ne, nff);
+                    gemma4k::expert_scatter_scale(s.tc_y, s.tc_rows, (int) r0, L.down_exps_scale,
+                                                  s.idsb, s.wtsb, s.mpb, ne, (int) nr, nullptr);
+                }
+            }
+            gemma4k::expert_fold(s.mpb, ne, k, n_tok, s.moe_outb, nullptr);
+        } else {
+            for (int64_t i = 0; i < (int64_t) n_tok * k; ++i) {
+                const int32_t e = s.ids_bh[(size_t) i];
+                s.hbg_u[(size_t) i] = s.gu_of[(size_t) e];
+                s.hbg_d[(size_t) i] = s.dn_of[(size_t) e];
+            }
+            CK(cudaMemcpy(s.bgu, s.hbg_u.data(), (size_t) n_tok * (size_t) k * sizeof(const uint8_t*),
+                          cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(s.bgd, s.hbg_d.data(), (size_t) n_tok * (size_t) k * sizeof(const uint8_t*),
+                          cudaMemcpyHostToDevice));
+            if (g_ph.on) { ph_mark(g_ph.host); ++g_ph.n_moe; }
+            gemma4k::expert_ffn_gelu_ptrs(s.moe_inb, s.bgu, L.gate_up_exps_type, s.bgd,
+                                          L.down_exps_type, L.down_exps_scale, s.idsb, s.wtsb, ne,
+                                          (int) g.n_ff_exp, k, n_tok, s.mab, s.mpb, s.moe_outb,
+                                          nullptr);
+        }
+#else
         for (int64_t i = 0; i < (int64_t) n_tok * k; ++i) {
             const int32_t e = s.ids_bh[(size_t) i];
             s.hbg_u[(size_t) i] = s.gu_of[(size_t) e];
@@ -1315,6 +1411,7 @@ void block_forward_batch(const Model& m, Session& s, int64_t l, int n_tok, int64
         gemma4k::expert_ffn_gelu_ptrs(s.moe_inb, s.bgu, L.gate_up_exps_type, s.bgd, L.down_exps_type,
                                       L.down_exps_scale, s.idsb, s.wtsb, ne, (int) g.n_ff_exp, k,
                                       n_tok, s.mab, s.mpb, s.moe_outb, nullptr);
+#endif
         if (g_ph.on) ph_mark(g_ph.expert);
         // post_ffw_norm_2 on the expert sum, then mlp + moe (:531-537)
         gemma4k::rms_norm_f32(s.moe_outb, s.moe_outb, L.post_ffw_norm_2, n_tok, ne, eps, nullptr);

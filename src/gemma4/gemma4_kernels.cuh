@@ -1331,6 +1331,109 @@ inline void expert_ffn_gelu_ptrs(const float* h2, const uint8_t* const* gu_ptrs,
         part, n_embd, k, n_tokens, out);
 }
 
+// --------------------------------------------------------------------------------------------
+// Step 2 (prefill rebuild): the grouped tensor-core expert path.  The per-pair kernels above
+// dequantize each pair's expert weights on the fly - a chunk's n_tok*k pairs re-read the same
+// blobs k times over.  The grouped path runs each DISTINCT expert's blob ONCE per chunk: its
+// pairs' rows are gathered (rounded to FP16, the tensor-core input), multiplied by the fused
+// gate_up blob and the down blob through strata::prefill::Gemm (tensor cores), and the scaled
+// results scattered back into the per-pair part buffer the existing fold consumes.  The math is
+// the pair path's - geglu (host_reference.hpp:160-166), t_s = (oe * sc) * w (:527), the
+// routing-order fold (:517-528); the FP16 rounding of the two GEMM inputs is the documented
+// deviation (the same class llama.cpp's batched path takes).  Off unless STRATA_GEMMA4_TC=1.
+// --------------------------------------------------------------------------------------------
+
+/// Gather: element i of the output is pair `rows[base + j]`'s token's h2 row (i = j*n_embd + t),
+/// rounded to FP16.  total = nrows * n_embd.
+__global__ void __launch_bounds__(256) k_expert_gather_f16(const float* __restrict__ h2,
+                                                           const int32_t* __restrict__ rows,
+                                                           int base, int k, int n_embd,
+                                                           __half* __restrict__ out,
+                                                           int64_t total) {
+    for (int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x; i < total;
+         i += (int64_t) gridDim.x * 256) {
+        const int64_t j = i / (int64_t) n_embd;
+        const int64_t t = i - j * (int64_t) n_embd;
+        const int32_t p = rows[base + j];
+        out[i] = __float2half(h2[((int64_t) p / (int64_t) k) * (int64_t) n_embd + t]);
+    }
+}
+
+/// geglu on the GEMM's output rows: act[j*n_ff + r] = gelu(h[j*2n_ff + r]) * h[j*2n_ff + n_ff + r]
+/// (:165, the fused gate_up blob's layout), rounded to FP16 - the down GEMM's input.
+/// total = nrows * n_ff.
+__global__ void __launch_bounds__(256) k_expert_geglu_f16(const float* __restrict__ h,
+                                                          __half* __restrict__ act, int n_ff,
+                                                          int64_t total) {
+    for (int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x; i < total;
+         i += (int64_t) gridDim.x * 256) {
+        const int64_t j = i / (int64_t) n_ff;
+        const int64_t r = i - j * (int64_t) n_ff;
+        const int64_t b = j * 2 * (int64_t) n_ff;
+        act[i] = __float2half(gelu_tanh_dev(h[b + r]) * h[b + n_ff + r]);
+    }
+}
+
+/// Scatter: part[rows[base + j]*n_embd + o] = (y[j*n_embd + o] * sc) * w - the pair path's K2
+/// epilogue (t_s = (oe * sc) * w, :527) with sc = down_scales[ids[p]] (1 when null) and
+/// w = weights[p], p the pair.  total = nrows * n_embd.
+__global__ void __launch_bounds__(256) k_expert_scatter_scale(const float* __restrict__ y,
+                                                              const int32_t* __restrict__ rows,
+                                                              int base,
+                                                              const float* __restrict__ down_scales,
+                                                              const int32_t* __restrict__ ids,
+                                                              const float* __restrict__ weights,
+                                                              float* __restrict__ part,
+                                                              int n_embd, int64_t total) {
+    for (int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x; i < total;
+         i += (int64_t) gridDim.x * 256) {
+        const int64_t j = i / (int64_t) n_embd;
+        const int64_t o = i - j * (int64_t) n_embd;
+        const int32_t p = rows[base + j];
+        const float sc = down_scales ? down_scales[ids[p]] : 1.0f;
+        part[(int64_t) p * (int64_t) n_embd + o] = __fmul_rn(__fmul_rn(y[i], sc), weights[p]);
+    }
+}
+
+inline void expert_gather_f16(const float* h2, const int32_t* rows, int base, int nrows, int k,
+                              int n_embd, void* out, void* stream) {
+    if (!h2 || !rows || !out || nrows <= 0) return;
+    const int64_t total = (int64_t) nrows * (int64_t) n_embd;
+    const int64_t want = (total + 255) / 256;
+    k_expert_gather_f16<<<(unsigned) (want < 65535 ? want : 65535), 256, 0, (cudaStream_t) stream>>>(
+        h2, rows, base, k, n_embd, (__half*) out, total);
+}
+
+inline void expert_geglu_f16(const float* h, void* act, int n_ff, int64_t total, void* stream) {
+    if (!h || !act || n_ff <= 0 || total <= 0) return;
+    const int64_t want = (total + 255) / 256;
+    k_expert_geglu_f16<<<(unsigned) (want < 65535 ? want : 65535), 256, 0, (cudaStream_t) stream>>>(
+        h, (__half*) act, n_ff, total);
+}
+
+inline void expert_scatter_scale(const float* y, const int32_t* rows, int base,
+                                 const float* down_scales, const int32_t* ids,
+                                 const float* weights, float* part, int n_embd, int nrows,
+                                 void* stream) {
+    if (!y || !rows || !part || nrows <= 0) return;
+    const int64_t total = (int64_t) nrows * (int64_t) n_embd;
+    const int64_t want = (total + 255) / 256;
+    k_expert_scatter_scale<<<(unsigned) (want < 65535 ? want : 65535), 256, 0,
+                             (cudaStream_t) stream>>>(y, rows, base, down_scales, ids, weights,
+                                                      part, n_embd, total);
+}
+
+/// The routing-order fold on its own (k_expert_fold's launcher): the grouped path's scatter
+/// fills the per-pair part buffer, this finishes the sum exactly as expert_ffn_gelu_ptrs' K3.
+inline void expert_fold(const float* part, int n_embd, int k, int n_tokens, float* out,
+                        void* stream) {
+    if (!part || !out || n_tokens <= 0) return;
+    const int64_t total = (int64_t) n_tokens * (int64_t) n_embd;
+    const int64_t want = (total + 255) / 256;
+    k_expert_fold<<<(unsigned) (want < 65535 ? want : 65535), 256, 0, (cudaStream_t) stream>>>(
+        part, n_embd, k, n_tokens, out);
+}
+
 /// The shared-branch (dense) FFN, decode (ONE token), MULTI-BLOCK (task 024) - the same split as
 /// the expert pair minus the expert fold: K1 writes the act rows (act_buf), K2 writes out directly
 /// (block_forward:404-451 has ONE branch: out is WRITTEN, not accumulated, so there is no
