@@ -9807,12 +9807,16 @@ def load_run_tokenizer(a, cfg: dict, ap):
         tokens = [None] * len(vocab)
         for t, i in vocab.items():
             tokens[i] = t
-        merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
-        types = json.loads((tpath / "token_type.json").read_text())
         try:                                            # the pack's pre-tokenizer name and special ids
             tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
+        raw_merges = (tpath / "merges.txt").read_text(encoding="utf-8")
+        # a gemma4 pack writes its merges as a JSON list (tokenizer.json declares merges_format=json): 465 of
+        # them have newlines in their token texts, which one-merge-per-line cannot carry.  A qwen pack is one
+        # "a b" per line and keeps the line split, byte-identical to before.
+        merges = json.loads(raw_merges) if tcfg.get("merges_format") == "json" else raw_merges.split("\n")
+        types = json.loads((tpath / "token_type.json").read_text())
         try:
             tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
         except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
