@@ -230,10 +230,11 @@ struct Model {
 // GGUF bytes unchanged - [gate_up slab][down slab] - NO repack.
 //
 // The kernel (gemma4k::expert_ffn_gelu_ptrs) gets one device pointer per routed expert: a hit's is
-// its VRAM slot (no copy at all), a miss's is a staging slot (one H2D, from the RAM complement
-// when it fits, else from the file).  The first fill of a run is read back and compared (the
-// cache's verify_slot - qwen4's startup check, once), so a residency table that is right about
-// indices and wrong about bytes cannot produce a plausible token.
+// its VRAM slot (no copy at all), a miss's is a staging slot (one H2D - from the RAM complement
+// once the background filler (fill_loop) has copied the blob there, else from the file).  The first
+// fill of a run is read back and compared (the cache's verify_slot - qwen4's startup check, once),
+// so a residency table that is right about indices and wrong about bytes cannot produce a
+// plausible token.
 // --------------------------------------------------------------------------------------------
 struct ExpertTier {
     bool on = false;                       // --expert-cache 0: the tier is off, every expert is staged
@@ -244,10 +245,28 @@ struct ExpertTier {
     int64_t quota = 0;                     // slots per layer (per-layer admission, R4.2g)
     // The RAM complement: append-only host copies of the experts no slot holds, up to
     // --resident-budget-gib (qwen4's resident mode), so a miss reads RAM instead of the file.
+    // Step 6: the copy itself runs on a BACKGROUND filler thread, never on resolve()'s critical
+    // path - a miss stages this launch from the file (the mmap reads at the same ~13 GiB/s as the
+    // complement) and queues the blob; once the filler has it, later misses (the next chunks, the
+    // decode steps) read RAM fault-free.  Measured: the synchronous fill cost ~0.9 s of the host
+    // phase per 2048-token prefill and bought that launch nothing.
     uint8_t* ram = nullptr;
     int64_t ram_size = 0;
-    std::vector<int64_t> ram_at;           // [n_layers * n_expert] -> offset in ram, -1 when not there
+    std::vector<int64_t> ram_at;           // [n_layers * n_expert]: -1 absent, -2 queued/filling,
+                                           // >=0 offset in ram (written by the filler, read under ram_mu)
     int64_t ram_used = 0;
+    struct RamFill {
+        const uint8_t* gu;
+        const uint8_t* dn;
+        int64_t gu_slab;
+        int64_t dn_slab;
+        int64_t at;
+    };
+    std::mutex ram_mu;                     // guards ram_at / ram_used / ram_q
+    std::condition_variable ram_cv;
+    std::deque<RamFill> ram_q;
+    std::thread ram_th;
+    bool ram_stop = false;
     // Staging: k slots (one per routed expert) for the misses a saturated layer serves - and for
     // every expert when the tier is off.
     uint8_t* stage_gu = nullptr;
@@ -261,6 +280,12 @@ struct ExpertTier {
     bool verified = false;                 // the first fill has been read back
 
     ~ExpertTier() {
+        {                                   // step 6: stop the complement filler before ram dies
+            std::lock_guard<std::mutex> lk(ram_mu);
+            ram_stop = true;
+        }
+        ram_cv.notify_one();
+        if (ram_th.joinable()) ram_th.join();
         if (gu_ptrs) (void) cudaFree((void*) gu_ptrs);
         if (dn_ptrs) (void) cudaFree((void*) dn_ptrs);
         if (stage_gu) (void) cudaFree(stage_gu);
@@ -337,11 +362,49 @@ struct ExpertTier {
             if (want > 0) {
                 ram = (uint8_t*) std::malloc((size_t) want);   // not zeroed: written before read
                 if (!ram) want = 0;
-                else ram_size = (int64_t) want;
+                else {
+                    ram_size = (int64_t) want;
+                    ram_th = std::thread([this] { fill_loop(); });   // step 6: the fill runs off-path
+                }
             }
         }
         ram_at.assign((size_t) (g.n_layers * g.n_expert), -1);
         return true;
+    }
+
+    /// Step 6's complement filler: pops queued blobs and copies them file->RAM, off every
+    /// launch's critical path.  The copy is the whole point - once a blob sits in ram, the
+    /// decode steps' reads are fault-free instead of mmap page-fault reads (~5% decode on the
+    /// 26B).  A blob the budget cannot take is dropped (ram_at stays -2: never re-queued);
+    /// later reads of it use the file.
+    void fill_loop() {
+        while (true) {
+            RamFill f;
+            {
+                std::unique_lock<std::mutex> lk(ram_mu);
+                ram_cv.wait(lk, [this] { return ram_stop || !ram_q.empty(); });
+                if (ram_stop) return;   // exiting: the queue's blobs simply stay in the file
+                f = ram_q.front();
+                ram_q.pop_front();
+            }
+            int64_t off;
+            {
+                std::lock_guard<std::mutex> lk(ram_mu);
+                const int64_t bl = f.gu_slab + f.dn_slab;
+                if (ram_used + bl > ram_size) continue;   // budget full: drop, reads use the file
+                off = ram_used;
+                ram_used += bl;
+            }
+            // The two tensors are NOT one contiguous file range (gate_up and down are separate
+            // tensors), so the copy is two memcpys laid out [gu][dn] - the slot's own layout.
+            uint8_t* dst = ram + (size_t) off;
+            std::memcpy(dst, f.gu, (size_t) f.gu_slab);
+            std::memcpy(dst + f.gu_slab, f.dn, (size_t) f.dn_slab);
+            {
+                std::lock_guard<std::mutex> lk(ram_mu);
+                ram_at[(size_t) f.at] = off;   // the copies above happen-before this store
+            }
+        }
     }
 
     /// Resolve one routed expert (layer l, expert e) to the two device blob addresses this layer's
@@ -350,7 +413,8 @@ struct ExpertTier {
     /// compulsory MISS is admitted into a free slot of its layer's quota and filled on the way
     /// (queued on stream 0, ordered before the kernel), the first fill read back and compared (the
     /// cache's own verify_slot).  The RAM complement (--resident-budget-gib) backs the experts a full
-    /// quota cannot admit, so those read RAM instead of the file.  Returns false with err when a fill
+    /// quota cannot admit: the first miss stages from the file and queues the blob for the
+    /// background filler (fill_loop), later misses read RAM.  Returns false with err when a fill
     /// or the read-back failed.
     ///
     /// st_gu / st_dn / st_stride_gu / st_stride_dn (task 025): an ALTERNATE staging arena - the
@@ -366,7 +430,6 @@ struct ExpertTier {
         // slot fill and the RAM complement all use L's sizes, never a uniform guess.
         const int64_t gu_slab = L.gu_slab;
         const int64_t dn_slab = L.dn_slab;
-        const int64_t bl = gu_slab + dn_slab;   // this expert's whole blob
         if (e < 0 || e >= n_expert) {   // a NaN input can make the router's top-k hand back a -1 id: fail
             err = "routed expert id " + std::to_string(e) + " is outside [0, " + std::to_string(n_expert) + ")";
             return false;               // loudly instead of reading a wild file pointer through the GPU
@@ -414,30 +477,31 @@ struct ExpertTier {
             *dn_out = *gu_out + gu_slab;
             return true;
         }
-        // This layer's quota is full: the expert cannot live in VRAM.  qwen4's resident complement -
-        // keep it in RAM (if there is room) so the REST of the run reads RAM, not NVMe - then stage it
-        // for this launch (one H2D), from the complement when it holds it, else from the file.
+        // This layer's quota is full: the expert cannot live in VRAM.  Stage it for this launch
+        // (one H2D) - from the RAM complement when it already holds the blob, else from the file
+        // (the mmap reads at the same ~13 GiB/s as the complement) and the blob is QUEUED for the
+        // background filler, so the REST of the run (later chunks, the decode steps) reads RAM
+        // fault-free - step 6 moved the file->RAM copy off this critical path (~0.9 s of host
+        // phase per 2048-token prefill, measured).
         const size_t at = (size_t) (l * n_expert + e);
         const uint8_t* src_gu = file_gu;
         const uint8_t* src_dn = file_dn;
         bool from_ram = false;
         if (ram) {
-            if (ram_at[at] >= 0) {
-                src_gu = ram + (size_t) ram_at[at];
+            int64_t off;
+            {
+                std::lock_guard<std::mutex> lk(ram_mu);
+                off = ram_at[at];
+                if (off < 0) {   // absent or being filled: this launch reads the file, the filler copies
+                    ram_at[at] = -2;
+                    ram_q.push_back({file_gu, file_dn, gu_slab, dn_slab, (int64_t) at});
+                    ram_cv.notify_one();
+                    off = -1;
+                }
+            }
+            if (off >= 0) {
+                src_gu = ram + (size_t) off;
                 src_dn = src_gu + gu_slab;
-                from_ram = true;
-            } else if (ram_used + bl <= ram_size) {
-                // file -> RAM, once.  The experts are TWO tensors (ffn_gate_up_exps.weight and
-                // ffn_down_exps.weight, each n_expert slabs long), so one blob is NOT contiguous in the
-                // file: copying bl bytes from file_gu would store the NEXT expert's gate_up as this
-                // one's down.  Take each slab from its own tensor, laid out [gu][dn] as the slot's.
-                uint8_t* dst = ram + (size_t) ram_used;
-                std::memcpy(dst, file_gu, (size_t) gu_slab);
-                std::memcpy(dst + gu_slab, file_dn, (size_t) dn_slab);
-                ram_at[at] = ram_used;
-                ram_used += bl;
-                src_gu = dst;
-                src_dn = dst + gu_slab;
                 from_ram = true;
             }
         }
