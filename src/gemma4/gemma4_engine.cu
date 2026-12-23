@@ -54,6 +54,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -1876,6 +1877,15 @@ int strata::gemma4::run(int argc, char** argv) {
         else if (a == "--gpu") (void) next();   // applied by strata before the switch (CUDA/HIP_VISIBLE_DEVICES)
         else if (a == "--max-context") ctx = std::atoi(next().c_str());
         else if (a == "--tokens") tokens = next();
+        else if (a == "--tokens-file") {   // the same list of ids, whitespace-separated, for prompts past ARG_MAX
+            const std::string path = next();
+            std::ifstream in(path);
+            if (!in) { std::fprintf(stderr, "strata-gemma4: cannot open %s\n", path.c_str()); return 2; }
+            std::string txt((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            for (char& c : txt)
+                if (c == ',') c = ' ';
+            tokens += txt;
+        }
         else if (a == "--n") n_gen = std::atoi(next().c_str());
         else if (a == "--force") force = next();
         else if (a == "--dump-full-logits") dump_full = next();
