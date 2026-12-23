@@ -47,6 +47,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 
 namespace gemma4k {
 
@@ -737,6 +739,10 @@ inline void router_gemma4(const float* x, const float* inp_w, const float* inp_s
 /// host_reference.hpp:163) accumulate in DOUBLE, warp tree + the 8 warp partials (the
 /// k_attn_fwd block_dot pattern), cast to f32 - the oracle's g / u / acc are f32.  Every thread
 /// gets the value back; the two __syncthreads must be reached by ALL threads of the block.
+/// Task 024 note: the FFN kernels no longer call this - they are warp-per-row (warp_dot_dequant)
+/// AND multi-block now (the single-block launch was the real 0.3 tok/s limit, not the barriers).
+/// It stays because the engine's k_matvec_dequant (gemma4_engine.cu:620) still uses it, and that
+/// file is out of this task's scope.
 __device__ float block_dot_dequant(uint32_t type, const uint8_t* __restrict__ row, int64_t elem_off,
                                    const float* __restrict__ hs, int n, int tid, double* warp_part,
                                    float* s_sh) {
@@ -757,125 +763,269 @@ __device__ float block_dot_dequant(uint32_t type, const uint8_t* __restrict__ ro
     return *s_sh;
 }
 
-/// The per-expert body of expert_ffn, shared by BOTH kernels below so the arithmetic cannot drift
-/// between them: the n_ff act rows (act[r] = gelu(gate_r . h2) * (up_r . h2), the fused gate_up
-/// split, :161-164), then the down projection folded straight into out as (oe * sc) * w (the DOWN
-/// scale FIRST, then the router weight, :525-527) with the *_rn intrinsics so the two f32 muls and
-/// the f32 add keep the oracle's bits.  out is ZEROED by the caller before the first expert and
-/// accumulated after (overwrite, not merge); the sequential experts keep the f32 accumulation order
-/// deterministic without atomics.
-__device__ __forceinline__ void expert_ffn_one(const uint8_t* __restrict__ gu, uint32_t gu_type,
-                                               const uint8_t* __restrict__ dn, uint32_t dn_type,
-                                               float sc, float w, float* hs, float* act, int n_embd,
-                                               int n_ff, float* __restrict__ out, int tid,
-                                               double* warp_part, float* dot_sh) {
-    for (int r = 0; r < n_ff; ++r) {
-        const float g = block_dot_dequant(gu_type, gu, (int64_t)r * (int64_t)n_embd, hs, n_embd,
-                                          tid, warp_part, dot_sh);
-        const float u = block_dot_dequant(gu_type, gu,
-                                          (int64_t)(n_ff + r) * (int64_t)n_embd, hs, n_embd,
-                                          tid, warp_part, dot_sh);
-        act[r] = gelu_tanh_dev(g) * u;                          // geglu = gelu(gate) * up (:164)
+/// Warp-per-row fused-dequant dot (task 024): ONE warp reduces ONE row against the shared hs row -
+/// the barrier-free replacement for block_dot_dequant inside the expert FFN.  The 32 lanes cover n
+/// with stride 32 (lane, lane + 32, ...), dequantise + MAC into a double (the f32 product v * hs[i]
+/// widened exactly as block_dot_dequant does), then the 5-step __shfl_xor warp tree (wsum_d).  No
+/// __syncthreads: a warp shuffle is synchronous, so the per-dot-product barrier storm (2 barriers x
+/// 1408 dots x 8 experts x 30 layers = 675,840 per token) collapses.  Every lane gets the sum back;
+/// the caller (ffn_act_rows) has lane 0 store act[r].  The reduction ORDER differs from the block
+/// version (lane-stride-32 partition + 32-lane tree vs tid-stride-256 + the 8 warp partials) - the
+/// oracle gate (1e-5 rel / 1e-6 abs) covers that; the task pins only the f32 products, the double
+/// accumulation and the f32 cast, all preserved here.  All 32 lanes of a warp run the same row (the
+/// row index depends only on the warp), so the full-mask __shfl_xor_sync is always converged.
+__device__ float warp_dot_dequant(uint32_t type, const uint8_t* __restrict__ row, int64_t elem_off,
+                                  const float* __restrict__ hs, int n, int lane) {
+    double acc = 0.0;
+    for (int i = lane; i < n; i += 32) {
+        const float v = dev_dequant_elem(type, row, elem_off + (int64_t)i);
+        acc += (double)(v * hs[i]);
     }
-    __syncthreads();
-    for (int o = tid; o < n_embd; o += 256) {
-        double acc = 0.0;
-        for (int r = 0; r < n_ff; ++r)
-            acc += (double)(dev_dequant_elem(dn_type, dn, (int64_t)o * (int64_t)n_ff + r) * act[r]);
-        const float oe = (float)acc;
-        out[o] = __fadd_rn(out[o], __fmul_rn(__fmul_rn(oe, sc), w));   // (oe * sc) * w, :527
-    }
-    __syncthreads();
+    acc = wsum_d(acc);
+    return (float)acc;
 }
 
-__global__ void __launch_bounds__(256) k_expert_ffn_gelu(const float* __restrict__ h2,
-                                                         const uint8_t* __restrict__ gate_up,
-                                                         uint32_t gu_type,
-                                                         const uint8_t* __restrict__ down,
+// --------------------------------------------------------------------------------------------
+// task 024: the FFN kernels are MULTI-BLOCK, and the arithmetic lives in TWO shared device bodies
+// (ffn_act_rows + ffn_down_dot) that BOTH kernel families call, so the expert pair and the dense
+// FFN cannot drift.  Measured on the RX 9070 (gfx1201, ~56 CUs): the old <<<1,256>>> launch put
+// the whole expert FFN (8 experts x 30 layers x 3*704*2816 ~= 1.4 billion dequantised elements per
+// token) - and the dense FFN (535 million) - on ONE compute unit while the GPU sat at 6.3%
+// utilization.  Killing the per-dot-product barrier storm FIRST (warp-per-row, above) changed
+// NOTHING (0.3 -> 0.3 tok/s): the unit was ALU-saturated, not barrier-stalled, so the only lever
+// left is more BLOCKS.  The split keeps every oracle-pinned bit: the geglu act rows and the down
+// dot product are the SAME device bodies as the single-block kernel used (f32 products, double
+// accumulation, f32 cast), the per-expert contribution t_s = (oe_s * sc_s) * w_s keeps the *_rn
+// epilogue (:527), and the fold over experts is a left-to-right f32 chain in ROUTING ORDER -
+// bit-identical to the oracle's sequential accumulation (host_reference.hpp:517-528: moe starts at
+// 0 and takes k plain f32 += of the independent t_s; fadd(0, t_0) == t_0, so folding from 0 in
+// order is the same chain).  No atomics anywhere: K1 writes private act-row slices, K2 writes
+// private per-expert contributions, K3 folds - three stream-ordered launches per layer, no
+// cross-block sync.
+// --------------------------------------------------------------------------------------------
+
+/// The geglu act rows (shared body 1): the gate / up blob rows dotted against the shared hs row,
+/// act[r] = gelu(g_r . h) * (u_r . h) (host_reference.hpp:160-166).  WARP-PER-ROW and INTERLEAVED:
+/// this block's chunk c owns rows c, c + stride, c + 2*stride, ... (stride = the blocks per
+/// expert), and its 8 warps split the chunk warp-stride-8 within it - every chunk gets the same
+/// row count (+-1), so no tail block idles a compute unit (the contiguous split at 4 blocks/CU
+/// left one 2-row chunk of 26).  The 32 lanes cover n_embd with stride 32; warp_dot_dequant
+/// reduces with __shfl_xor - NO __syncthreads per dot.  The expert kernels pass the FUSED
+/// gate_up blob (the up rows sit at n_ff + r, hence u_base = n_ff * n_embd); the dense kernel
+/// passes its two separate blobs (u_base = 0).  The reduction ORDER differs from
+/// block_dot_dequant's (lane-stride-32 partition + the 32-lane tree vs tid-stride-256 + the 8
+/// warp partials) - the oracle gate (1e-5 rel / 1e-6 abs) covers that; the pinned semantics (the
+/// f32 products v * hs[i], the double accumulation, the f32 cast, gelu_tanh_dev) are preserved
+/// exactly.
+__device__ __forceinline__ void ffn_act_rows(uint32_t g_type, const uint8_t* __restrict__ gblob,
+                                             int64_t g_base, uint32_t u_type,
+                                             const uint8_t* __restrict__ ublob, int64_t u_base,
+                                             const float* __restrict__ hs, float* __restrict__ act,
+                                             int c, int stride, int n_ff, int n_embd, int warp,
+                                             int lane) {
+    for (int r = c + warp * stride; r < n_ff; r += 8 * stride) {
+        const float g = warp_dot_dequant(g_type, gblob, g_base + (int64_t)r * (int64_t)n_embd, hs,
+                                         n_embd, lane);
+        const float u = warp_dot_dequant(u_type, ublob, u_base + (int64_t)r * (int64_t)n_embd, hs,
+                                         n_embd, lane);
+        if (lane == 0) act[r] = gelu_tanh_dev(g) * u;   // geglu = gelu(gate) * up (:165)
+    }
+}
+
+/// The down-projection dot (shared body 2): one output row o of the [n_embd][n_ff] down blob
+/// against the shared act vector - the f32 products widened to double, accumulated sequentially
+/// (the oracle's acc, host_reference.hpp:167-172), cast to f32.  The EPILOGUE is the caller's: the
+/// expert fold applies (oe * sc) * w with the *_rn intrinsics (:527), the dense FFN writes
+/// (float)acc straight to out (:443-450).
+__device__ __forceinline__ float ffn_down_dot(uint32_t d_type, const uint8_t* __restrict__ dblob,
+                                              const float* __restrict__ act, int64_t off, int n_ff) {
+    double acc = 0.0;
+    for (int r = 0; r < n_ff; ++r)
+        acc += (double)(dev_dequant_elem(d_type, dblob, off + r) * act[r]);
+    return (float)acc;
+}
+
+/// The FFN scratch (task 024): the act rows (k * n_ff for the expert pair, n_ff for the dense) and
+/// the per-expert contributions (k * n_embd) in ONE device buffer, allocated on first use and
+/// grown on demand - the launchers run once per layer per token, so the allocation amortises to
+/// nothing.  A failure here is unrecoverable (the engine's CK() exits on any CUDA error too).
+inline float* ffn_scratch(size_t need) {
+    static float* buf = nullptr;
+    static size_t cap = 0;
+    if (cap >= need) return buf;
+    float* nb = nullptr;
+    // the 65536-float floor covers the engine's whole working set (k * (n_embd + n_ff) = 8 *
+    // 3520) from the FIRST call, so the expert and dense launchers never realloc each other's
+    // buffer whatever order they run in; only a genuinely larger model grows past it.
+    const size_t ncap = need < 65536 ? 65536 : need * 2;
+    if (cudaMalloc(&nb, ncap * sizeof(float)) != cudaSuccess) {
+        std::fprintf(stderr, "gemma4k: FFN scratch allocation failed (%zu floats)\n", need);
+        std::exit(1);
+    }
+    if (buf) (void)cudaFree(buf);   // the new buffer is already live; a free failure is not fatal
+    buf = nb;
+    cap = ncap;
+    return buf;
+}
+
+/// Blocks per expert (task 024): the k experts share the card's compute units.  FOUR blocks per CU
+/// (b = 4*SMs/k, 32 warps resident - the card's wave occupancy): the dequant loop streams the
+/// expert weights from HBM and 8 warps on one block cannot hide that latency.  Measured on the
+/// RX 9070: 1 block/CU -> 6.6 tok/s, 2 -> 8.8, 4 -> 9.9, 6 -> 9.7 (saturated).  (The old
+/// <<<1,256>>> put ONE block on ONE CU and left the rest idle - 0.3 tok/s.)
+inline int ffn_blocks_per_expert(int k) {
+    static int sms = 0;
+    if (sms == 0) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+        int v = 0;
+        (void)cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);   // failure -> v = 0 -> sms = 1
+        sms = v > 0 ? v : 1;
+    }
+    const int b = (4 * sms) / (k > 0 ? k : 1);
+    return b < 1 ? 1 : b;
+}
+
+/// K1 (id-indexed, the cache-off path + the oracle test): the act rows of ALL k routed experts in
+/// one launch - block (s, c) computes the INTERLEAVED row set {c, c + b, c + 2b, ...} of expert
+/// ids[s]'s FUSED gate_up blob into its private act_buf[s*n_ff ...] slice.  Grid = k*b.
+__global__ void __launch_bounds__(256) k_expert_act_ids(const float* __restrict__ h2,
+                                                        const uint8_t* __restrict__ gate_up,
+                                                        uint32_t gu_type,
+                                                        const int32_t* __restrict__ ids,
+                                                        int n_embd, int n_ff, int b,
+                                                        float* __restrict__ act_buf) {
+    extern __shared__ float smem[];   // hs[n_embd]
+    float* hs = smem;
+    const int tid = threadIdx.x;
+    for (int i = tid; i < n_embd; i += 256) hs[i] = h2[i];
+    __syncthreads();
+    const int s = blockIdx.x / b;             // the expert slot (routing order)
+    const int64_t gu_slab = quant_blob_bytes(gu_type, (int64_t)2 * (int64_t)n_ff * (int64_t)n_embd);
+    const uint8_t* gu = gate_up + (size_t)ids[s] * (size_t)gu_slab;
+    ffn_act_rows(gu_type, gu, 0, gu_type, gu, (int64_t)n_ff * (int64_t)n_embd, hs,
+                 act_buf + (size_t)s * (size_t)n_ff, blockIdx.x - s * b, b, n_ff, n_embd, tid >> 5,
+                 tid & 31);
+}
+
+/// K1 (pointer-indexed, the engine's expert-tier path): identical to k_expert_act_ids except the
+/// blobs come from the per-expert DEVICE POINTER table (gu_ptrs[s]) instead of id * slab offsets.
+__global__ void __launch_bounds__(256) k_expert_act_ptrs(const float* __restrict__ h2,
+                                                         const uint8_t* const* __restrict__ gu_ptrs,
+                                                         uint32_t gu_type, int n_embd, int n_ff,
+                                                         int b, float* __restrict__ act_buf) {
+    extern __shared__ float smem[];   // hs[n_embd]
+    float* hs = smem;
+    const int tid = threadIdx.x;
+    for (int i = tid; i < n_embd; i += 256) hs[i] = h2[i];
+    __syncthreads();
+    const int s = blockIdx.x / b;
+    ffn_act_rows(gu_type, gu_ptrs[s], 0, gu_type, gu_ptrs[s], (int64_t)n_ff * (int64_t)n_embd, hs,
+                 act_buf + (size_t)s * (size_t)n_ff, blockIdx.x - s * b, b, n_ff, n_embd, tid >> 5,
+                 tid & 31);
+}
+
+/// K2 (id-indexed): the down projection of every routed expert, one block per (expert, output
+/// chunk).  The block loads ITS expert's act rows into shared, computes the INTERLEAVED outputs
+/// {o : o % b == c} - thread tid takes o = tid * b + c, then + 256b, a residue-class split that
+/// covers every output EXACTLY once and balances the blocks to +-1 - as t_s[o] = (oe * sc) * w with
+/// the *_rn epilogue (:527), and writes them to its PRIVATE slice part[s*n_embd ...] - no other
+/// block touches them, no atomics.
+__global__ void __launch_bounds__(256) k_expert_down_ids(const uint8_t* __restrict__ down,
                                                          uint32_t dn_type,
                                                          const float* __restrict__ down_scales,
                                                          const int32_t* __restrict__ ids,
                                                          const float* __restrict__ weights,
-                                                         int n_embd, int n_ff, int k,
-                                                         float* __restrict__ out) {
-    extern __shared__ float smem[];   // h2[n_embd] then act[n_ff]
-    __shared__ double warp_part[8];
-    __shared__ float dot_sh;
-    float* hs = smem;
-    float* act = smem + n_embd;
+                                                         const float* __restrict__ act_buf,
+                                                         int n_embd, int n_ff, int b,
+                                                         float* __restrict__ part) {
+    extern __shared__ float act[];   // this expert's act[n_ff]
     const int tid = threadIdx.x;
-    const int64_t gu_slab = quant_blob_bytes(gu_type, (int64_t)2 * (int64_t)n_ff * (int64_t)n_embd);
-    const int64_t dn_slab = quant_blob_bytes(dn_type, (int64_t)n_embd * (int64_t)n_ff);
-    for (int i = tid; i < n_embd; i += 256) {
-        hs[i] = h2[i];
-        out[i] = 0.0f;
-    }
+    const int s = blockIdx.x / b;
+    for (int r = tid; r < n_ff; r += 256) act[r] = act_buf[(size_t)s * (size_t)n_ff + r];
     __syncthreads();
-    for (int s = 0; s < k; ++s) {
-        const int e = ids[s];
-        const uint8_t* gu = gate_up + (size_t)e * (size_t)gu_slab;
-        const uint8_t* dn = down + (size_t)e * (size_t)dn_slab;
-        const float sc = down_scales ? down_scales[e] : 1.0f;   // :525
-        expert_ffn_one(gu, gu_type, dn, dn_type, sc, weights[s], hs, act, n_embd, n_ff, out, tid,
-                       warp_part, &dot_sh);
+    const int c = blockIdx.x - s * b;
+    const int e = ids[s];
+    const float sc = down_scales ? down_scales[e] : 1.0f;   // :525
+    const int64_t dn_slab = quant_blob_bytes(dn_type, (int64_t)n_embd * (int64_t)n_ff);
+    const uint8_t* dn = down + (size_t)e * (size_t)dn_slab;
+    float* out_s = part + (size_t)s * (size_t)n_embd;
+    const float w = weights[s];
+    for (int o = tid * b + c; o < n_embd; o += 256 * b) {
+        const float oe = ffn_down_dot(dn_type, dn, act, (int64_t)o * (int64_t)n_ff, n_ff);
+        out_s[o] = __fmul_rn(__fmul_rn(oe, sc), w);   // t_s = (oe * sc) * w, :527
     }
 }
 
-/// The engine's expert-tier kernel (STEP-1a): the SAME arithmetic as k_expert_ffn_gelu - one block,
-/// the k routed experts in routing order, expert_ffn_one per expert - but each expert's two blobs
-/// come from a per-expert DEVICE POINTER (gu_ptrs[s] / dn_ptrs[s]) instead of id * slab offsets.
-/// The tier (src/gemma4/gemma4_engine.cu's ExpertTier) hands the kernel its VRAM slot (a cache
-/// hit: no copy at all), or a staging buffer (a miss: one H2D), so the id-indexed scratch layout is
-/// gone and the same launch covers hits and misses.  ids stays for the down_scales lookup.
-__global__ void __launch_bounds__(256) k_expert_ffn_gelu_ptrs(const float* __restrict__ h2,
-                                                              const uint8_t* const* __restrict__ gu_ptrs,
-                                                              uint32_t gu_type,
-                                                              const uint8_t* const* __restrict__ dn_ptrs,
-                                                              uint32_t dn_type,
-                                                              const float* __restrict__ down_scales,
-                                                              const int32_t* __restrict__ ids,
-                                                              const float* __restrict__ weights,
-                                                              int n_embd, int n_ff, int k,
-                                                              float* __restrict__ out) {
-    extern __shared__ float smem[];   // h2[n_embd] then act[n_ff]
-    __shared__ double warp_part[8];
-    __shared__ float dot_sh;
-    float* hs = smem;
-    float* act = smem + n_embd;
+/// K2 (pointer-indexed): identical to k_expert_down_ids except the blob comes from the per-expert
+/// DEVICE POINTER table (dn_ptrs[s]).  ids stays for the down_scales lookup (as in the old
+/// k_expert_ffn_gelu_ptrs).
+__global__ void __launch_bounds__(256) k_expert_down_ptrs(const uint8_t* const* __restrict__ dn_ptrs,
+                                                          uint32_t dn_type,
+                                                          const float* __restrict__ down_scales,
+                                                          const int32_t* __restrict__ ids,
+                                                          const float* __restrict__ weights,
+                                                          const float* __restrict__ act_buf,
+                                                          int n_embd, int n_ff, int b,
+                                                          float* __restrict__ part) {
+    extern __shared__ float act[];   // this expert's act[n_ff]
     const int tid = threadIdx.x;
-    for (int i = tid; i < n_embd; i += 256) {
-        hs[i] = h2[i];
-        out[i] = 0.0f;
-    }
+    const int s = blockIdx.x / b;
+    for (int r = tid; r < n_ff; r += 256) act[r] = act_buf[(size_t)s * (size_t)n_ff + r];
     __syncthreads();
-    for (int s = 0; s < k; ++s) {
-        const int e = ids[s];
-        const float sc = down_scales ? down_scales[e] : 1.0f;   // :525
-        expert_ffn_one(gu_ptrs[s], gu_type, dn_ptrs[s], dn_type, sc, weights[s], hs, act, n_embd,
-                       n_ff, out, tid, warp_part, &dot_sh);
+    const int c = blockIdx.x - s * b;
+    const float sc = down_scales ? down_scales[ids[s]] : 1.0f;   // :525 (ids: the scale lookup)
+    const uint8_t* dn = dn_ptrs[s];
+    float* out_s = part + (size_t)s * (size_t)n_embd;
+    const float w = weights[s];
+    for (int o = tid * b + c; o < n_embd; o += 256 * b) {
+        const float oe = ffn_down_dot(dn_type, dn, act, (int64_t)o * (int64_t)n_ff, n_ff);
+        out_s[o] = __fmul_rn(__fmul_rn(oe, sc), w);   // t_s = (oe * sc) * w, :527
+    }
+}
+
+/// K3: the deterministic expert fold - out[o] = the left-to-right f32 chain ((t_0 + t_1) + t_2) +
+/// ... in ROUTING ORDER, starting from 0 - bit-identical to the oracle's sequential moe
+/// accumulation (host_reference.hpp:517-528).  One thread per output; the k reads are stream-ordered
+/// AFTER every K2 store (separate launches), so no sync is needed inside the kernel.
+__global__ void __launch_bounds__(256) k_expert_fold(const float* __restrict__ part, int n_embd,
+                                                     int k, float* __restrict__ out) {
+    for (int o = blockIdx.x * 256 + threadIdx.x; o < n_embd; o += gridDim.x * 256) {
+        float acc = 0.0f;
+        for (int s = 0; s < k; ++s)
+            acc = __fadd_rn(acc, part[(size_t)s * (size_t)n_embd + o]);   // :517-528, routing order
+        out[o] = acc;
     }
 }
 
 /// The top-k weighted expert sum, decode (ONE token): out = sum_s (expert_ffn(h2, e_s) * sc_s) *
-/// w_s, the oracle's order (:517-527).  The blobs are the task-012 per-expert slabs (the section
+/// w_s, the oracle's order (:517-528).  The blobs are the task-012 per-expert slabs (the section
 /// header's layout contract); gate_up / down are element-type-parametric (the section header's
-/// supported set).  n_expert is carried for the contract (ids in [0, n_expert)); the kernel reads
-/// only ids / weights.
+/// supported set).  n_expert is carried for the contract (ids in [0, n_expert)); the kernels read
+/// only ids / weights.  Task 024: THREE stream-ordered launches - K1 the act rows (k*b blocks),
+/// K2 the per-expert contributions (k*b blocks), K3 the ordered fold - no atomics, no cross-block
+/// sync; the launcher signature is unchanged, so the engine and the tests compile untouched.
 inline void expert_ffn_gelu(const float* h2, const void* gate_up, uint32_t gu_type, const void* down,
                             uint32_t dn_type, const float* down_scales, const int32_t* ids,
                             const float* weights, int n_embd, int n_ff, int n_expert, int k,
                             float* out, void* stream) {
     if (!h2 || !gate_up || !down || !ids || !weights || !out || n_embd <= 0 || n_ff <= 0 ||
-        n_expert <= 0)
+        n_expert <= 0 || k <= 0)
         return;
-    const int smem_bytes = (n_embd + n_ff) * (int)sizeof(float);
-    k_expert_ffn_gelu<<<1, 256, smem_bytes, (cudaStream_t)stream>>>(
-        h2, (const uint8_t*)gate_up, gu_type, (const uint8_t*)down, dn_type, down_scales, ids,
-        weights, n_embd, n_ff, k, out);
+    float* scr = ffn_scratch((size_t)k * ((size_t)n_embd + (size_t)n_ff));
+    float* act_buf = scr;                      // k * n_ff act rows
+    float* part = scr + (size_t)k * (size_t)n_ff;   // k * n_embd per-expert contributions
+    const int b = ffn_blocks_per_expert(k);
+    k_expert_act_ids<<<k * b, 256, n_embd * (int)sizeof(float), (cudaStream_t)stream>>>(
+        h2, (const uint8_t*)gate_up, gu_type, ids, n_embd, n_ff, b, act_buf);
+    k_expert_down_ids<<<k * b, 256, n_ff * (int)sizeof(float), (cudaStream_t)stream>>>(
+        (const uint8_t*)down, dn_type, down_scales, ids, weights, act_buf, n_embd, n_ff, b, part);
+    k_expert_fold<<<(n_embd + 255) / 256, 256, 0, (cudaStream_t)stream>>>(part, n_embd, k, out);
 }
 
-/// The expert-tier launch (k_expert_ffn_gelu_ptrs): gu_ptrs / dn_ptrs are DEVICE arrays of k blob
-/// pointers (one per routed expert, in routing order); everything else is expert_ffn_gelu's.
+/// The expert-tier launch (k_expert_act_ptrs / k_expert_down_ptrs): gu_ptrs / dn_ptrs are DEVICE
+/// arrays of k blob pointers (one per routed expert, in routing order); everything else is
+/// expert_ffn_gelu's - the same three-launch split (task 024).
 inline void expert_ffn_gelu_ptrs(const float* h2, const uint8_t* const* gu_ptrs, uint32_t gu_type,
                                  const uint8_t* const* dn_ptrs, uint32_t dn_type,
                                  const float* down_scales, const int32_t* ids,
@@ -884,59 +1034,66 @@ inline void expert_ffn_gelu_ptrs(const float* h2, const uint8_t* const* gu_ptrs,
     if (!h2 || !gu_ptrs || !dn_ptrs || !ids || !weights || !out || n_embd <= 0 || n_ff <= 0 ||
         k <= 0)
         return;
-    const int smem_bytes = (n_embd + n_ff) * (int)sizeof(float);
-    k_expert_ffn_gelu_ptrs<<<1, 256, smem_bytes, (cudaStream_t)stream>>>(
-        h2, gu_ptrs, gu_type, dn_ptrs, dn_type, down_scales, ids, weights, n_embd, n_ff, k, out);
+    float* scr = ffn_scratch((size_t)k * ((size_t)n_embd + (size_t)n_ff));
+    float* act_buf = scr;
+    float* part = scr + (size_t)k * (size_t)n_ff;
+    const int b = ffn_blocks_per_expert(k);
+    k_expert_act_ptrs<<<k * b, 256, n_embd * (int)sizeof(float), (cudaStream_t)stream>>>(
+        h2, gu_ptrs, gu_type, n_embd, n_ff, b, act_buf);
+    k_expert_down_ptrs<<<k * b, 256, n_ff * (int)sizeof(float), (cudaStream_t)stream>>>(
+        dn_ptrs, dn_type, down_scales, ids, weights, act_buf, n_embd, n_ff, b, part);
+    k_expert_fold<<<(n_embd + 255) / 256, 256, 0, (cudaStream_t)stream>>>(part, n_embd, k, out);
 }
 
-/// One block for the decode token: the shared-branch (dense) FFN - NO scales anywhere (the
-/// oracle's block_forward:404-451 has none: ffn_gate / ffn_up / ffn_down plain, act = gelu(gate)
-/// * up elementwise (:436-442), then down @ act (:443-450)).  Same structure as k_expert_ffn_gelu
-/// minus the expert loop; out is WRITTEN (not accumulated).  gate / up are [n_ff][n_embd]
-/// row-major (the GGUF ffn_gate / ffn_up [n_embd, n_ff] dim0-contiguous, layout.hpp:66-69), down
-/// [n_embd][n_ff] row-major (the GGUF ffn_down [n_ff, n_embd] dim0-contiguous, :70-73).
-__global__ void __launch_bounds__(256) k_dense_ffn_gelu(const float* __restrict__ h,
-                                                        const uint8_t* __restrict__ gate,
-                                                        uint32_t g_type, const uint8_t* __restrict__ up,
-                                                        uint32_t u_type,
-                                                        const uint8_t* __restrict__ down,
-                                                        uint32_t d_type, int n_embd, int n_ff,
-                                                        float* __restrict__ out) {
-    extern __shared__ float smem[];   // h[n_embd] then act[n_ff]
-    __shared__ double warp_part[8];
-    __shared__ float dot_sh;
+/// The shared-branch (dense) FFN, decode (ONE token), MULTI-BLOCK (task 024) - the same split as
+/// the expert pair minus the expert fold: K1 writes the act rows (act_buf), K2 writes out directly
+/// (block_forward:404-451 has ONE branch: out is WRITTEN, not accumulated, so there is no
+/// sequential fold to preserve).  NO scales anywhere (the oracle's block_forward:404-451 has
+/// none: ffn_gate / ffn_up / ffn_down plain, act = gelu(gate) * up elementwise (:436-442), then
+/// down @ act (:443-450)).  gate / up are [n_ff][n_embd] row-major (the GGUF ffn_gate / ffn_up
+/// [n_embd, n_ff] dim0-contiguous, layout.hpp:66-69), down [n_embd][n_ff] row-major (the GGUF
+/// ffn_down [n_ff, n_embd] dim0-contiguous, :70-73).
+__global__ void __launch_bounds__(256) k_dense_act(const float* __restrict__ h,
+                                                   const uint8_t* __restrict__ gate, uint32_t g_type,
+                                                   const uint8_t* __restrict__ up, uint32_t u_type,
+                                                   int n_embd, int n_ff, int b,
+                                                   float* __restrict__ act_buf) {
+    extern __shared__ float smem[];   // hs[n_embd]
     float* hs = smem;
-    float* act = smem + n_embd;
     const int tid = threadIdx.x;
     for (int i = tid; i < n_embd; i += 256) hs[i] = h[i];
     __syncthreads();
-    for (int r = 0; r < n_ff; ++r) {
-        const float g = block_dot_dequant(g_type, gate, (int64_t)r * (int64_t)n_embd, hs, n_embd,
-                                          tid, warp_part, &dot_sh);
-        const float u = block_dot_dequant(u_type, up, (int64_t)r * (int64_t)n_embd, hs, n_embd,
-                                          tid, warp_part, &dot_sh);
-        act[r] = gelu_tanh_dev(g) * u;
-    }
+    ffn_act_rows(g_type, gate, 0, u_type, up, 0, hs, act_buf, blockIdx.x, b, n_ff, n_embd,
+                 tid >> 5, tid & 31);
+}
+
+__global__ void __launch_bounds__(256) k_dense_down(const uint8_t* __restrict__ down,
+                                                    uint32_t d_type,
+                                                    const float* __restrict__ act_buf, int n_embd,
+                                                    int n_ff, int b, float* __restrict__ out) {
+    extern __shared__ float act[];   // act[n_ff]
+    const int tid = threadIdx.x;
+    for (int r = tid; r < n_ff; r += 256) act[r] = act_buf[r];
     __syncthreads();
-    for (int o = tid; o < n_embd; o += 256) {
-        double acc = 0.0;
-        for (int r = 0; r < n_ff; ++r)
-            acc += (double)(dev_dequant_elem(d_type, down, (int64_t)o * (int64_t)n_ff + r) * act[r]);
-        out[o] = (float)acc;
-    }
+    for (int o = tid * b + blockIdx.x; o < n_embd; o += 256 * b)   // INTERLEAVED: o % b == block
+        out[o] = ffn_down_dot(d_type, down, act, (int64_t)o * (int64_t)n_ff, n_ff);   // :443-450
 }
 
 /// The dense (shared-branch) FFN, decode (ONE token): out = down @ (gelu(gate @ h) * (up @ h)),
 /// no scales (the oracle's block_forward:404-451).  n_ff is parametric (2112 dense / 704 expert
-/// in this file); the element types are per-tensor parameters.
+/// in this file); the element types are per-tensor parameters.  Task 024: TWO stream-ordered
+/// launches (act rows, then down) with INTERLEAVED row / output chunks - the old <<<1,256>>>
+/// put this 535-million-dequant-per-token kernel on ONE compute unit.
 inline void dense_ffn_gelu(const float* h, const void* gate, uint32_t g_type, const void* up,
                            uint32_t u_type, const void* down, uint32_t d_type, int n_embd, int n_ff,
                            float* out, void* stream) {
     if (!h || !gate || !up || !down || !out || n_embd <= 0 || n_ff <= 0) return;
-    const int smem_bytes = (n_embd + n_ff) * (int)sizeof(float);
-    k_dense_ffn_gelu<<<1, 256, smem_bytes, (cudaStream_t)stream>>>(
-        h, (const uint8_t*)gate, g_type, (const uint8_t*)up, u_type, (const uint8_t*)down, d_type,
-        n_embd, n_ff, out);
+    float* act_buf = ffn_scratch((size_t)n_ff);
+    const int b = ffn_blocks_per_expert(1);
+    k_dense_act<<<b, 256, n_embd * (int)sizeof(float), (cudaStream_t)stream>>>(
+        h, (const uint8_t*)gate, g_type, (const uint8_t*)up, u_type, n_embd, n_ff, b, act_buf);
+    k_dense_down<<<b, 256, n_ff * (int)sizeof(float), (cudaStream_t)stream>>>(
+        (const uint8_t*)down, d_type, act_buf, n_embd, n_ff, b, out);
 }
 
 }  // namespace gemma4k
