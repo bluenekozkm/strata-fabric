@@ -44,6 +44,7 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>   // step 1: the tensor-core prefill's FP32 -> FP16 activation image
 
 #include <cmath>
 #include <cstdint>
@@ -1535,6 +1536,21 @@ inline void matmul_dequant(const float* x, const void* w, uint32_t type, float* 
     const int blocks = (n_out + 7) / 8;
     k_matmul_dequant<<<(unsigned)blocks, 256, smem, (cudaStream_t)stream>>>(
         x, (const uint8_t*)w, type, y, n_tok, n_out, n_in);
+}
+
+/// Step 1 (prefill rebuild): the FP32 activation -> FP16 image the tensor-core GEMM reads.  llama.cpp
+/// rounds its batched-path activations to 16-bit for the same reason; the FP32 path keeps f32 acts.
+/// Purely elementwise - it only has to land on the same stream as the GEMM that consumes it.
+__global__ void k_f32_to_f16(const float* __restrict__ in, __half* __restrict__ out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __float2half(in[i]);
+}
+
+inline void f32_to_f16(const float* in, void* out, int64_t n, void* stream) {
+    if (!in || !out || n <= 0) return;
+    const int64_t want = (n + 255) / 256;
+    k_f32_to_f16<<<(unsigned) (want < 65535 ? want : 65535), 256, 0, (cudaStream_t) stream>>>(
+        in, (__half*) out, n);
 }
 
 /// act[i] = gelu(g[i]) * u[i] over n elements - ffn_act_rows' epilogue (gelu_tanh_dev(g) * u, the

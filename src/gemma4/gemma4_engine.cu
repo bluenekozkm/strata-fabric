@@ -34,6 +34,9 @@
 #include "strata/gemma4/engine.hpp"
 #include "strata/gemma4/geometry.hpp"
 #include "strata/gemma4/layout.hpp"
+#if defined(STRATA_GEMMA4_TENSOR_CORE)
+#include "strata/prefill/gemm.hpp"   // step 1: the prefill subsystem's tensor-core GEMM (hipBLASLt / WMMA)
+#endif
 
 #include "gemma4_kernels.cuh"   // tasks 007-009's kernels (ONE translation unit includes them: this file)
 #include "kv_cache.hpp"         // task 013: the SWA ring + full-history KV cache
@@ -915,6 +918,18 @@ struct Session {
     std::vector<int32_t> pos_h;                 // the chunk's positions, host side [batch]
     std::vector<int32_t> tok_h;                 // the chunk's token ids, host side [batch]
 
+#if defined(STRATA_GEMMA4_TENSOR_CORE)
+    // ---- step 1 (prefill rebuild): the tensor-core route for the dense projections.  The plain
+    // matmul_dequant runs on the CUDA cores; STRATA_GEMMA4_TC=1 moves the batched prefill's Q/K/V/O
+    // (and later the dense FFN) onto strata::prefill::Gemm - weights dequantized to FP16 on the fly,
+    // the product on the tensor cores - the same machinery qwen4's prefill uses.  Off by default: the
+    // FP32 path stays bit-identical to the decode path; the TC path rounds activations to FP16 (llama.cpp
+    // rounds to BF16 for the same reason), so it is opt-in until its gen-id delta is measured.
+    strata::prefill::Gemm tc_gemm;
+    uint16_t* act16 = nullptr;   // [batch*max_q] the FP16 image of a GEMM's activation input
+    bool tc_on = false;
+#endif
+
     ~Session() {
         void** all[] = {(void**) &x, (void**) &hn, (void**) &head_in, (void**) &q, (void**) &k, (void**) &v,
                         (void**) &attn_buf, (void**) &wo, (void**) &h1, (void**) &mlp, (void**) &moe_out,
@@ -929,6 +944,9 @@ struct Session {
         // (void): a destructor cannot report a failed free (the house CK would exit(1) mid-unload)
         for (void** p : all)
             if (*p) (void) cudaFree(*p);
+#if defined(STRATA_GEMMA4_TENSOR_CORE)
+        if (act16) (void) cudaFree(act16);   // tc_gemm frees its own scratch in ~Gemm
+#endif
         kv.close();
     }
 
@@ -987,6 +1005,22 @@ struct Session {
             dedup_owner.resize((size_t) g.n_expert);
             pos_h.resize((size_t) B);
             tok_h.resize((size_t) B);
+#if defined(STRATA_GEMMA4_TENSOR_CORE)
+            // step 1: STRATA_GEMMA4_TC=1 moves the batched prefill's projections onto the tensor cores.
+            const char* tc = std::getenv("STRATA_GEMMA4_TC");
+            if (tc && tc[0] == '1') {
+                std::string err;
+                // the scratch holds the largest single weight dequantized at once: the Q/O projections'
+                // [max_q, n_embd] (max_q = n_head * the widest head_dim).
+                if (!tc_gemm.init(nullptr, (int64_t) max_q * ne, err)) {
+                    std::fprintf(stderr, "gemma4: tensor-core GEMM init failed (%s); staying FP32\n",
+                                 err.c_str());
+                } else {
+                    tc_on = true;
+                    CK(cudaMalloc(&act16, (size_t) B * max_q * sizeof(uint16_t)));
+                }
+            }
+#endif
         }
         // the ring's margin: rows_extra >= batch - 1 keeps every chunk row's window alive (kv_cache.hpp)
         return kv.open(g, ctx, batch_on ? batch : 0);
@@ -1134,6 +1168,28 @@ void block_forward(const Model& m, Session& s, int64_t l, int pos) {
 /// the chunk's last position - the kernel's per-row lo/hi then reads exactly each row's window
 /// (SWA) or history (full), over the ring sized window + batch (kv_cache.hpp's rows_extra).
 // --------------------------------------------------------------------------------------------
+#if defined(STRATA_GEMMA4_TENSOR_CORE)
+/// Step 1 (prefill rebuild): one dense projection, tensor-core route.  The FP32 activations are
+/// rounded to FP16 (the same 16-bit rounding llama.cpp's batched path does), the GGUF weight blocks
+/// are dequantized to FP16 on the fly and the product runs on the tensor cores - strata::prefill::
+/// Gemm::native, the machinery qwen4's prefill uses.  s.tc_on gates it at runtime
+/// (STRATA_GEMMA4_TC=1): off, the CUDA-core matmul_dequant runs, bit-identical to decode.
+inline void tc_matmul(Session& s, const void* w, uint32_t type, const float* x, float* y, int n_tok,
+                      int n_out, int n_in) {
+    if (!s.tc_on) {
+        gemma4k::matmul_dequant(x, w, type, y, n_tok, n_out, n_in, nullptr);
+        return;
+    }
+    gemma4k::f32_to_f16(x, s.act16, (int64_t) n_tok * (int64_t) n_in, nullptr);
+    s.tc_gemm.native(s.act16, (int) type, w, y, n_tok, n_out, n_in);
+}
+#else
+inline void tc_matmul(Session&, const void* w, uint32_t type, const float* x, float* y, int n_tok,
+                      int n_out, int n_in) {
+    gemma4k::matmul_dequant(x, w, type, y, n_tok, n_out, n_in, nullptr);
+}
+#endif
+// --------------------------------------------------------------------------------------------
 void block_forward_batch(const Model& m, Session& s, int64_t l, int n_tok, int64_t pos0) {
     const LayerWeights& L = m.layers[(size_t) l];
     const strata::gemma4::Gemma4Geometry& g = m.g;
@@ -1149,15 +1205,15 @@ void block_forward_batch(const Model& m, Session& s, int64_t l, int n_tok, int64
 
     // ---- attention: norm -> Q -> per-head norm + RoPE (one block per row, n_tok*nh rows) ----
     gemma4k::rms_norm_f32(s.xb, s.hnb, L.attn_norm, n_tok, ne, eps, nullptr);
-    gemma4k::matmul_dequant(s.hnb, L.attn_q, L.attn_q_type, s.qb, n_tok, nh * hd, ne, nullptr);
+    tc_matmul(s, L.attn_q, L.attn_q_type, s.hnb, s.qb, n_tok, nh * hd, ne);
     gemma4k::rms_norm_f32(s.qb, s.qb, L.attn_q_norm, n_tok * nh, hd, eps, nullptr);
     gemma4k::rope_f32(s.qb, s.posb, n_tok, nh, nr, L.rope_base, factors, hd, nullptr);
 
     // ---- K, then V: the attn_v projection on an SWA layer, the RAW K projection on a full layer
     // (the copy is one contiguous D2D - the chunk's rows are adjacent) ----
-    gemma4k::matmul_dequant(s.hnb, L.attn_k, L.attn_k_type, s.kb, n_tok, nkv * hd, ne, nullptr);
+    tc_matmul(s, L.attn_k, L.attn_k_type, s.hnb, s.kb, n_tok, nkv * hd, ne);
     if (L.is_swa) {
-        gemma4k::matmul_dequant(s.hnb, L.attn_v, L.attn_v_type, s.vb, n_tok, nkv * hd, ne, nullptr);
+        tc_matmul(s, L.attn_v, L.attn_v_type, s.hnb, s.vb, n_tok, nkv * hd, ne);
     } else {
         CK(cudaMemcpyAsync(s.vb, s.kb, (size_t) n_tok * (size_t) nkv * (size_t) hd * 4,
                            cudaMemcpyDeviceToDevice));
@@ -1177,7 +1233,7 @@ void block_forward_batch(const Model& m, Session& s, int64_t l, int n_tok, int64
                           0, ring, nullptr);
 
     // ---- wo -> post_attention_norm + residual ----
-    gemma4k::matmul_dequant(s.attnb, L.attn_o, L.attn_o_type, s.wob, n_tok, ne, nh * hd, nullptr);
+    tc_matmul(s, L.attn_o, L.attn_o_type, s.attnb, s.wob, n_tok, ne, nh * hd);
     rms_add(s.xb, s.wob, L.post_attention_norm, ne, eps, n_tok, nullptr);   // s.xb = attn_out from here
     if (g_ph.on) ph_mark(g_ph.attn);
 

@@ -559,6 +559,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # strata_engine, so this engine links it.  strata_engine does not depend on gemma4 (one-way), and the
   # main `strata` binary already links strata_engine itself, so this adds no duplicate symbols.
   target_link_libraries(strata_gemma4 PRIVATE strata_engine strata_kernels strata_warnings ${_strata_gpu_runtime_target})
+  # prefill rebuild (target 700-2000 tok/s prompt): gemma4's dense projections move from the plain
+  # CUDA-core matmul_dequant onto the prefill subsystem's tensor-core GEMM (strata::prefill::Gemm,
+  # hipBLASLt / cuBLAS, weights dequantized to BF16 on the fly) - the same route strata_qwen35 takes
+  # by linking strata_prefill.  Guarded off gfx906 (no cuBLAS entry points there, the reason this
+  # engine was plain to begin with); the plain kernels stay as the fallback.
+  if(NOT STRATA_HIP_GFX906)
+    target_link_libraries(strata_gemma4 PRIVATE strata_prefill)
+    target_compile_definitions(strata_gemma4 PRIVATE STRATA_GEMMA4_TENSOR_CORE=1)
+  endif()
   add_executable(strata-gemma4 src/gemma4/gemma4_main.cpp)
   strata_utf8_manifest(strata-gemma4)
   target_link_libraries(strata-gemma4 PRIVATE strata_gemma4 ${_strata_gpu_runtime_target})
