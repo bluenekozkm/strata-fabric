@@ -42,7 +42,16 @@ struct Gemma4KvCache {
     /// Per-layer allocation from the geometry + ctx.  Fails (false) on a non-positive shape, an
     /// SWA layer without a window, or a cudaMalloc error - a failed open leaves nothing allocated
     /// (close() runs on the error path).
-    bool open(const strata::gemma4::Gemma4Geometry& g, int64_t ctx_) {
+    ///
+    /// rows_extra: the batched-prefill margin (task 025).  An SWA ring of exactly `window` rows
+    /// cannot serve a CHUNK of n_tok positions in one pass: the chunk writes n_tok positions, and
+    /// the rows early in the chunk attend windows that start up to window-1 positions BEFORE the
+    /// chunk's first position - positions the ring has already overwritten by the time the chunk's
+    /// attention runs.  rows_extra >= n_tok - 1 keeps every row's window alive: the ring then holds
+    /// the last window + rows_extra positions, a superset of every row's window.  attn_args reports
+    /// the PHYSICAL ring (rows[l]) so the kernel's (kv_start + j) % ring reads the same slot
+    /// slot() wrote; rows_extra = 0 keeps the task-013 shape bit for bit.
+    bool open(const strata::gemma4::Gemma4Geometry& g, int64_t ctx_, int64_t rows_extra = 0) {
         if (ctx_ <= 0 || g.n_layers <= 0) return false;
         bool any_swa = false;
         for (int64_t l = 0; l < g.n_layers; ++l) any_swa = any_swa || g.is_swa[(size_t) l];
@@ -61,7 +70,7 @@ struct Gemma4KvCache {
             if (nkv <= 0 || hd <= 0) { close(); return false; }
             const bool s = g.is_swa[(size_t) l];
             swa[(size_t) l] = s;
-            rows[(size_t) l] = s ? window : ctx;
+            rows[(size_t) l] = s ? window + rows_extra : ctx;
             width[(size_t) l] = nkv * hd;
             const size_t bytes = (size_t) rows[(size_t) l] * (size_t) width[(size_t) l] * sizeof(float);
             if (cudaMalloc(&k[(size_t) l], bytes) != cudaSuccess ||
@@ -107,15 +116,18 @@ struct Gemma4KvCache {
     /// gemma4_kernels.cuh's header: the attended ABSOLUTE range for a q row at position p is
     /// [max(kv_start, p - window + 1), min(p, kv_start + n_kv - 1)]).
     ///
-    /// Derivation - SWA layer (window w, ring of w rows, position p >= 0): the cache must hold
-    /// exactly the last w positions [max(0, p - w + 1), p], so
-    ///     kv_start = max(0, p - w + 1),  n_kv = p + 1 - kv_start = min(p + 1, w),  ring = w.
+    /// Derivation - SWA layer (attention window w, ring of rows[l] >= w rows, position p >= 0): the
+    /// cache must hold exactly the last w positions [max(0, p - w + 1), p], so
+    ///     kv_start = max(0, p - w + 1),  n_kv = p + 1 - kv_start = min(p + 1, w).
     /// Then lo = max(kv_start, p - w + 1) = kv_start and hi = min(p, kv_start + n_kv - 1) = p
     /// (kv_start + n_kv - 1 = p): the attended range is [max(0, p - w + 1), p], the SWA window.
-    /// Cache index j holds absolute position kv_start + j and reads physical row
-    /// (kv_start + j) % w - exactly where write() put it (slot(l, pos) = pos % w).  Edge cases:
-    /// p < w - 1 -> kv_start 0, n_kv p + 1 (the history so far, no wrap yet); p = w - 1 -> the
-    /// ring first fills (0, w); p = w -> position 0 evicted (1, w).
+    /// The PHYSICAL ring is rows[l] (window + the batched-prefill margin, task 025), NOT the
+    /// attention window: cache index j holds absolute position kv_start + j and reads physical row
+    /// (kv_start + j) % rows[l] - exactly where write() put it (slot(l, pos) = pos % rows[l]).
+    /// With rows[l] = w (no margin) this is the task-013 shape bit for bit; with a margin the ring
+    /// simply holds older positions too, which a chunked prefill's early rows still need.
+    /// Edge cases: p < w - 1 -> kv_start 0, n_kv p + 1 (the history so far, no wrap yet);
+    /// p = w - 1 -> the ring first fills (0, w); p = w -> position 0 evicted (1, w).
     ///
     /// Full layer (linear, ring 0): kv_start = 0, n_kv = p + 1, ring = 0 - with the kernel's
     /// window 0 the attended range is [0, p], the whole history, over the linear cache.
@@ -123,7 +135,7 @@ struct Gemma4KvCache {
         if (swa[(size_t) l]) {
             *kv_start = (int) (pos - window + 1 > 0 ? pos - window + 1 : 0);
             *n_kv = (int) (pos + 1 < window ? pos + 1 : window);
-            *ring = (int) window;
+            *ring = (int) rows[(size_t) l];
         } else {
             *kv_start = 0;
             *n_kv = (int) (pos + 1);

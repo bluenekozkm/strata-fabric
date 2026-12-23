@@ -349,8 +349,16 @@ struct ExpertTier {
     /// cache's own verify_slot).  The RAM complement (--resident-budget-gib) backs the experts a full
     /// quota cannot admit, so those read RAM instead of the file.  Returns false with err when a fill
     /// or the read-back failed.
+    ///
+    /// st_gu / st_dn / st_stride_gu / st_stride_dn (task 025): an ALTERNATE staging arena - the
+    /// batched prefill's, sized n_expert slots per slab so one chunk's distinct misses all fit at
+    /// once (the k-slot default arena is the decode shape).  stage_i then indexes THAT arena with
+    /// the given strides.  All four null/zero (the default) = the tier's own stage_gu / stage_dn at
+    /// the max_gu / max_dn strides - the decode path, unchanged.
     bool resolve(int64_t l, int64_t e, int64_t stage_i, const LayerWeights& L, int64_t n_expert,
-                 const uint8_t** gu_out, const uint8_t** dn_out, std::string& err) {
+                 const uint8_t** gu_out, const uint8_t** dn_out, std::string& err,
+                 uint8_t* st_gu = nullptr, uint8_t* st_dn = nullptr,
+                 int64_t st_stride_gu = 0, int64_t st_stride_dn = 0) {
         // This layer's OWN slabs: the down slab's quantisation differs by layer, so the file offsets, the
         // slot fill and the RAM complement all use L's sizes, never a uniform guess.
         const int64_t gu_slab = L.gu_slab;
@@ -362,14 +370,18 @@ struct ExpertTier {
         }
         const uint8_t* file_gu = L.gate_up_exps + (size_t) e * (size_t) gu_slab;
         const uint8_t* file_dn = L.down_exps + (size_t) e * (size_t) dn_slab;
+        const int64_t gs = st_gu ? st_stride_gu : max_gu;   // the staging arena's gu slot stride
+        const int64_t ds = st_dn ? st_stride_dn : max_dn;   // and its down slot stride
+        uint8_t* gbase = st_gu ? st_gu : stage_gu;          // the arena (decode default: the tier's)
+        uint8_t* dbase = st_dn ? st_dn : stage_dn;
         if (!on) {   // --expert-cache 0: stage every routed expert (the pre-cache path's bytes)
             file_served++;
-            CK(cudaMemcpyAsync(stage_gu + (size_t) stage_i * (size_t) max_gu, file_gu,
+            CK(cudaMemcpyAsync(gbase + (size_t) stage_i * (size_t) gs, file_gu,
                                (size_t) gu_slab, cudaMemcpyHostToDevice, nullptr));
-            CK(cudaMemcpyAsync(stage_dn + (size_t) stage_i * (size_t) max_dn, file_dn,
+            CK(cudaMemcpyAsync(dbase + (size_t) stage_i * (size_t) ds, file_dn,
                                (size_t) dn_slab, cudaMemcpyHostToDevice, nullptr));
-            *gu_out = stage_gu + (size_t) stage_i * (size_t) max_gu;
-            *dn_out = stage_dn + (size_t) stage_i * (size_t) max_dn;
+            *gu_out = gbase + (size_t) stage_i * (size_t) gs;
+            *dn_out = dbase + (size_t) stage_i * (size_t) ds;
             staged++;
             return true;
         }
@@ -428,12 +440,12 @@ struct ExpertTier {
         }
         if (from_ram) ram_served++;
         else file_served++;
-        CK(cudaMemcpyAsync(stage_gu + (size_t) stage_i * (size_t) max_gu, src_gu,
+        CK(cudaMemcpyAsync(gbase + (size_t) stage_i * (size_t) gs, src_gu,
                            (size_t) gu_slab, cudaMemcpyHostToDevice, nullptr));
-        CK(cudaMemcpyAsync(stage_dn + (size_t) stage_i * (size_t) max_dn, src_dn,
+        CK(cudaMemcpyAsync(dbase + (size_t) stage_i * (size_t) ds, src_dn,
                            (size_t) dn_slab, cudaMemcpyHostToDevice, nullptr));
-        *gu_out = stage_gu + (size_t) stage_i * (size_t) max_gu;
-        *dn_out = stage_dn + (size_t) stage_i * (size_t) max_dn;
+        *gu_out = gbase + (size_t) stage_i * (size_t) gs;
+        *dn_out = dbase + (size_t) stage_i * (size_t) ds;
         staged++;
         return true;
     }
@@ -673,15 +685,31 @@ __global__ void __launch_bounds__(256) k_embed_scale(float* __restrict__ dst, co
         dst[i] = gemma4k::dev_dequant_elem(type, emb, (int64_t) tok * (int64_t) n + (int64_t) i) * scale;
 }
 
+/// The batched embedding (task 025): ONE BLOCK PER TOKEN, the same per-row dequant * scale as
+/// k_embed_scale - bit-identical rows, so the chunk's x is the per-position path's x.
+__global__ void __launch_bounds__(256) k_embed_scale_batch(float* __restrict__ dst, const uint8_t* __restrict__ emb,
+                                                           uint32_t type, const int32_t* __restrict__ toks, int n_tok,
+                                                           int n, float scale) {
+    const int b = blockIdx.x;
+    if (b >= n_tok) return;
+    const int64_t base = (int64_t) toks[b] * (int64_t) n;
+    float* drow = dst + (int64_t) b * (int64_t) n;
+    for (int i = threadIdx.x; i < n; i += 256)
+        drow[i] = gemma4k::dev_dequant_elem(type, emb, base + (int64_t) i) * scale;
+}
+
 /// dst[i] = dst[i] + (src[i] * scale) * w[i], scale = 1/sqrt(mean(src^2) + eps) - the post-attention
 /// residual fused: attn_out = x + rmsnorm(wo) * post_attention_norm.weight (host_reference.hpp:396-401;
 /// the norm itself is ops.cpp:3960-3978's shape - the square in f32, the sum in double, the weighted
-/// result (x * scale) * w left-associative).  One block.
+/// result (x * scale) * w left-associative).  ONE BLOCK PER ROW (task 025: the batched prefill runs
+/// n_rows of them; at n_rows = 1 this is the decode launch, bit-identical).
 __global__ void __launch_bounds__(256) k_rms_add(float* __restrict__ dst, const float* __restrict__ src,
                                                  const float* __restrict__ w, int n, float eps) {
     __shared__ double warp_part[8];
     __shared__ float scale_sh;
     const int tid = threadIdx.x;
+    dst += (int64_t) blockIdx.x * (int64_t) n;
+    src += (int64_t) blockIdx.x * (int64_t) n;
     double acc = 0.0;
     for (int i = tid; i < n; i += 256) {
         const float v = src[i];
@@ -704,13 +732,16 @@ __global__ void __launch_bounds__(256) k_rms_add(float* __restrict__ dst, const 
 
 /// The layer tail, fused: dst[i] = (dst[i] + (src[i] * scale) * w[i]) * los[0] - x = attn_out +
 /// rmsnorm(mlp) * post_ffw_norm.weight, then * layer_output_scale (host_reference.hpp:542-552; the
-/// scale is a single scalar multiply, los[0], gemma4.cpp:392-393).  One block.
+/// scale is a single scalar multiply, los[0], gemma4.cpp:392-393).  ONE BLOCK PER ROW (task 025:
+/// the batched prefill runs n_rows of them; at n_rows = 1 this is the decode launch, bit-identical).
 __global__ void __launch_bounds__(256) k_tail(float* __restrict__ dst, const float* __restrict__ src,
                                               const float* __restrict__ w, const float* __restrict__ los, int n,
                                               float eps) {
     __shared__ double warp_part[8];
     __shared__ float scale_sh;
     const int tid = threadIdx.x;
+    dst += (int64_t) blockIdx.x * (int64_t) n;
+    src += (int64_t) blockIdx.x * (int64_t) n;
     double acc = 0.0;
     for (int i = tid; i < n; i += 256) {
         const float v = src[i];
@@ -792,12 +823,25 @@ inline void embed_scale(float* dst, const void* emb, uint32_t type, int tok, int
     k_embed_scale<<<1, 256, 0, (cudaStream_t) stream>>>(dst, (const uint8_t*) emb, type, tok, n, scale);
 }
 
-inline void rms_add(float* dst, const float* src, const float* w, int n, float eps, void* stream) {
-    k_rms_add<<<1, 256, 0, (cudaStream_t) stream>>>(dst, src, w, n, eps);
+inline void embed_scale_batch(float* dst, const void* emb, uint32_t type, const int32_t* toks, int n_tok, int n,
+                              float scale, void* stream) {
+    if (n_tok <= 0) return;
+    const unsigned blocks = (unsigned)(n_tok < 65535 ? n_tok : 65535);
+    k_embed_scale_batch<<<blocks, 256, 0, (cudaStream_t) stream>>>(dst, (const uint8_t*) emb, type, toks, n_tok, n,
+                                                                   scale);
 }
 
-inline void tail(float* dst, const float* src, const float* w, const float* los, int n, float eps, void* stream) {
-    k_tail<<<1, 256, 0, (cudaStream_t) stream>>>(dst, src, w, los, n, eps);
+inline void rms_add(float* dst, const float* src, const float* w, int n, float eps, int n_rows,
+                    void* stream) {
+    if (n_rows <= 0) return;
+    // ONE BLOCK PER ROW (the grid is the row count; the kernel indexes rows by blockIdx.x)
+    k_rms_add<<<(unsigned)n_rows, 256, 0, (cudaStream_t) stream>>>(dst, src, w, n, eps);
+}
+
+inline void tail(float* dst, const float* src, const float* w, const float* los, int n, float eps,
+                 int n_rows, void* stream) {
+    if (n_rows <= 0) return;
+    k_tail<<<(unsigned)n_rows, 256, 0, (cudaStream_t) stream>>>(dst, src, w, los, n, eps);
 }
 
 inline void vec_add(float* dst, const float* src, int64_t n, void* stream) {
@@ -841,11 +885,47 @@ struct Session {
     std::vector<int32_t> ids_h;  // the router's top-k ids, host side (the tier resolves them)
     gemma4k::Gemma4KvCache kv;   // task 013: per-layer K/V - SWA ring (window rows) + full (ctx rows)
 
+    // ---- task 025: the batched prefill - the prompt runs in chunks of `batch` tokens through the
+    // same per-layer math as the decode path (block_forward_batch), the dequant amortised over the
+    // chunk.  `batch` = 1 (STRATA_PREFILL_BATCH=1, or the dump path) keeps the per-position path.
+    // The _b buffers are the chunk's activations; bst_gu / bst_dn the batch staging arena (n_expert
+    // slots per slab - one chunk's distinct misses all fit at once); bgu / bgd the pair-indexed
+    // pointer tables ([batch*k], (token, routing slot) order) the batched expert kernels read.
+    int batch = 256;
+    bool batch_on = false;
+    bool batch_ready = false;    // the staging arena is allocated (first batch MoE layer)
+    float *xb = nullptr, *hnb = nullptr, *qb = nullptr, *kb = nullptr, *vb = nullptr;
+    float *attnb = nullptr, *wob = nullptr, *h1b = nullptr, *mlpb = nullptr;
+    float *moe_inb = nullptr, *moe_outb = nullptr;
+    float *dgb = nullptr, *dub = nullptr, *dab = nullptr;   // dense FFN scratch [batch*n_ff_dense]
+    float *mab = nullptr, *mpb = nullptr;                   // expert act [batch*k*n_ff], part [batch*k*n_embd]
+    float *e_act1 = nullptr, *e_part1 = nullptr;           // the decode pair's expert scratch (k rows)
+    int32_t *idsb = nullptr, *posb = nullptr;
+    int32_t* tokb = nullptr;   // the chunk's token ids, device side [batch]
+    float* wtsb = nullptr;
+    const uint8_t** bgu = nullptr;   // device pair pointer tables [batch*k]
+    const uint8_t** bgd = nullptr;
+    uint8_t* bst_gu = nullptr;       // the staging arena [n_expert * max_gu] / [n_expert * max_dn]
+    uint8_t* bst_dn = nullptr;
+    std::vector<int32_t> ids_bh;     // the chunk's router ids, host side [batch*k]
+    std::vector<const uint8_t*> hbg_u, hbg_d;   // the pair tables, host side
+    std::vector<const uint8_t*> gu_of, dn_of;   // [n_expert] the resolved blob of each distinct expert
+    std::vector<int32_t> dedup_owner;           // [n_expert] the distinct index of each expert, -1 none
+    std::vector<int32_t> distinct;              // the chunk's distinct expert ids, in first-seen order
+    std::vector<int32_t> pos_h;                 // the chunk's positions, host side [batch]
+    std::vector<int32_t> tok_h;                 // the chunk's token ids, host side [batch]
+
     ~Session() {
         void** all[] = {(void**) &x, (void**) &hn, (void**) &head_in, (void**) &q, (void**) &k, (void**) &v,
                         (void**) &attn_buf, (void**) &wo, (void**) &h1, (void**) &mlp, (void**) &moe_out,
                         (void**) &moe_in, (void**) &logits, (void**) &ids, (void**) &wts, (void**) &pos,
-                        (void**) &top1, (void**) &dump_buf};
+                        (void**) &top1, (void**) &dump_buf,
+                        (void**) &xb, (void**) &hnb, (void**) &qb, (void**) &kb, (void**) &vb,
+                        (void**) &attnb, (void**) &wob, (void**) &h1b, (void**) &mlpb,
+                        (void**) &moe_inb, (void**) &moe_outb, (void**) &dgb, (void**) &dub,
+                        (void**) &dab, (void**) &mab, (void**) &mpb, (void**) &idsb, (void**) &posb,
+                        (void**) &tokb, (void**) &wtsb, (void**) &bgu, (void**) &bgd,
+                        (void**) &bst_gu, (void**) &bst_dn, (void**) &e_act1, (void**) &e_part1};
         // (void): a destructor cannot report a failed free (the house CK would exit(1) mid-unload)
         for (void** p : all)
             if (*p) (void) cudaFree(*p);
@@ -866,13 +946,50 @@ struct Session {
         fbuf(x, ne); fbuf(hn, ne); fbuf(head_in, ne); fbuf(q, max_q); fbuf(k, max_kv); fbuf(v, max_kv);
         fbuf(attn_buf, max_q); fbuf(wo, ne); fbuf(h1, ne); fbuf(mlp, ne); fbuf(moe_out, ne); fbuf(moe_in, ne);
         fbuf(logits, g.n_vocab);
+        // the decode pair's expert scratch (task 025: expert_ffn_gelu_ptrs now takes caller-owned
+        // act / part buffers; the decode path's are k rows)
+        fbuf(e_act1, g.n_expert_used * g.n_ff_exp);
+        fbuf(e_part1, g.n_expert_used * ne);
         CK(cudaMalloc(&ids, (size_t) g.n_expert_used * sizeof(int32_t)));
         CK(cudaMalloc(&wts, (size_t) g.n_expert_used * sizeof(float)));
         CK(cudaMalloc(&pos, sizeof(int32_t)));
         CK(cudaMalloc(&top1, sizeof(int32_t)));
         if (want_dump_layers) fbuf(dump_buf, g.n_layers * ne);
         ids_h.resize((size_t) g.n_expert_used);
-        return kv.open(g, ctx);
+
+        // ---- task 025: the batched prefill's buffers.  STRATA_PREFILL_BATCH overrides the chunk
+        // size (clamped [1, 2048]); 1 = the per-position path.  The SWA ring's extra rows are the
+        // chunk's margin (kv.open below): a chunk of n positions needs every row's window alive.
+        const char* be = std::getenv("STRATA_PREFILL_BATCH");
+        if (be && be[0] != '\0') {
+            const long v = std::strtol(be, nullptr, 10);
+            if (v > 0) batch = (int) std::min<long>(v, 2048);
+        }
+        batch_on = batch > 1;
+        if (batch_on) {
+            const int64_t B = batch;
+            fbuf(xb, B * ne); fbuf(hnb, B * ne); fbuf(attnb, B * max_q); fbuf(qb, B * max_q);
+            fbuf(kb, B * max_kv); fbuf(vb, B * max_kv); fbuf(wob, ne * B); fbuf(h1b, B * ne);
+            fbuf(mlpb, B * ne); fbuf(moe_inb, B * ne); fbuf(moe_outb, B * ne);
+            fbuf(dgb, B * g.n_ff_dense); fbuf(dub, B * g.n_ff_dense); fbuf(dab, B * g.n_ff_dense);
+            fbuf(mab, B * g.n_expert_used * g.n_ff_exp); fbuf(mpb, B * g.n_expert_used * ne);
+            CK(cudaMalloc(&idsb, (size_t) B * g.n_expert_used * sizeof(int32_t)));
+            CK(cudaMalloc(&wtsb, (size_t) B * g.n_expert_used * sizeof(float)));
+            CK(cudaMalloc(&posb, (size_t) B * sizeof(int32_t)));
+            CK(cudaMalloc(&tokb, (size_t) B * sizeof(int32_t)));
+            CK(cudaMalloc((void**) &bgu, (size_t) B * g.n_expert_used * sizeof(const uint8_t*)));
+            CK(cudaMalloc((void**) &bgd, (size_t) B * g.n_expert_used * sizeof(const uint8_t*)));
+            ids_bh.resize((size_t) B * g.n_expert_used);
+            hbg_u.resize((size_t) B * g.n_expert_used);
+            hbg_d.resize((size_t) B * g.n_expert_used);
+            gu_of.resize((size_t) g.n_expert);
+            dn_of.resize((size_t) g.n_expert);
+            dedup_owner.resize((size_t) g.n_expert);
+            pos_h.resize((size_t) B);
+            tok_h.resize((size_t) B);
+        }
+        // the ring's margin: rows_extra >= batch - 1 keeps every chunk row's window alive (kv_cache.hpp)
+        return kv.open(g, ctx, batch_on ? batch : 0);
     }
 };
 
@@ -946,7 +1063,7 @@ void block_forward(const Model& m, Session& s, int64_t l, int pos) {
 
     // ---- wo -> post_attention_norm + residual ----
     matvec_dequant(s.attn_buf, L.attn_o, L.attn_o_type, s.wo, ne, nh * hd, nullptr);
-    rms_add(s.x, s.wo, L.post_attention_norm, ne, eps, nullptr);   // s.x = attn_out from here on
+    rms_add(s.x, s.wo, L.post_attention_norm, ne, eps, 1, nullptr);   // s.x = attn_out from here on
     if (g_ph.on) ph_mark(g_ph.attn);
 
     // ---- the shared (dense) FFN ----
@@ -991,7 +1108,8 @@ void block_forward(const Model& m, Session& s, int64_t l, int pos) {
         if (g_ph.on) { ph_mark(g_ph.host); ++g_ph.n_moe; }
         gemma4k::expert_ffn_gelu_ptrs(s.moe_in, s.tier.gu_ptrs, L.gate_up_exps_type, s.tier.dn_ptrs,
                                       L.down_exps_type, L.down_exps_scale, s.ids, s.wts, ne,
-                                      (int) g.n_ff_exp, (int) g.n_expert_used, s.moe_out, nullptr);
+                                      (int) g.n_ff_exp, (int) g.n_expert_used, 1, s.e_act1,
+                                      s.e_part1, s.moe_out, nullptr);
         if (g_ph.on) ph_mark(g_ph.expert);
         // post_ffw_norm_2 on the expert sum, then mlp + moe (:531-537)
         gemma4k::rms_norm_f32(s.moe_out, s.moe_out, L.post_ffw_norm_2, 1, ne, eps, nullptr);
@@ -999,7 +1117,156 @@ void block_forward(const Model& m, Session& s, int64_t l, int pos) {
     }
 
     // ---- the layer tail: post_ffw_norm + residual + layer_output_scale ----
-    tail(s.x, s.mlp, L.post_ffw_norm, L.layer_output_scale, ne, eps, nullptr);
+    tail(s.x, s.mlp, L.post_ffw_norm, L.layer_output_scale, ne, eps, 1, nullptr);
+    if (g_ph.on) { ph_mark(g_ph.tail); ++g_ph.n_pos; }
+}
+
+/// One transformer block over a CHUNK of tokens (task 025): block_forward's op for op, at n_tok
+/// rows.  Every step is the decode kernel at its batch shape - the SAME partition, the SAME *_rn
+/// dequant chain, the SAME wsum_f tree - so each row's output is bit-identical to the per-position
+/// path's (tests/gemma4/batch_test.cpp pins the kernels; the engine's greedy tokens then equal the
+/// per-position path's by construction).  What the chunk buys: the weight dequant amortises over
+/// the tokens (matmul_dequant's shared-staged W chunks, BT=32 tiles), the per-layer host
+/// round-trips happen ONCE per chunk (the ids D2H + the pair tables H2D), and the expert kernels
+/// fill the card (n_tok*k*b blocks instead of k*b).  s.xb holds [n_tok][n_embd]; s.posb the
+/// chunk's absolute positions; the cache append + attention follow the chunk's contract:
+/// kv_write_batch stores each row at slot(pos), and attn_fwd_f32 gets kv_start 0 with n_kv up to
+/// the chunk's last position - the kernel's per-row lo/hi then reads exactly each row's window
+/// (SWA) or history (full), over the ring sized window + batch (kv_cache.hpp's rows_extra).
+// --------------------------------------------------------------------------------------------
+void block_forward_batch(const Model& m, Session& s, int64_t l, int n_tok, int64_t pos0) {
+    const LayerWeights& L = m.layers[(size_t) l];
+    const strata::gemma4::Gemma4Geometry& g = m.g;
+    const int ne = (int) g.n_embd;
+    const int nh = (int) g.n_head;
+    const int nkv = (int) L.n_head_kv;
+    const int hd = (int) L.head_dim;
+    const int nr = (int) L.n_rot;
+    const int k = (int) g.n_expert_used;
+    const float eps = (float) g.rms_eps;
+    const float* factors = (!L.is_swa && m.rope_freqs) ? m.rope_freqs : nullptr;
+    if (g_ph.on) g_ph.t = Clock::now();
+
+    // ---- attention: norm -> Q -> per-head norm + RoPE (one block per row, n_tok*nh rows) ----
+    gemma4k::rms_norm_f32(s.xb, s.hnb, L.attn_norm, n_tok, ne, eps, nullptr);
+    gemma4k::matmul_dequant(s.hnb, L.attn_q, L.attn_q_type, s.qb, n_tok, nh * hd, ne, nullptr);
+    gemma4k::rms_norm_f32(s.qb, s.qb, L.attn_q_norm, n_tok * nh, hd, eps, nullptr);
+    gemma4k::rope_f32(s.qb, s.posb, n_tok, nh, nr, L.rope_base, factors, hd, nullptr);
+
+    // ---- K, then V: the attn_v projection on an SWA layer, the RAW K projection on a full layer
+    // (the copy is one contiguous D2D - the chunk's rows are adjacent) ----
+    gemma4k::matmul_dequant(s.hnb, L.attn_k, L.attn_k_type, s.kb, n_tok, nkv * hd, ne, nullptr);
+    if (L.is_swa) {
+        gemma4k::matmul_dequant(s.hnb, L.attn_v, L.attn_v_type, s.vb, n_tok, nkv * hd, ne, nullptr);
+    } else {
+        CK(cudaMemcpyAsync(s.vb, s.kb, (size_t) n_tok * (size_t) nkv * (size_t) hd * 4,
+                           cudaMemcpyDeviceToDevice));
+    }
+    gemma4k::rms_norm_f32(s.kb, s.kb, L.attn_k_norm, n_tok * nkv, hd, eps, nullptr);
+    gemma4k::rope_f32(s.kb, s.posb, n_tok, nkv, nr, L.rope_base, factors, hd, nullptr);
+    gemma4k::rms_norm_f32(s.vb, s.vb, nullptr, n_tok * nkv, hd, eps, nullptr);   // V: UNWEIGHTED, no RoPE
+
+    // ---- the cache append + attention: every row at its own slot, the kernel's per-row lo/hi
+    // reading each row's window (kv_start 0, n_kv up to the chunk's last position) ----
+    const int ring = L.is_swa ? (int) s.kv.rows[(size_t) l] : 0;
+    gemma4k::kv_write_batch(s.kb, s.vb, s.kv.k[(size_t) l], s.kv.v[(size_t) l], s.posb,
+                            (int) s.kv.width[(size_t) l], (int) s.kv.width[(size_t) l], ring, n_tok,
+                            nullptr);
+    gemma4k::attn_fwd_f32(s.qb, s.kv.k[(size_t) l], s.kv.v[(size_t) l], s.attnb, s.posb, n_tok * nh,
+                          (int) (pos0 + n_tok), nh, nkv, hd, L.is_swa ? (int) g.sliding_window : 0,
+                          0, ring, nullptr);
+
+    // ---- wo -> post_attention_norm + residual ----
+    gemma4k::matmul_dequant(s.attnb, L.attn_o, L.attn_o_type, s.wob, n_tok, ne, nh * hd, nullptr);
+    rms_add(s.xb, s.wob, L.post_attention_norm, ne, eps, n_tok, nullptr);   // s.xb = attn_out from here
+    if (g_ph.on) ph_mark(g_ph.attn);
+
+    // ---- the shared (dense) FFN: the decode pair's math at n_tok tokens ----
+    gemma4k::rms_norm_f32(s.xb, s.h1b, L.ffn_norm, n_tok, ne, eps, nullptr);
+    gemma4k::dense_ffn_gelu_batch(s.h1b, L.ffn_gate, L.ffn_gate_type, L.ffn_up, L.ffn_up_type,
+                                  L.ffn_down, L.ffn_down_type, ne, (int) g.n_ff_dense, n_tok, s.dgb,
+                                  s.dub, s.dab, s.mlpb, nullptr);
+    if (g_ph.on) ph_mark(g_ph.dense);
+
+    // ---- the MoE branch: the router at n_tok rows, then the chunk's distinct experts resolved
+    // ONCE each and the pair tables gathered - (token, routing slot) order, the batched expert
+    // kernels' contract ----
+    if (L.router_inp) {
+        gemma4k::rms_norm_f32(s.mlpb, s.mlpb, L.post_ffw_norm_1, n_tok, ne, eps, nullptr);
+        gemma4k::rms_norm_f32(s.xb, s.moe_inb, L.pre_ffw_norm_2, n_tok, ne, eps, nullptr);
+        gemma4k::router_gemma4_multi(s.xb, L.router_inp, L.router_scale, ne, (int) g.n_expert, k, eps,
+                                     s.idsb, s.wtsb, n_tok, nullptr);
+        // the staging arena: n_expert slots per slab - one chunk's distinct misses ALL fit at once
+        // (the tier's k-slot arena is the decode shape).  Allocated on the first batch MoE layer.
+        if (!s.batch_ready) {
+            const size_t gu_b = (size_t) g.n_expert * (size_t) s.tier.max_gu;
+            const size_t dn_b = (size_t) g.n_expert * (size_t) s.tier.max_dn;
+            cudaError_t e1 = cudaMalloc(&s.bst_gu, gu_b);
+            cudaError_t e2 = e1 == cudaSuccess ? cudaMalloc(&s.bst_dn, dn_b) : e1;
+            if (e1 != cudaSuccess || e2 != cudaSuccess) {
+                std::fprintf(stderr,
+                             "strata-gemma4: the batched prefill's staging arena needs %.0f MiB of free "
+                             "VRAM and could not be allocated (%s): raise --vram-reserve-mib or set "
+                             "STRATA_PREFILL_BATCH=1\n",
+                             (double) (gu_b + dn_b) / (1024.0 * 1024.0), cudaGetErrorString(e1));
+                std::exit(1);
+            }
+            s.batch_ready = true;
+        }
+        // the chunk's ids to the host; the distinct experts resolved once each (a hit's VRAM slot,
+        // or the arena-staged blob of a miss - the tier's fills queue on stream 0, ordered before
+        // this layer's kernel); the pair tables gathered and uploaded
+        CK(cudaMemcpy(s.ids_bh.data(), s.idsb, (size_t) n_tok * (size_t) k * sizeof(int32_t),
+                      cudaMemcpyDeviceToHost));
+        std::fill(s.dedup_owner.begin(), s.dedup_owner.end(), -1);
+        s.distinct.clear();
+        for (int64_t i = 0; i < (int64_t) n_tok * k; ++i) {
+            const int32_t e = s.ids_bh[(size_t) i];
+            if (e < 0 || e >= (int32_t) g.n_expert) {   // the router's NaN-id guard, resolve()'s own
+                std::fprintf(stderr,
+                             "strata-gemma4: routed expert id %d is outside [0, %lld)\n", e,
+                             (long long) g.n_expert);
+                std::exit(1);
+            }
+            if (s.dedup_owner[(size_t) e] < 0) {
+                s.dedup_owner[(size_t) e] = (int32_t) s.distinct.size();
+                s.distinct.push_back(e);
+            }
+        }
+        std::string terr;
+        for (size_t d = 0; d < s.distinct.size(); ++d) {
+            const int64_t e = s.distinct[d];
+            const uint8_t *gu = nullptr, *dn = nullptr;
+            if (!s.tier.resolve(l, e, (int64_t) d, L, g.n_expert, &gu, &dn, terr, s.bst_gu,
+                                s.bst_dn, s.tier.max_gu, s.tier.max_dn)) {
+                std::fprintf(stderr, "strata-gemma4: expert tier resolve(layer %lld, expert %lld) failed: %s\n",
+                             (long long) l, (long long) e, terr.c_str());
+                std::exit(1);
+            }
+            s.gu_of[(size_t) e] = gu;
+            s.dn_of[(size_t) e] = dn;
+        }
+        for (int64_t i = 0; i < (int64_t) n_tok * k; ++i) {
+            const int32_t e = s.ids_bh[(size_t) i];
+            s.hbg_u[(size_t) i] = s.gu_of[(size_t) e];
+            s.hbg_d[(size_t) i] = s.dn_of[(size_t) e];
+        }
+        CK(cudaMemcpy(s.bgu, s.hbg_u.data(), (size_t) n_tok * (size_t) k * sizeof(const uint8_t*),
+                      cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(s.bgd, s.hbg_d.data(), (size_t) n_tok * (size_t) k * sizeof(const uint8_t*),
+                      cudaMemcpyHostToDevice));
+        if (g_ph.on) { ph_mark(g_ph.host); ++g_ph.n_moe; }
+        gemma4k::expert_ffn_gelu_ptrs(s.moe_inb, s.bgu, L.gate_up_exps_type, s.bgd, L.down_exps_type,
+                                      L.down_exps_scale, s.idsb, s.wtsb, ne, (int) g.n_ff_exp, k,
+                                      n_tok, s.mab, s.mpb, s.moe_outb, nullptr);
+        if (g_ph.on) ph_mark(g_ph.expert);
+        // post_ffw_norm_2 on the expert sum, then mlp + moe (:531-537)
+        gemma4k::rms_norm_f32(s.moe_outb, s.moe_outb, L.post_ffw_norm_2, n_tok, ne, eps, nullptr);
+        vec_add(s.mlpb, s.moe_outb, (int64_t) n_tok * (int64_t) ne, nullptr);
+    }
+
+    // ---- the layer tail: post_ffw_norm + residual + layer_output_scale ----
+    tail(s.xb, s.mlpb, L.post_ffw_norm, L.layer_output_scale, ne, eps, n_tok, nullptr);
     if (g_ph.on) { ph_mark(g_ph.tail); ++g_ph.n_pos; }
 }
 
@@ -1091,10 +1358,41 @@ GenResult generate(const Model& m, Session& s, const std::vector<int32_t>& ids, 
 
     int64_t p_done = 0;
     const auto t0 = Clock::now();
-    for (; p_done < P; ++p_done) {
-        if (stop && stop->load()) { r.cancelled = true; break; }
-        run_position(ids[(size_t) p_done], (int) p_done);
-        if (fl) write_layers();
+    // task 025: the prompt runs in CHUNKS of s.batch tokens (block_forward_batch) unless a dump
+    // file is open - the dumps are per-position rows, and the parity tooling reads them position by
+    // position.  STRATA_PREFILL_BATCH=1 also keeps the per-position path (the kernels' batch shapes
+    // are pinned equal by tests/gemma4/batch_test.cpp; this is the escape hatch).
+    const bool use_batch = s.batch_on && !fl && !ff;
+    int last_chunk = 0;
+    if (use_batch) {
+        while (p_done < P) {
+            if (stop && stop->load()) { r.cancelled = true; break; }
+            const int n_tok = (int) std::min<int64_t>((int64_t) s.batch, P - p_done);
+            for (int t = 0; t < n_tok; ++t) {
+                s.pos_h[(size_t) t] = (int32_t) (p_done + t);
+                s.tok_h[(size_t) t] = ids[(size_t) (p_done + t)];
+            }
+            CK(cudaMemcpy(s.posb, s.pos_h.data(), (size_t) n_tok * sizeof(int32_t),
+                          cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(s.tokb, s.tok_h.data(), (size_t) n_tok * sizeof(int32_t),
+                          cudaMemcpyHostToDevice));
+            embed_scale_batch(s.xb, m.token_embd, m.token_embd_type, s.tokb, n_tok, (int) g.n_embd,
+                              emb_scale, nullptr);
+            for (int64_t l = 0; l < g.n_layers; ++l) block_forward_batch(m, s, l, n_tok, p_done);
+            last_chunk = n_tok;
+            p_done += n_tok;
+        }
+        if (p_done > 0 && last_chunk > 0) {
+            // the decode loop reads s.x: the chunk's LAST row is the prompt's final hidden state
+            CK(cudaMemcpyAsync(s.x, s.xb + (int64_t) (last_chunk - 1) * (size_t) g.n_embd,
+                               (size_t) g.n_embd * 4, cudaMemcpyDeviceToDevice));
+        }
+    } else {
+        for (; p_done < P; ++p_done) {
+            if (stop && stop->load()) { r.cancelled = true; break; }
+            run_position(ids[(size_t) p_done], (int) p_done);
+            if (fl) write_layers();
+        }
     }
     r.prompt_ms = ms_since(t0);
     if (on_prompt) on_prompt(p_done, r.prompt_ms);
@@ -1173,6 +1471,8 @@ int serve(const Model& m, int ctx, int64_t expert_cache_slots, double resident_g
         return 1;
     }
     report_tier(sess);
+    if (sess.batch_on)
+        std::fprintf(stderr, "strata-gemma4: prefill batch: %d tokens/chunk\n", sess.batch);
 
     // the reader: a detached thread owns stdin (raw read(2) - see the block comment above).  STOP
     // sets the flag; anything else queues; EOF ends the engine.  What the thread touches is the
@@ -1442,6 +1742,8 @@ int strata::gemma4::run(int argc, char** argv) {
         return 1;
     }
     report_tier(sess);
+    if (sess.batch_on)
+        std::fprintf(stderr, "strata-gemma4: prefill batch: %d tokens/chunk\n", sess.batch);
     // task 014: the prompt + greedy loop is generate()'s - the same code --serve runs per request,
     // the refactor value-preserving (the dumps and --force's rule ride with it)
     const GenResult r = generate(m, sess, ids, n_gen, forced, ff, fl, nullptr, {}, {});

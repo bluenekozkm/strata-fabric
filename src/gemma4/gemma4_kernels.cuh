@@ -1151,15 +1151,18 @@ __global__ void __launch_bounds__(256) k_expert_act_ids(const float* __restrict_
 __global__ void __launch_bounds__(256) k_expert_act_ptrs(const float* __restrict__ h2,
                                                          const uint8_t* const* __restrict__ gu_ptrs,
                                                          uint32_t gu_type, int n_embd, int n_ff,
-                                                         int b, float* __restrict__ act_buf) {
+                                                         int b, int k,
+                                                         float* __restrict__ act_buf) {
     extern __shared__ float smem[];   // hs[n_embd]
     float* hs = smem;
     const int tid = threadIdx.x;
-    for (int i = tid; i < n_embd; i += 256) hs[i] = h2[i];
+    // PAIR-INDEXED (task 025): s2 = (token, routing slot), [0, n_tokens*k); the grid is
+    // n_tokens*k*b blocks.  At n_tokens = 1 this is the decode shape exactly (token 0, s2 = s).
+    const int s2 = blockIdx.x / b;
+    for (int i = tid; i < n_embd; i += 256) hs[i] = h2[(size_t)(s2 / k) * (size_t)n_embd + i];
     __syncthreads();
-    const int s = blockIdx.x / b;
-    ffn_act_rows(gu_type, gu_ptrs[s], 0, gu_type, gu_ptrs[s], (int64_t)n_ff * (int64_t)n_embd, hs,
-                 act_buf + (size_t)s * (size_t)n_ff, blockIdx.x - s * b, b, n_ff, n_embd, tid >> 5,
+    ffn_act_rows(gu_type, gu_ptrs[s2], 0, gu_type, gu_ptrs[s2], (int64_t)n_ff * (int64_t)n_embd, hs,
+                 act_buf + (size_t)s2 * (size_t)n_ff, blockIdx.x - s2 * b, b, n_ff, n_embd, tid >> 5,
                  tid & 31);
 }
 
@@ -1214,16 +1217,18 @@ __global__ void __launch_bounds__(256) k_expert_down_ptrs(const uint8_t* const* 
                                                           const float* __restrict__ act_buf,
                                                           int n_embd, int n_ff, int b,
                                                           float* __restrict__ part) {
-    extern __shared__ float act[];   // this expert's act[n_ff]
+    extern __shared__ float act[];   // this pair's act[n_ff]
     const int tid = threadIdx.x;
-    const int s = blockIdx.x / b;
-    for (int r = tid; r < n_ff; r += 256) act[r] = act_buf[(size_t)s * (size_t)n_ff + r];
+    // PAIR-INDEXED (task 025): s2 = (token, routing slot), [0, n_tokens*k); ids / weights are the
+    // same-shaped arrays.  At n_tokens = 1 this is the decode shape exactly (s2 = s).
+    const int s2 = blockIdx.x / b;
+    for (int r = tid; r < n_ff; r += 256) act[r] = act_buf[(size_t)s2 * (size_t)n_ff + r];
     __syncthreads();
-    const int c = blockIdx.x - s * b;
-    const float sc = down_scales ? down_scales[ids[s]] : 1.0f;   // :525 (ids: the scale lookup)
-    const uint8_t* dn = dn_ptrs[s];
-    float* out_s = part + (size_t)s * (size_t)n_embd;
-    const float w = weights[s];
+    const int c = blockIdx.x - s2 * b;
+    const float sc = down_scales ? down_scales[ids[s2]] : 1.0f;   // :525 (ids: the scale lookup)
+    const uint8_t* dn = dn_ptrs[s2];
+    float* out_s = part + (size_t)s2 * (size_t)n_embd;
+    const float w = weights[s2];
     // WARP-PER-OUTPUT (the qwen4 bf16_gemv_warp shape): the block's 8 warps take the n_embd rows in
     // warp-stride order and each row's n_ff dot is split across 32 lanes (r, r+32, ...), so the
     // quantised row reads COALESCED and the chain is n_ff/32 steps per lane.  The old one-thread-per-
@@ -1243,12 +1248,19 @@ __global__ void __launch_bounds__(256) k_expert_down_ptrs(const uint8_t* const* 
 /// accumulation (host_reference.hpp:517-528).  One thread per output; the k reads are stream-ordered
 /// AFTER every K2 store (separate launches), so no sync is needed inside the kernel.
 __global__ void __launch_bounds__(256) k_expert_fold(const float* __restrict__ part, int n_embd,
-                                                     int k, float* __restrict__ out) {
-    for (int o = blockIdx.x * 256 + threadIdx.x; o < n_embd; o += gridDim.x * 256) {
+                                                     int k, int n_tokens, float* __restrict__ out) {
+    // PAIR-INDEXED (task 025): out is [n_tokens][n_embd]; token t's chain runs over its k slots in
+    // ROUTING ORDER, starting from 0 - bit-identical to the oracle's sequential moe accumulation
+    // (host_reference.hpp:517-528) and to the decode fold at n_tokens = 1.
+    const int64_t total = (int64_t)n_tokens * (int64_t)n_embd;
+    for (int64_t i = (int64_t)blockIdx.x * 256 + threadIdx.x; i < total;
+         i += (int64_t)gridDim.x * 256) {
+        const int64_t token = i / (int64_t)n_embd;
+        const int64_t o = i - token * (int64_t)n_embd;
         float acc = 0.0f;
         for (int s = 0; s < k; ++s)
-            acc = __fadd_rn(acc, part[(size_t)s * (size_t)n_embd + o]);   // :517-528, routing order
-        out[o] = acc;
+            acc = __fadd_rn(acc, part[((size_t)token * (size_t)k + (size_t)s) * (size_t)n_embd + o]);
+        out[i] = acc;   // :517-528, routing order
     }
 }
 
@@ -1274,7 +1286,7 @@ inline void expert_ffn_gelu(const float* h2, const void* gate_up, uint32_t gu_ty
         h2, (const uint8_t*)gate_up, gu_type, ids, n_embd, n_ff, b, act_buf);
     k_expert_down_ids<<<k * b, 256, n_ff * (int)sizeof(float), (cudaStream_t)stream>>>(
         (const uint8_t*)down, dn_type, down_scales, ids, weights, act_buf, n_embd, n_ff, b, part);
-    k_expert_fold<<<(n_embd + 255) / 256, 256, 0, (cudaStream_t)stream>>>(part, n_embd, k, out);
+    k_expert_fold<<<(n_embd + 255) / 256, 256, 0, (cudaStream_t)stream>>>(part, n_embd, k, 1, out);
 }
 
 /// The expert-tier launch (k_expert_act_ptrs / k_expert_down_ptrs): gu_ptrs / dn_ptrs are DEVICE
@@ -1283,20 +1295,27 @@ inline void expert_ffn_gelu(const float* h2, const void* gate_up, uint32_t gu_ty
 inline void expert_ffn_gelu_ptrs(const float* h2, const uint8_t* const* gu_ptrs, uint32_t gu_type,
                                  const uint8_t* const* dn_ptrs, uint32_t dn_type,
                                  const float* down_scales, const int32_t* ids,
-                                 const float* weights, int n_embd, int n_ff, int k, float* out,
-                                 void* stream) {
+                                 const float* weights, int n_embd, int n_ff, int k, int n_tokens,
+                                 float* act_buf, float* part, float* out, void* stream) {
     if (!h2 || !gu_ptrs || !dn_ptrs || !ids || !weights || !out || n_embd <= 0 || n_ff <= 0 ||
-        k <= 0)
+        k <= 0 || n_tokens <= 0)
         return;
-    float* scr = ffn_scratch((size_t)k * ((size_t)n_embd + (size_t)n_ff));
-    float* act_buf = scr;
-    float* part = scr + (size_t)k * (size_t)n_ff;
+    // PAIR-INDEXED (task 025): the launch covers n_tokens tokens x k routed slots.  gu_ptrs /
+    // dn_ptrs / ids / weights are [n_tokens * k] arrays in (token, routing slot) order; act_buf is
+    // [n_tokens * k][n_ff], part is [n_tokens * k][n_embd] - BOTH caller-owned (the Session sizes
+    // them for the prefill batch; the decode path passes n_tokens = 1 and its first slice).  The
+    // arithmetic is the decode pair's, unchanged - the parity test pins batch == single.
     const int b = ffn_blocks_per_expert(k);
-    k_expert_act_ptrs<<<k * b, 256, n_embd * (int)sizeof(float), (cudaStream_t)stream>>>(
-        h2, gu_ptrs, gu_type, n_embd, n_ff, b, act_buf);
-    k_expert_down_ptrs<<<k * b, 256, n_ff * (int)sizeof(float), (cudaStream_t)stream>>>(
-        dn_ptrs, dn_type, down_scales, ids, weights, act_buf, n_embd, n_ff, b, part);
-    k_expert_fold<<<(n_embd + 255) / 256, 256, 0, (cudaStream_t)stream>>>(part, n_embd, k, out);
+    k_expert_act_ptrs<<<(unsigned)(n_tokens * k * b), 256, n_embd * (int)sizeof(float),
+                        (cudaStream_t)stream>>>(h2, gu_ptrs, gu_type, n_embd, n_ff, b, k,
+                                                act_buf);
+    k_expert_down_ptrs<<<(unsigned)(n_tokens * k * b), 256, n_ff * (int)sizeof(float),
+                         (cudaStream_t)stream>>>(dn_ptrs, dn_type, down_scales, ids, weights, act_buf,
+                                                 n_embd, n_ff, b, part);
+    const int64_t total = (int64_t)n_tokens * (int64_t)n_embd;
+    const int64_t want = (total + 255) / 256;
+    k_expert_fold<<<(unsigned)(want < 65535 ? want : 65535), 256, 0, (cudaStream_t)stream>>>(
+        part, n_embd, k, n_tokens, out);
 }
 
 /// The shared-branch (dense) FFN, decode (ONE token), MULTI-BLOCK (task 024) - the same split as
@@ -1358,6 +1377,213 @@ inline void dense_ffn_gelu(const float* h, const void* gate, uint32_t g_type, co
         h, (const uint8_t*)gate, g_type, (const uint8_t*)up, u_type, n_embd, n_ff, b, act_buf);
     k_dense_down<<<b, 256, n_ff * (int)sizeof(float), (cudaStream_t)stream>>>(
         (const uint8_t*)down, d_type, act_buf, n_embd, n_ff, b, out);
+}
+
+// --------------------------------------------------------------------------------------------
+// Batched prefill (task 025): the prompt runs in chunks of tokens through the SAME per-layer math
+// as the decode path, and these are the batch-shaped kernels the chunk needs.  The contract that
+// keeps this safe: every kernel here computes each output element with warp_dot_typed's EXACT
+// shape - the lane-stride-32 partition, the per-lane sequential accumulation over (superblock, m),
+// the wsum_f tree at the end, the same *_rn dequant expressions - so a batched output is
+// BIT-IDENTICAL to the decode kernel's for the same row (tests/gemma4/batch_test.cpp pins it, and
+// the engine's greedy tokens are then the per-position path's tokens by construction).  What the
+// batching buys is the DEQUANT amortisation: one weight row's chunk is dequantised into shared
+// once per BT-token tile instead of once per token, the dequant being the matvec / dense-FFN
+// bottleneck (the profile: ~460 G elem/s, the ALU wall for on-the-fly Q4_K).
+// --------------------------------------------------------------------------------------------
+
+/// y[t][o] = sum_i dequant(W[o][i]) * x[t][i] for a TILE of tokens - WARP-PER-ROW over the o's,
+/// shared-staged x tile, shared-staged dequantised W chunk.  BT = 32 tokens per b-tile (one
+/// accumulator per lane, the dequant amortisation), KT = 256 elements per chunk (the Q4_K / Q6_K
+/// superblock; a partial last chunk falls to the generic per-element dequant - same values).  Grid:
+/// (n_out + 7) / 8 blocks, 256 threads, 40 KiB shared (opt-in).
+__global__ void __launch_bounds__(256) k_matmul_dequant(const float* __restrict__ x,
+                                                        const uint8_t* __restrict__ w, uint32_t type,
+                                                        float* __restrict__ y, int n_tok, int n_out,
+                                                        int n_in) {
+    constexpr int BT = 32, KT = 256;
+    extern __shared__ float smem[];   // x_sh[BT*KT], then w_sh[8*KT]
+    float* x_sh = smem;
+    float* w_sh = smem + BT * KT;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int o = blockIdx.x * 8 + warp;
+    const int64_t row_bytes = quant_blob_bytes(type, n_in);
+    const uint8_t* wrow = (o < n_out) ? w + (int64_t) o * row_bytes : nullptr;
+    float acc[BT];
+#pragma unroll
+    for (int b = 0; b < BT; ++b) acc[b] = 0.0f;
+    for (int bt0 = 0; bt0 < n_tok; bt0 += BT) {
+        const int nb = (n_tok - bt0) < BT ? (n_tok - bt0) : BT;
+        for (int c0 = 0; c0 < n_in; c0 += KT) {
+            const int ce = (n_in - c0) < KT ? (n_in - c0) : KT;   // this chunk's element count
+            // the x tile: nb rows x ce elements, coalesced (every thread of the block, all warps)
+            for (int r = 0; r < nb; ++r)
+                for (int i = threadIdx.x; i < ce; i += 256)
+                    x_sh[r * KT + i] = x[(int64_t)(bt0 + r) * (int64_t)n_in + c0 + i];
+            __syncthreads();
+            // the warp's row chunk into ITS shared row: lane takes elements lane + 32*m (m = 0..7),
+            // warp_dot_typed's partition, with warp_dot_typed's per-type dequant expressions - the
+            // values are bit-identical to what the decode kernels dequantise on the fly.
+            float* wr = w_sh + warp * KT;
+            if (o < n_out && ce == KT) {
+                if (type == kTypeQ4_K) {
+                    const uint8_t* bl = wrow + (int64_t)(c0 >> 8) * 144;
+                    const float d = dev_fp16_to_fp32(dev_read_u16(bl));
+                    const float mn = dev_fp16_to_fp32(dev_read_u16(bl + 2));
+                    const uint8_t* scales = bl + 4;
+                    const uint8_t* q = bl + 16;
+#pragma unroll
+                    for (int m = 0; m < 8; ++m) {
+                        uint8_t sc, mm;
+                        dev_get_scale_min_k4(m, scales, sc, mm);
+                        const float d1 = d * (float)sc, m1 = mn * (float)mm;
+                        const uint8_t qb = q[(m >> 1) * 32 + lane];
+                        const float code = (float)((m & 1) ? (qb >> 4) : (qb & 0x0F));
+                        wr[lane + 32 * m] = __fsub_rn(__fmul_rn(d1, code), m1);
+                    }
+                } else if (type == kTypeQ6_K) {
+                    const uint8_t* bl = wrow + (int64_t)(c0 >> 8) * 210;
+                    const uint8_t* ql = bl;
+                    const uint8_t* qh = bl + 128;
+                    const int8_t* sc8 = (const int8_t*)(bl + 192);
+                    const float d = dev_fp16_to_fp32(dev_read_u16(bl + 208));
+                    const int is = lane >> 4;
+#pragma unroll
+                    for (int m = 0; m < 8; ++m) {
+                        const int nhalf = m >> 2;
+                        const uint8_t qb = ql[nhalf * 64 + lane + 32 * (m & 1)];
+                        const int nib = (m & 2) ? (qb >> 4) : (qb & 0x0F);
+                        const int qv = nib | (((qh[nhalf * 32 + lane] >> (2 * (m & 3))) & 3) << 4);
+                        const int q = qv - 32;
+                        wr[lane + 32 * m] =
+                            __fmul_rn(__fmul_rn(d, (float)sc8[nhalf * 8 + is + 2 * (m & 3)]), (float)q);
+                    }
+                } else if (type == kTypeQ8_0) {
+                    const uint8_t* base = wrow + (int64_t)(c0 >> 5) * 34;
+#pragma unroll
+                    for (int m = 0; m < 8; ++m) {
+                        const uint8_t* bl = base + (int64_t)m * 34;
+                        const float d = dev_fp16_to_fp32(dev_read_u16(bl));
+                        const int8_t q = ((const int8_t*)(bl + 2))[lane];
+                        wr[lane + 32 * m] = __fmul_rn((float)q, d);
+                    }
+                } else if (type == kTypeQ5_0) {
+                    const uint8_t* base = wrow + (int64_t)(c0 >> 5) * 22;
+#pragma unroll
+                    for (int m = 0; m < 8; ++m) {
+                        const uint8_t* bl = base + (int64_t)m * 22;
+                        const float d = dev_fp16_to_fp32(dev_read_u16(bl));
+                        const uint32_t h = (uint32_t) bl[2] | ((uint32_t) bl[3] << 8) |
+                                           ((uint32_t) bl[4] << 16) | ((uint32_t) bl[5] << 24);
+                        const uint8_t* qs = bl + 6;
+                        const int xq = (lane < 16)
+                                           ? (int)(qs[lane] & 0x0F) | (int)(((h >> lane) & 1u) << 4)
+                                           : (int)(qs[lane - 16] >> 4) | (int)(((h >> lane) & 1u) << 4);
+                        wr[lane + 32 * m] = __fmul_rn((float)(xq - 16), d);
+                    }
+                }
+            }
+            if (o < n_out && !(ce == KT && (type == kTypeQ4_K || type == kTypeQ6_K || type == kTypeQ8_0 ||
+                                            type == kTypeQ5_0))) {
+                // the generic per-element form (a partial chunk, or a type without a chunk fast
+                // path): dev_dequant_elem, lane-stride-32 - warp_dot_typed's fallback, same order.
+                for (int m = 0; lane + 32 * m < ce; ++m)
+                    wr[lane + 32 * m] = dev_dequant_elem(type, wrow, (int64_t)c0 + lane + 32 * m);
+            }
+            __syncthreads();
+            if (o < n_out) {
+                for (int b = 0; b < nb; ++b) {
+                    const float* xs = x_sh + b * KT;
+                    for (int m = 0; lane + 32 * m < ce; ++m)
+                        acc[b] += wr[lane + 32 * m] * xs[lane + 32 * m];
+                }
+            }
+            __syncthreads();   // before the next chunk overwrites x_sh / w_sh
+        }
+        if (o < n_out)
+            for (int b = 0; b < nb; ++b) {
+                const float v = wsum_f(acc[b]);
+                if (lane == 0) y[(int64_t)(bt0 + b) * (int64_t)n_out + o] = v;
+            }
+#pragma unroll
+        for (int b = 0; b < BT; ++b) acc[b] = 0.0f;
+    }
+}
+
+inline void matmul_dequant(const float* x, const void* w, uint32_t type, float* y, int n_tok,
+                           int n_out, int n_in, void* stream) {
+    if (!x || !w || !y || n_tok <= 0 || n_out <= 0 || n_in <= 0) return;
+    constexpr int smem = (32 * 256 + 8 * 256) * (int)sizeof(float);   // 40 KiB, opt-in
+    static bool attr_done = false;
+    if (!attr_done) {
+        (void)cudaFuncSetAttribute(k_matmul_dequant,
+                                   cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        attr_done = true;
+    }
+    const int blocks = (n_out + 7) / 8;
+    k_matmul_dequant<<<(unsigned)blocks, 256, smem, (cudaStream_t)stream>>>(
+        x, (const uint8_t*)w, type, y, n_tok, n_out, n_in);
+}
+
+/// act[i] = gelu(g[i]) * u[i] over n elements - ffn_act_rows' epilogue (gelu_tanh_dev(g) * u, the
+/// geglu of :436-442), elementwise, so the batched dense FFN's act rows are the decode pair's.
+__global__ void k_glu_mul(const float* __restrict__ g, const float* __restrict__ u,
+                          float* __restrict__ act, int64_t n) {
+    const int64_t stride = (int64_t)gridDim.x * (int64_t)blockDim.x;
+    for (int64_t i = (int64_t)blockIdx.x * (int64_t)blockDim.x + threadIdx.x; i < n; i += stride)
+        act[i] = gelu_tanh_dev(g[i]) * u[i];
+}
+
+inline void glu_mul(const float* g, const float* u, float* act, int64_t n, void* stream) {
+    if (!g || !u || !act || n <= 0) return;
+    const int64_t want = (n + 255) / 256;
+    k_glu_mul<<<(unsigned)(want < 65535 ? want : 65535), 256, 0, (cudaStream_t)stream>>>(g, u, act, n);
+}
+
+/// The batched KV write (task 013's Gemma4KvCache::write for a chunk): token t's row lands at the
+/// layer's slot for pos[t] (an SWA layer's ring wraps, a full layer is linear) - the same mapping
+/// write() uses, so the attention kernel's (kv_start + j) % ring read finds it where it expects.
+/// Pure copies: bit-identical to write()'s two async D2D copies.  src stride: the Session's k / v
+/// buffers are max_kv wide across layers, the cache's are width.
+__global__ void k_kv_write_batch(const float* __restrict__ ks, const float* __restrict__ vs,
+                                 float* __restrict__ kc, float* __restrict__ vc,
+                                 const int32_t* __restrict__ pos, int width, int src_stride, int ring,
+                                 int n_tok) {
+    const int b = blockIdx.x;
+    if (b >= n_tok) return;
+    const int64_t p = pos[b];
+    const int64_t slot = ring > 0 ? p % (int64_t) ring : p;
+    const float* ksrc = ks + (int64_t) b * (int64_t) src_stride;
+    const float* vsrc = vs + (int64_t) b * (int64_t) src_stride;
+    float* kdst = kc + slot * (int64_t) width;
+    float* vdst = vc + slot * (int64_t) width;
+    for (int i = threadIdx.x; i < width; i += 256) {
+        kdst[i] = ksrc[i];
+        vdst[i] = vsrc[i];
+    }
+}
+
+inline void kv_write_batch(const float* ks, const float* vs, float* kc, float* vc,
+                           const int32_t* pos, int width, int src_stride, int ring, int n_tok,
+                           void* stream) {
+    if (!ks || !vc || n_tok <= 0 || width <= 0) return;
+    k_kv_write_batch<<<(unsigned)n_tok, 256, 0, (cudaStream_t)stream>>>(ks, vs, kc, vc, pos, width,
+                                                                        src_stride, ring, n_tok);
+}
+
+/// The batched dense (shared-branch) FFN: the decode pair's math at n_tok tokens - gate / up are
+/// matmul_dequant (the same lane-stride-32 + wsum_f shape as ffn_act_rows' dots), the act rows the
+/// elementwise geglu, the down projection a matmul_dequant.  Caller owns g_buf / u_buf / act_buf
+/// ([n_tok * n_ff] each).  BIT-IDENTICAL to n_tok x dense_ffn_gelu (the parity test pins it).
+inline void dense_ffn_gelu_batch(const float* h, const void* gate, uint32_t g_type, const void* up,
+                                 uint32_t u_type, const void* down, uint32_t d_type, int n_embd,
+                                 int n_ff, int n_tok, float* g_buf, float* u_buf, float* act_buf,
+                                 float* out, void* stream) {
+    if (!h || !gate || !up || !down || !out || n_embd <= 0 || n_ff <= 0 || n_tok <= 0) return;
+    matmul_dequant(h, gate, g_type, g_buf, n_tok, n_ff, n_embd, stream);
+    matmul_dequant(h, up, u_type, u_buf, n_tok, n_ff, n_embd, stream);
+    glu_mul(g_buf, u_buf, act_buf, (int64_t)n_tok * (int64_t)n_ff, stream);
+    matmul_dequant(act_buf, down, d_type, out, n_tok, n_embd, n_ff, stream);
 }
 
 }  // namespace gemma4k

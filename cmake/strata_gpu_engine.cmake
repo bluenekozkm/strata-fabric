@@ -733,6 +733,20 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       set_tests_properties(gemma4_moe_test PROPERTIES SKIP_RETURN_CODE 77)
       list(APPEND _strata_hip_tests gemma4_moe_test)
     endif()
+    # Gemma 4's batched-prefill kernels (task 025): matmul_dequant / dense_ffn_gelu_batch /
+    # expert_ffn_gelu_ptrs at n_tokens > 1 / kv_write_batch / attn_fwd_f32's chunk contract, each
+    # BITWISE against the single-token shape it replaces - the batched prefill's outputs must equal
+    # the per-position path's bit for bit, so the engine's greedy tokens cannot drift.  GPU,
+    # synthetic, no model; exit 77 without a device.  Compiles as HIP (header device functions).
+    if(STRATA_BUILD_TESTS)
+      set_source_files_properties(tests/gemma4/batch_test.cpp PROPERTIES LANGUAGE HIP)
+      add_executable(gemma4_batch_test tests/gemma4/batch_test.cpp)
+      target_include_directories(gemma4_batch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/gemma4)
+      target_link_libraries(gemma4_batch_test PRIVATE strata_kernels strata_hip_runtime)
+      add_test(NAME gemma4_batch_test COMMAND gemma4_batch_test)
+      set_tests_properties(gemma4_batch_test PROPERTIES SKIP_RETURN_CODE 77)
+      list(APPEND _strata_hip_tests gemma4_batch_test)
+    endif()
     # S6: the RDNA4 matrix-core prompt attention (STRATA_HIP_WMMA) against the FP32 kernel and FP64; skips off gfx12
     # the prompt attention on a recorded selection (STRATA_QSA_DUMP), for A/B of kernel variants (STRATA_QSA_UNION=1)
     add_executable(hip_pa_bench tests/cuda/pa_bench.cpp)
