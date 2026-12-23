@@ -41,16 +41,29 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -582,20 +595,8 @@ void print_geometry(const strata::gemma4::Gemma4Geometry& g) {
     std::fflush(stdout);
 }
 
-/// --serve's stub (the protocol comes with task 014): READY, then one ERR line per request until STOP or EOF.
-int serve(int ctx) {
-    std::printf("READY %d stop\n", ctx);
-    std::fflush(stdout);
-    std::string l;
-    while (std::getline(std::cin, l)) {
-        if (!l.empty() && l.back() == '\r') l.pop_back();
-        if (l.empty()) continue;
-        if (l == "STOP") break;
-        std::printf("ERR serve: not implemented yet\n");
-        std::fflush(stdout);
-    }
-    return 0;
-}
+// (task 014's --serve lives at the end of this namespace, after the session + decode machinery it
+// calls - the stub that used to sit here printed READY and one ERR line per request.)
 
 // --------------------------------------------------------------------------------------------
 // The forward's own kernels: the projections and the head are matvecs against QUANTISED weights (the
@@ -932,6 +933,290 @@ void block_forward(const Model& m, Session& s, int64_t l, int pos) {
     tail(s.x, s.mlp, L.post_ffw_norm, L.layer_output_scale, ne, eps, nullptr);
 }
 
+/// task 013's report: the kv cache budget - SWA layers ring at the window, full layers linear over
+/// ctx.  Reported once per session open (run() and serve() share it, byte for byte).
+void report_kv(const Model& m, const Session& s, int64_t ctx) {
+    const strata::gemma4::Gemma4Geometry& g = m.g;
+    int64_t n_swa = 0;
+    for (int64_t l = 0; l < g.n_layers; ++l)
+        if (g.is_swa[(size_t) l]) ++n_swa;
+    std::fprintf(stderr,
+                 "strata-gemma4: kv cache: %.1f MiB (%lld SWA layers: ring of %lld slots, %lld full "
+                 "layers: %lld positions)\n",
+                 (double) s.kv.bytes() / (1024.0 * 1024.0), (long long) n_swa,
+                 (long long) g.sliding_window, (long long) (g.n_layers - n_swa), (long long) ctx);
+}
+
+/// STEP-1a's report: the expert tier's open - VRAM slots, GiB, the per-layer quota, the RAM
+/// complement.  Reported once per tier open (run() and serve() share it, byte for byte).
+void report_tier(const Session& s) {
+    if (!s.tier.on) return;
+    std::fprintf(stderr,
+                 "strata-gemma4: expert tier: %lld VRAM slots (%.2f GiB, %lld/layer) + %.1f GiB RAM complement\n",
+                 (long long) s.tier.cache.slots(), s.tier.cache.gib(), (long long) s.tier.quota,
+                 (double) s.tier.ram_size / 1073741824.0);
+}
+
+// --------------------------------------------------------------------------------------------
+// The decode machinery (task 014): the prompt + greedy loop shared by --tokens (run()) and --serve.
+// A VALUE-PRESERVING refactor of run()'s loop - the op order is the same, step for step - so
+// --tokens produces the same tokens as before.  One position at a time (the per-position prefill
+// contract): the prompt's P positions, then n_gen greedy steps - head_logits -> argmax -> on_token
+// -> run_position of the next token (forced[i] when --force names one, else the argmax; the last
+// generated token is never fed back).  `stop` (serve's STOP flag) is checked before every prompt
+// position and every decode step: set mid-run, the loop ends with finish "cancel" (the tokens
+// already emitted are the ones counted); reaching max_new is "length".  on_prompt fires once after
+// the prompt (serve's PP line); on_token fires per generated token (serve's "T <id>" line).  ff / fl
+// are the --dump-full-logits / --dump-layers files (--tokens only; serve passes nullptr).
+// --------------------------------------------------------------------------------------------
+struct GenResult {
+    std::vector<int32_t> gen;      // the generated tokens (produced = gen.size())
+    double prompt_ms = 0.0, decode_ms = 0.0;
+    bool cancelled = false;        // `stop` was set mid-run
+    const char* finish() const { return cancelled ? "cancel" : "length"; }
+};
+
+GenResult generate(const Model& m, Session& s, const std::vector<int32_t>& ids, int64_t n_gen,
+                   const std::vector<int32_t>& forced, FILE* ff, FILE* fl,
+                   const std::atomic<bool>* stop,
+                   const std::function<void(int64_t, double)>& on_prompt,
+                   const std::function<void(int32_t)>& on_token) {
+    const strata::gemma4::Gemma4Geometry& g = m.g;
+    const float emb_scale = std::sqrt((float) g.n_embd);   // gemma4.cpp:164
+    const int64_t P = (int64_t) ids.size();
+    GenResult r;
+    std::vector<float> layer_row, logits_row;   // the dumps' host rows (only when the file is open)
+    if (fl) layer_row.resize((size_t) g.n_layers * (size_t) g.n_embd);
+    if (ff) logits_row.resize((size_t) g.n_vocab);
+    int32_t pos_host = 0, top1_host = 0;
+
+    // one position: the embedding, then every block; the per-layer outputs land in dump_buf
+    auto run_position = [&](int32_t tok, int pos) {
+        embed_scale(s.x, m.token_embd, m.token_embd_type, (int) tok, (int) g.n_embd, emb_scale, nullptr);
+        pos_host = pos;
+        CK(cudaMemcpy(s.pos, &pos_host, sizeof(int32_t), cudaMemcpyHostToDevice));
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            block_forward(m, s, l, pos);
+            if (fl)
+                CK(cudaMemcpyAsync(s.dump_buf + (size_t) l * g.n_embd, s.x, (size_t) g.n_embd * 4,
+                                   cudaMemcpyDeviceToDevice));
+        }
+    };
+    // the head: output_norm -> the tied-head matvec -> the softcap; the logits stay on the device
+    auto head_logits = [&]() {
+        gemma4k::rms_norm_f32(s.x, s.head_in, m.output_norm, 1, (int) g.n_embd, (float) g.rms_eps, nullptr);
+        matvec_dequant(s.head_in, m.token_embd, m.token_embd_type, s.logits, (int) g.n_vocab,
+                       (int) g.n_embd, nullptr);
+        softcap(s.logits, g.n_vocab, (float) g.final_logit_softcap, nullptr);
+    };
+    auto write_layers = [&]() {
+        CK(cudaMemcpy(layer_row.data(), s.dump_buf, layer_row.size() * 4, cudaMemcpyDeviceToHost));
+        if (std::fwrite(layer_row.data(), 4, layer_row.size(), fl) != layer_row.size()) {
+            std::fprintf(stderr, "strata-gemma4: short write on the layer dump\n");
+            std::exit(1);
+        }
+    };
+
+    int64_t p_done = 0;
+    const auto t0 = Clock::now();
+    for (; p_done < P; ++p_done) {
+        if (stop && stop->load()) { r.cancelled = true; break; }
+        run_position(ids[(size_t) p_done], (int) p_done);
+        if (fl) write_layers();
+    }
+    r.prompt_ms = ms_since(t0);
+    if (on_prompt) on_prompt(p_done, r.prompt_ms);
+    const auto t1 = Clock::now();
+    for (int64_t i = 0; i < n_gen; ++i) {
+        if (stop && stop->load()) { r.cancelled = true; break; }
+        head_logits();
+        if (ff) {
+            CK(cudaMemcpy(logits_row.data(), s.logits, logits_row.size() * 4, cudaMemcpyDeviceToHost));
+            if (std::fwrite(logits_row.data(), 4, logits_row.size(), ff) != logits_row.size()) {
+                std::fprintf(stderr, "strata-gemma4: short write on the logits dump\n");
+                std::exit(1);
+            }
+        }
+        argmax(s.logits, (int) g.n_vocab, s.top1, nullptr);
+        CK(cudaMemcpy(&top1_host, s.top1, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        r.gen.push_back(top1_host);
+        if (on_token) on_token(top1_host);
+        if (i + 1 == n_gen) break;
+        const int32_t nx = i < (int64_t) forced.size() ? forced[(size_t) i] : top1_host;
+        run_position(nx, (int) (P + i));
+        if (fl) write_layers();
+    }
+    r.decode_ms = ms_since(t1);
+    return r;
+}
+
+// --------------------------------------------------------------------------------------------
+// --serve (task 014): the line protocol serve/server.py reads.  One resident engine, one session:
+// the KV cache + expert tier open ONCE at startup (sized from ctx) and the memory is reused across
+// requests; each GEN recomputes from position 0 (v1's session model - no prefix reuse).  Engine ->
+// server, EVERY line std::fflush-ed (a missed flush hangs the server on readline): READY <ctx> stop
+// at startup, then per request PP <done> <fresh> <ms> <tok/s>, one T <id> per generated token
+// (flushed as it is generated), DONE <produced> <prompt_tokens> <prompt_ms> <decode_ms> <finish>;
+// finish is "length" at max_new, "cancel" after a STOP.  Server -> engine: GEN <max_new>
+// [key=value ...] <id,id,...> (the server's per-request keys - sampling, budget, penalties - ride
+// between max_new and the ids and are skipped; the ids start at the first token without '='), STOP
+// (cancel the running request at its next step; the engine stays resident), BGEN (refused: BADM 0 0,
+// single session), QUIT / EOF (exit 0).  A reader thread owns stdin - raw read(2), qwen4's pattern:
+// glibc's exit() flushes every stream and waits on stdin's lock, which a std::getline blocked in
+// input holds, so an engine ending on an error through std::getline's stdin would hang in exit() -
+// so a STOP can interrupt a decode in flight.  The stop flag is reset per request (a STOP that
+// arrived between requests is stale, qwen4's rule).
+// --------------------------------------------------------------------------------------------
+struct ServeInput {
+    std::atomic<bool> stop{false};   // STOP: cancel the running request at its next step
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::string> lines;   // the queued request lines (STOP itself never queues)
+    bool eof = false;                // stdin closed: exit 0
+};
+
+int serve(const Model& m, int ctx, int64_t expert_cache_slots, double resident_gib, int64_t vram_reserve_mib) {
+    std::printf("READY %d stop\n", ctx);   // "stop": this engine honours STOP (server.py:1270); no hold/holdb
+    std::fflush(stdout);
+    std::string err;
+    Session sess;
+    if (!sess.alloc(m, ctx, false)) {
+        std::fprintf(stderr, "strata-gemma4: session allocation failed\n");
+        return 1;
+    }
+    report_kv(m, sess, ctx);
+    if (!sess.tier.open(m, expert_cache_slots, resident_gib, vram_reserve_mib, err)) {
+        std::fprintf(stderr, "strata-gemma4: %s\n", err.c_str());
+        return 1;
+    }
+    report_tier(sess);
+
+    // the reader: a detached thread owns stdin (raw read(2) - see the block comment above).  STOP
+    // sets the flag; anything else queues; EOF ends the engine.  What the thread touches is the
+    // shared ServeInput, never this function's locals: it may sit in read(2) past the return (qwen4's
+    // 0.1.44 note).
+    const auto in = std::make_shared<ServeInput>();
+    std::thread([in] {
+        std::string l, buf;
+        char chunk[4096];
+        auto getline_fd = [&](std::string& out) -> bool {
+            for (;;) {
+                const size_t nlpos = buf.find('\n');
+                if (nlpos != std::string::npos) {
+                    out.assign(buf, 0, nlpos);
+                    buf.erase(0, nlpos + 1);
+                    return true;
+                }
+#if defined(_WIN32)
+                const int n = _read(0, chunk, (unsigned) sizeof chunk);
+#else
+                const ssize_t n = ::read(0, chunk, sizeof chunk);
+                if (n < 0 && errno == EINTR) continue;
+#endif
+                if (n <= 0) {
+                    if (buf.empty()) return false;
+                    out.swap(buf);
+                    buf.clear();
+                    return true;
+                }
+                buf.append(chunk, (size_t) n);
+            }
+        };
+        while (getline_fd(l)) {
+            if (!l.empty() && l.back() == '\r') l.pop_back();
+            if (l.empty()) continue;
+            if (l == "STOP") { in->stop.store(true); continue; }   // cancel the running request
+            std::lock_guard<std::mutex> lk(in->mu);
+            in->lines.push_back(l);
+            in->cv.notify_one();
+        }
+        std::lock_guard<std::mutex> lk(in->mu);
+        in->eof = true;
+        in->cv.notify_one();
+    }).detach();
+
+    std::string line;
+    while (true) {
+        // the next request line: the queue first, then EOF (qwen4's next_line shape)
+        {
+            std::unique_lock<std::mutex> lk(in->mu);
+            while (in->lines.empty() && !in->eof)
+                in->cv.wait(lk);
+            if (in->lines.empty()) break;   // EOF: exit 0
+            line = std::move(in->lines.front());
+            in->lines.pop_front();
+        }
+        in->stop.store(false);   // a STOP that arrived between requests is stale
+        if (line == "QUIT") break;   // the server's close(): STOP + QUIT, then stdin closed
+        if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
+            std::printf("BADM 0 0\n");   // single session: refuse the batch slot (server.py's BADM reader)
+            std::fflush(stdout);
+            continue;
+        }
+        if (line.rfind("GENI ", 0) == 0) {
+            std::printf("ERR GENI: vision is not implemented yet for gemma4\n");
+            std::fflush(stdout);
+            continue;
+        }
+        if (line.rfind("GEN ", 0) != 0) {
+            std::printf("ERR expected: GEN <max_new> <id,id,...>\n");
+            std::fflush(stdout);
+            continue;
+        }
+        // GEN <max_new> [key=value ...] <id,id,...>: qwen4's field-splitting shape (generate.cpp:17971) -
+        // skip the tokens with '=', the ids start at the first token without one.  v1 is greedy: the
+        // server's sampling / budget / penalty keys are ignored (the engine's contract is argmax).
+        char* endp = nullptr;
+        const long long max_new = std::strtoll(line.c_str() + 4, &endp, 10);
+        for (;;) {
+            while (*endp == ' ') ++endp;
+            const char* start = endp;
+            while (*endp != '\0' && *endp != ' ') ++endp;
+            if (endp == start) break;
+            const std::string tok(start, (size_t) (endp - start));
+            if (tok.find('=') == std::string::npos) { endp = const_cast<char*>(start); break; }
+        }
+        std::vector<int32_t> ids;
+        if (endp != nullptr) ids = parse_ids(endp);
+        if (max_new < 1 || ids.empty()) {
+            std::printf("ERR bad request: %s\n", max_new < 1 ? "max_new" : "no ids");
+            std::fflush(stdout);
+            continue;
+        }
+        // task 013's guard, serve's shape: the run's positions are 0..P+max_new-2 (the last generated
+        // token is never fed back) and the full layers are linear over ctx - the server respects
+        // max_tokens, so this only fires on a misuse; the engine stays resident (server.py: an ERR
+        // ends the request without a DONE, #1059).  max_new > ctx first: strtoll saturates at
+        // LLONG_MAX, and the sum below must not overflow.
+        if (max_new > ctx || (int64_t) ids.size() + max_new - 1 > ctx) {
+            std::printf("ERR request exceeds --max-context %d\n", ctx);
+            std::fflush(stdout);
+            continue;
+        }
+        const int64_t P = (int64_t) ids.size();
+        // recompute-per-request (v1's session model): the cache rows are overwritten from position 0;
+        // the KV cache + expert tier are NOT re-allocated (the memory is reused)
+        const GenResult r = generate(m, sess, ids, max_new, {}, nullptr, nullptr, &in->stop,
+                                     [](int64_t done, double ms) {
+                                         // PP <done> <fresh> <ms> <tok/s>: the server's progress reader
+                                         // (server.py:1872) - one line for the whole prompt (v1 reads it in
+                                         // one pass, no chunks); the tok/s is the prompt's own rate
+                                         std::printf("PP %lld %lld %.1f %.2f\n", (long long) done,
+                                                     (long long) done, ms,
+                                                     ms > 0.0 ? (double) done / (ms / 1000.0) : 0.0);
+                                         std::fflush(stdout);
+                                     },
+                                     [](int32_t tok) {
+                                         std::printf("T %d\n", tok);   // streamed as it is generated
+                                         std::fflush(stdout);
+                                     });
+        std::printf("DONE %d %d %.1f %.1f %s\n", (int) r.gen.size(), (int) P, r.prompt_ms, r.decode_ms,
+                    r.finish());
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
 }  // namespace
 
 int strata::gemma4::run(int argc, char** argv) {
@@ -970,6 +1255,15 @@ int strata::gemma4::run(int argc, char** argv) {
         else if (a == "--resident-budget-gib") resident_gib = std::atof(next().c_str());
         else if (a == "--vram-reserve-mib") vram_reserve_mib = (int64_t) std::atoll(next().c_str());
         else if (a == "--mmap-experts") {}
+        // task 014: single session - the batch family flags refuse with their own message instead of
+        // falling into the usage branch (generate.cpp's spellings: --batch / --slots, plus the server's
+        // --parallel and the group knobs, so a config that asks for batch slots is refused by name)
+        else if (a == "--batch" || a == "--slots" || a == "--parallel" || a == "--batch-groups" ||
+                 a == "--batch-mtp") {
+            std::fprintf(stderr,
+                         "strata-gemma4: batch decoding: not supported yet for gemma4 (single session)\n");
+            return 2;
+        }
         else if (a == "--mtp" || a == "--spec") {
             (void) next();
             std::fprintf(stderr,
@@ -1006,7 +1300,7 @@ int strata::gemma4::run(int argc, char** argv) {
                  "strata-gemma4: %s: %zu tensors (layout checked), %.1f MiB uploaded (the experts stay host-mapped)\n",
                  model.c_str(), m.file->meta().tensors().size(), (double) m.uploaded / (1024.0 * 1024.0));
     print_geometry(m.g);
-    if (serve_mode) return serve(ctx);
+    if (serve_mode) return serve(m, ctx, expert_cache_slots, resident_gib, vram_reserve_mib);
     // q36's contract (q36_engine.cu:4084): with neither --tokens nor --serve there is nothing to run -
     // an error, not a silent success (the family switch returns this rc, generate.cpp:3984)
     if (tokens.empty()) {
@@ -1047,97 +1341,26 @@ int strata::gemma4::run(int argc, char** argv) {
         std::fprintf(stderr, "strata-gemma4: session allocation failed\n");
         return 1;
     }
-    // task 013: the cache budget - SWA layers ring at the window, full layers linear over ctx
-    {
-        const strata::gemma4::Gemma4Geometry& g = m.g;
-        int64_t n_swa = 0;
-        for (int64_t l = 0; l < g.n_layers; ++l)
-            if (g.is_swa[(size_t) l]) ++n_swa;
-        std::fprintf(stderr,
-                     "strata-gemma4: kv cache: %.1f MiB (%lld SWA layers: ring of %lld slots, %lld full "
-                     "layers: %lld positions)\n",
-                     (double) sess.kv.bytes() / (1024.0 * 1024.0), (long long) n_swa,
-                     (long long) g.sliding_window, (long long) (g.n_layers - n_swa), (long long) ctx);
-    }
+    report_kv(m, sess, ctx);
     // STEP-1a: the VRAM expert tier.  --expert-cache 0 disables it (every routed expert is staged,
     // the pre-cache path's bytes); auto sizes the slot arena from the free VRAM less the reserve.
     if (!sess.tier.open(m, expert_cache_slots, resident_gib, vram_reserve_mib, err)) {
         std::fprintf(stderr, "strata-gemma4: %s\n", err.c_str());
         return 1;
     }
-    if (sess.tier.on)
-        std::fprintf(stderr,
-                     "strata-gemma4: expert tier: %lld VRAM slots (%.2f GiB, %lld/layer) + %.1f GiB RAM complement\n",
-                     (long long) sess.tier.cache.slots(), sess.tier.cache.gib(), (long long) sess.tier.quota,
-                     (double) sess.tier.ram_size / 1073741824.0);
-    const strata::gemma4::Gemma4Geometry& g = m.g;
-    const float emb_scale = std::sqrt((float) g.n_embd);   // gemma4.cpp:164
-    std::vector<int32_t> gen;
-    std::vector<float> layer_row((size_t) g.n_layers * (size_t) g.n_embd);
-    std::vector<float> logits_row((size_t) g.n_vocab);
-    int32_t pos_host = 0, top1_host = 0;
-
-    // one position: the embedding, then every block; the per-layer outputs land in dump_buf
-    auto run_position = [&](int32_t tok, int pos) {
-        embed_scale(sess.x, m.token_embd, m.token_embd_type, (int) tok, (int) g.n_embd, emb_scale, nullptr);
-        pos_host = pos;
-        CK(cudaMemcpy(sess.pos, &pos_host, sizeof(int32_t), cudaMemcpyHostToDevice));
-        for (int64_t l = 0; l < g.n_layers; ++l) {
-            block_forward(m, sess, l, pos);
-            if (fl)
-                CK(cudaMemcpyAsync(sess.dump_buf + (size_t) l * g.n_embd, sess.x, (size_t) g.n_embd * 4,
-                                   cudaMemcpyDeviceToDevice));
-        }
-    };
-    // the head: output_norm -> the tied-head matvec -> the softcap; the logits stay on the device
-    auto head_logits = [&]() {
-        gemma4k::rms_norm_f32(sess.x, sess.head_in, m.output_norm, 1, (int) g.n_embd, (float) g.rms_eps, nullptr);
-        matvec_dequant(sess.head_in, m.token_embd, m.token_embd_type, sess.logits, (int) g.n_vocab,
-                       (int) g.n_embd, nullptr);
-        softcap(sess.logits, g.n_vocab, (float) g.final_logit_softcap, nullptr);
-    };
-    auto write_layers = [&]() {
-        CK(cudaMemcpy(layer_row.data(), sess.dump_buf, layer_row.size() * 4, cudaMemcpyDeviceToHost));
-        if (std::fwrite(layer_row.data(), 4, layer_row.size(), fl) != layer_row.size()) {
-            std::fprintf(stderr, "strata-gemma4: short write on the layer dump\n");
-            std::exit(1);
-        }
-    };
-
-    const auto t0 = Clock::now();
-    for (int64_t p = 0; p < P; ++p) {
-        run_position(ids[(size_t) p], (int) p);
-        if (fl) write_layers();
-    }
-    const double pp_ms = ms_since(t0);
-    const auto t1 = Clock::now();
-    for (int i = 0; i < n_gen; ++i) {
-        head_logits();
-        if (ff) {
-            CK(cudaMemcpy(logits_row.data(), sess.logits, logits_row.size() * 4, cudaMemcpyDeviceToHost));
-            if (std::fwrite(logits_row.data(), 4, logits_row.size(), ff) != logits_row.size()) {
-                std::fprintf(stderr, "strata-gemma4: short write on the logits dump\n");
-                std::exit(1);
-            }
-        }
-        argmax(sess.logits, (int) g.n_vocab, sess.top1, nullptr);
-        CK(cudaMemcpy(&top1_host, sess.top1, sizeof(int32_t), cudaMemcpyDeviceToHost));
-        gen.push_back(top1_host);
-        if (i + 1 == n_gen) break;
-        const int32_t nx = i < (int) forced.size() ? forced[(size_t) i] : top1_host;
-        run_position(nx, (int) (P + (int64_t) i));
-        if (fl) write_layers();
-    }
-    const double gen_ms = ms_since(t1);
+    report_tier(sess);
+    // task 014: the prompt + greedy loop is generate()'s - the same code --serve runs per request,
+    // the refactor value-preserving (the dumps and --force's rule ride with it)
+    const GenResult r = generate(m, sess, ids, n_gen, forced, ff, fl, nullptr, {}, {});
     if (ff) std::fclose(ff);
     if (fl) std::fclose(fl);
     std::printf("gen:");
-    for (int32_t t : gen) std::printf(" %d", t);
+    for (int32_t t : r.gen) std::printf(" %d", t);
     std::printf("\n");
     std::fprintf(stderr,
                  "strata-gemma4: prompt %zu tokens in %.1f ms (%.1f tok/s), %zu generated in %.1f ms (%.1f tok/s)\n",
-                 (size_t) P, pp_ms, pp_ms > 0 ? (double) P / (pp_ms / 1000.0) : 0.0, gen.size(), gen_ms,
-                 gen_ms > 0 ? (double) gen.size() / (gen_ms / 1000.0) : 0.0);
+                 (size_t) P, r.prompt_ms, r.prompt_ms > 0 ? (double) P / (r.prompt_ms / 1000.0) : 0.0,
+                 r.gen.size(), r.decode_ms, r.decode_ms > 0 ? (double) r.gen.size() / (r.decode_ms / 1000.0) : 0.0);
     if (sess.tier.on)
         std::fprintf(stderr,
                      "strata-gemma4: expert tier: %lld resident of %lld slots, hits %lld, admits %lld, staged %lld "
