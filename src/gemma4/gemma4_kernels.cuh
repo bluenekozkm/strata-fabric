@@ -317,12 +317,13 @@ __device__ float block_dot(const float* qs, const float* kr, int head_dim, int t
 }
 
 /// The score cap for the fast path below: a row whose attended range is <= this many positions
-/// keeps its scores in shared; longer ones (only the full-attention layers past 1024 positions -
-/// the 25 SWA layers are windowed at 1024) fall back to the three-pass form.  The launcher sizes
-/// the shared allocation for exactly this cap.
-constexpr int kScoreCap = 1024;
+/// keeps its scores in shared; longer ones fall back to the three-pass form.  The cap is a RUNTIME
+/// bound (the launcher sizes the shared allocation for min(n_kv, kScoreMax)): a decode step or a
+/// prefill chunk whose whole history fits stays on the one-score-per-position path, and only the
+/// genuinely long ranges (full-attention layers past kScoreMax positions) pay the three passes.
+constexpr int kScoreMax = 8192;
 
-/// TWO shapes, one kernel.  The FAST path (ns <= kScoreCap) computes each score ONCE into shared
+/// TWO shapes, one kernel.  The FAST path (ns <= score_cap, the launcher's min(n_kv, kScoreMax)) computes each score ONCE into shared
 /// and reuses it for the max, the exp-sum and the p*V pass - the old form ran the same double
 /// block_dot THREE times per position (the profile: 3x the dot work for zero extra information,
 /// 135 us per launch on the RX 9070).  Its values are the old ones: block_dot is unchanged (the
@@ -330,14 +331,14 @@ constexpr int kScoreCap = 1024;
 /// see attention_test's header), the max is order-exact, the exp-sum is the oracle's double sum
 /// (:88-92, tree order instead of index order - a double-level difference), inv = 1 / (float)sum
 /// (:93), p = expf(s - m) * inv (:90, :95), and the V accumulation is j-ascending f32 (:374-380)
-/// as before.  The SLOW path (ns > kScoreCap) is the old three-pass code verbatim - correct for
+/// as before.  The SLOW path (ns > score_cap) is the old three-pass code verbatim - correct for
 /// any context length, it just cannot amortise a row over shared.
 __global__ void __launch_bounds__(256) k_attn_fwd(const float* __restrict__ q, const float* __restrict__ k,
                                                   const float* __restrict__ v, float* __restrict__ out,
                                                   const int32_t* __restrict__ pos, int n_q, int n_kv,
                                                   int n_head, int n_head_kv, int head_dim, int window,
-                                                  int kv_start, int ring) {
-    extern __shared__ float smem[];   // [head_dim] qs, [head_dim] accs, [kScoreCap] scores
+                                                  int kv_start, int ring, int score_cap) {
+    extern __shared__ float smem[];   // [head_dim] qs, [head_dim] accs, [score_cap] scores
     __shared__ float s_sh;
     __shared__ float wmax_sh[8];
     __shared__ double warp_part[8];
@@ -365,7 +366,7 @@ __global__ void __launch_bounds__(256) k_attn_fwd(const float* __restrict__ q, c
         }
         const int j_lo = lo - kv_start, j_hi = hi - kv_start;
         const int ns = j_hi - j_lo + 1;
-        if (ns <= kScoreCap) {
+        if (ns <= score_cap) {
             // phase A: one block_dot per position, the score into shared (the same call the old
             // three passes each ran; every thread gets the same s and stores it - same value).
             for (int j = j_lo; j <= j_hi; ++j) {
@@ -460,9 +461,20 @@ inline void attn_fwd_f32(const float* q, const float* k, const float* v, float* 
                          int kv_start, int ring, void* stream) {
     if (n_q <= 0 || n_head <= 0 || n_head_kv <= 0 || head_dim <= 0) return;
     const int blocks = n_q < 65535 ? n_q : 65535;
-    const int smem_bytes = (2 * head_dim + kScoreCap) * (int)sizeof(float);
+    // the fast path's shared budget: scores for the launch's longest attended range (min(n_kv,
+    // kScoreMax)); ranges longer than the cap keep the three-pass form below
+    const int cap = n_kv < kScoreMax ? n_kv : kScoreMax;
+    const int smem_bytes = (2 * head_dim + cap) * (int)sizeof(float);
+    // opt in to the largest dynamic shared the cap can need (head_dim is at most 512, the full
+    // attention class): the driver's default limit is lower than kScoreMax's budget
+    static bool attr_done = false;
+    if (!attr_done) {
+        (void)cudaFuncSetAttribute(k_attn_fwd, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   (2 * 512 + kScoreMax) * (int)sizeof(float));
+        attr_done = true;
+    }
     k_attn_fwd<<<(unsigned)blocks, 256, smem_bytes, (cudaStream_t)stream>>>(
-        q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start, ring);
+        q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start, ring, cap);
 }
 
 // --------------------------------------------------------------------------------------------
