@@ -356,6 +356,10 @@ struct ExpertTier {
         const int64_t gu_slab = L.gu_slab;
         const int64_t dn_slab = L.dn_slab;
         const int64_t bl = gu_slab + dn_slab;   // this expert's whole blob
+        if (e < 0 || e >= n_expert) {   // a NaN input can make the router's top-k hand back a -1 id: fail
+            err = "routed expert id " + std::to_string(e) + " is outside [0, " + std::to_string(n_expert) + ")";
+            return false;               // loudly instead of reading a wild file pointer through the GPU
+        }
         const uint8_t* file_gu = L.gate_up_exps + (size_t) e * (size_t) gu_slab;
         const uint8_t* file_dn = L.down_exps + (size_t) e * (size_t) dn_slab;
         if (!on) {   // --expert-cache 0: stage every routed expert (the pre-cache path's bytes)
@@ -408,11 +412,17 @@ struct ExpertTier {
                 src_dn = src_gu + gu_slab;
                 from_ram = true;
             } else if (ram_used + bl <= ram_size) {
-                std::memcpy(ram + (size_t) ram_used, file_gu, (size_t) bl);   // file -> RAM, once
+                // file -> RAM, once.  The experts are TWO tensors (ffn_gate_up_exps.weight and
+                // ffn_down_exps.weight, each n_expert slabs long), so one blob is NOT contiguous in the
+                // file: copying bl bytes from file_gu would store the NEXT expert's gate_up as this
+                // one's down.  Take each slab from its own tensor, laid out [gu][dn] as the slot's.
+                uint8_t* dst = ram + (size_t) ram_used;
+                std::memcpy(dst, file_gu, (size_t) gu_slab);
+                std::memcpy(dst + gu_slab, file_dn, (size_t) dn_slab);
                 ram_at[at] = ram_used;
                 ram_used += bl;
-                src_gu = ram + (size_t) ram_at[at];
-                src_dn = src_gu + gu_slab;
+                src_gu = dst;
+                src_dn = dst + gu_slab;
                 from_ram = true;
             }
         }
