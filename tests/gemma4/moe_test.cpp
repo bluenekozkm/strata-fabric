@@ -302,7 +302,8 @@ std::vector<float> host_dequant(uint32_t type, const std::vector<uint8_t>& blob,
 /// The router's logits for one row: the oracle's prologue + matvec, host_reference.hpp:488-507 -
 /// unweighted rms_norm (:496), * 1/sqrt(n_embd) (:493, 498), * ffn_gate_inp.scale (:499, the
 /// oracle's :466 copy of the GRAPH's [n_embd] length, gemma4.cpp:115/319), then rmat[e] . r,
-/// f32 sequential (:502-505).  inp_w is [n_expert][n_embd] row-major.
+/// f32 sequential (:502-505).  inp_w is [n_embd][n_expert] (the engine transposes the GGUF blob's
+/// rows at load; the kernel's contract - moe_test feeds the kernel the same layout the engine does).
 std::vector<float> ref_router_logits(const float* xrow, const float* inp_w,
                                      const float* inp_scale, int n_embd, int n_expert) {
     std::vector<float> r((size_t)n_embd);
@@ -315,8 +316,8 @@ std::vector<float> ref_router_logits(const float* xrow, const float* inp_w,
     std::vector<float> logits((size_t)n_expert);
     for (int e = 0; e < n_expert; ++e) {
         float acc = 0.0f;
-        const float* wr = inp_w + (size_t)e * (size_t)n_embd;
-        for (int i = 0; i < n_embd; ++i) acc += wr[i] * r[(size_t)i];
+        for (int i = 0; i < n_embd; ++i)
+            acc += inp_w[(size_t) i * (size_t) n_expert + (size_t) e] * r[(size_t) i];
         logits[(size_t)e] = acc;
     }
     return logits;
@@ -573,12 +574,12 @@ void test_router_edges() {
         ref::softmax_top8(logits.data(), n_expert, k, rid.data(), rw.data());
     };
 
-    {   // all experts tied: identical inp_w rows -> identical logits -> ids 0,1 (k = 2), 0.5/0.5
+    {   // all experts tied: identical inp_w columns -> identical logits -> ids 0,1 (k = 2), 0.5/0.5
         const int n_expert = 4, k = 2;
         std::vector<float> inp_w((size_t)n_expert * (size_t)n_embd);
-        for (int i = 0; i < n_embd; ++i) inp_w[(size_t)i] = (float)(i % 5) * 0.25f - 0.5f;
-        for (int e = 1; e < n_expert; ++e)
-            std::copy_n(inp_w.begin(), n_embd, inp_w.begin() + (size_t)e * (size_t)n_embd);
+        for (int i = 0; i < n_embd; ++i)
+            for (int e = 0; e < n_expert; ++e)
+                inp_w[(size_t)i * (size_t)n_expert + (size_t)e] = (float)(i % 5) * 0.25f - 0.5f;
         std::vector<float> xrow((size_t)n_embd);
         for (auto& v : xrow) v = nx(rng);
         std::vector<int32_t> gids, rid;
@@ -590,16 +591,16 @@ void test_router_edges() {
         check(close(gwts[0], 0.5) && close(gwts[1], 0.5) && close(gwts[0] + gwts[1], 1.0),
               "all tied: weights 0.5 / 0.5, sum 1");
     }
-    {   // a top tie between non-adjacent experts: rows 1 and 3 identical and the largest
+    {   // a top tie between non-adjacent experts: columns 1 and 3 identical and the largest
         const int n_expert = 5, k = 2;
         std::vector<float> inp_w((size_t)n_expert * (size_t)n_embd, 0.0f);
         for (int i = 0; i < n_embd; ++i) {
-            inp_w[(size_t)1 * (size_t)n_embd + (size_t)i] = 2.0f + (float)(i % 3);
-            inp_w[(size_t)3 * (size_t)n_embd + (size_t)i] =
-                inp_w[(size_t)1 * (size_t)n_embd + (size_t)i];   // row 3 == row 1: the tie
-            inp_w[(size_t)0 * (size_t)n_embd + (size_t)i] = -1.0f;
-            inp_w[(size_t)2 * (size_t)n_embd + (size_t)i] = -2.0f;
-            inp_w[(size_t)4 * (size_t)n_embd + (size_t)i] = 0.5f;
+            inp_w[(size_t)i * (size_t)n_expert + (size_t)1] = 2.0f + (float)(i % 3);
+            inp_w[(size_t)i * (size_t)n_expert + (size_t)3] =
+                inp_w[(size_t)i * (size_t)n_expert + (size_t)1];   // column 3 == column 1: the tie
+            inp_w[(size_t)i * (size_t)n_expert + (size_t)0] = -1.0f;
+            inp_w[(size_t)i * (size_t)n_expert + (size_t)2] = -2.0f;
+            inp_w[(size_t)i * (size_t)n_expert + (size_t)4] = 0.5f;
         }
         std::vector<float> xrow((size_t)n_embd, 1.0f);
         std::vector<int32_t> gids, rid;
@@ -614,7 +615,7 @@ void test_router_edges() {
         std::vector<float> inp_w((size_t)n_expert * (size_t)n_embd);
         for (int e = 0; e < n_expert; ++e)
             for (int i = 0; i < n_embd; ++i)
-                inp_w[(size_t)e * (size_t)n_embd + (size_t)i] = (float)(e + 1) * 0.5f;
+                inp_w[(size_t)i * (size_t)n_expert + (size_t)e] = (float)(e + 1) * 0.5f;
         std::vector<float> xrow((size_t)n_embd, 1.0f);
         // sentinels: the kernel must leave entries [kk, k) untouched
         std::vector<int32_t> hids((size_t)k, -777);
@@ -645,7 +646,7 @@ void test_router_edges() {
         std::vector<float> inp_w((size_t)n_expert * (size_t)n_embd);
         for (int e = 0; e < n_expert; ++e)
             for (int i = 0; i < n_embd; ++i)
-                inp_w[(size_t)e * (size_t)n_embd + (size_t)i] =
+                inp_w[(size_t)i * (size_t)n_expert + (size_t)e] =
                     (float)(e % 3) + 0.1f * (float)((i + e) % 7);
         std::vector<float> xrow((size_t)n_embd);
         for (auto& v : xrow) v = nx(rng);

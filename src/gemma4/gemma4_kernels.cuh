@@ -62,6 +62,16 @@ __device__ __forceinline__ double wsum_d(double x) {
     return x;
 }
 
+/// The full-warp xor tree over a float sum (the wsum_d pattern): the FFN kernels' accumulator is
+/// f32 like the oracle's (host_reference.hpp:163-171) - RDNA4's FP64 runs ~1/64 the FP32 rate, so
+/// the double tree is out - and the tree's order differs from the oracle's sequential one, which
+/// the 1e-5 rel / 1e-6 abs gate covers (the f32 products themselves are pinned by the caller).
+__device__ __forceinline__ float wsum_f(float x) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o, 32);
+    return x;
+}
+
 /// One block per row (grid-stride over rows), 256 threads: the oracle's rms_norm (host_reference.hpp,
 /// ggml-cpu/ops.cpp:3924-3987) - the f32 square accumulated in double (ops.cpp:3960), mean =
 /// (float)(sum / n) (3963), scale = 1.0f / sqrtf(mean + eps) (3964), then y = (x * scale) [* w]
@@ -277,6 +287,14 @@ inline void gelu_tanh_f32(const float* x, float* y, int64_t n, void* stream) {
 // are deliberately not here yet (the parity tolerance decides - task 014).
 // --------------------------------------------------------------------------------------------
 
+/// The full-warp xor tree over a float max (the wsum_d pattern): the softmax max - the router's
+/// (k_router_topk) and the attention fast path's (k_attn_fwd).
+__device__ __forceinline__ float wmax_f(float x) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, o, 32));
+    return x;
+}
+
 /// Block-reduced dot of the shared q row against one K row: the f32 products (the oracle's
 /// qr[d] * kr[d], host_reference.hpp:370) accumulated in double, warp tree + the 8 warp partials
 /// (the k_rms_norm pattern), cast to f32 - the oracle's scores are f32.  Every thread gets the
@@ -298,16 +316,34 @@ __device__ float block_dot(const float* qs, const float* kr, int head_dim, int t
     return *s_sh;
 }
 
+/// The score cap for the fast path below: a row whose attended range is <= this many positions
+/// keeps its scores in shared; longer ones (only the full-attention layers past 1024 positions -
+/// the 25 SWA layers are windowed at 1024) fall back to the three-pass form.  The launcher sizes
+/// the shared allocation for exactly this cap.
+constexpr int kScoreCap = 1024;
+
+/// TWO shapes, one kernel.  The FAST path (ns <= kScoreCap) computes each score ONCE into shared
+/// and reuses it for the max, the exp-sum and the p*V pass - the old form ran the same double
+/// block_dot THREE times per position (the profile: 3x the dot work for zero extra information,
+/// 135 us per launch on the RX 9070).  Its values are the old ones: block_dot is unchanged (the
+/// f32 products, the DOUBLE accumulation - the oracle's f32 sequential dot is the accuracy floor,
+/// see attention_test's header), the max is order-exact, the exp-sum is the oracle's double sum
+/// (:88-92, tree order instead of index order - a double-level difference), inv = 1 / (float)sum
+/// (:93), p = expf(s - m) * inv (:90, :95), and the V accumulation is j-ascending f32 (:374-380)
+/// as before.  The SLOW path (ns > kScoreCap) is the old three-pass code verbatim - correct for
+/// any context length, it just cannot amortise a row over shared.
 __global__ void __launch_bounds__(256) k_attn_fwd(const float* __restrict__ q, const float* __restrict__ k,
                                                   const float* __restrict__ v, float* __restrict__ out,
                                                   const int32_t* __restrict__ pos, int n_q, int n_kv,
                                                   int n_head, int n_head_kv, int head_dim, int window,
                                                   int kv_start, int ring) {
-    extern __shared__ float smem[];   // [head_dim] the q row, then [head_dim] the V accumulator
+    extern __shared__ float smem[];   // [head_dim] qs, [head_dim] accs, [kScoreCap] scores
     __shared__ float s_sh;
+    __shared__ float wmax_sh[8];
     __shared__ double warp_part[8];
     float* qs = smem;
     float* accs = smem + head_dim;
+    float* scores = smem + 2 * head_dim;
     const int tid = threadIdx.x;
     const int gqa = n_head / n_head_kv;
     for (int row = blockIdx.x; row < n_q; row += gridDim.x) {
@@ -328,28 +364,82 @@ __global__ void __launch_bounds__(256) k_attn_fwd(const float* __restrict__ q, c
             continue;
         }
         const int j_lo = lo - kv_start, j_hi = hi - kv_start;
-        float m = -INFINITY;                     // pass 1: the max score (exact)
-        for (int j = j_lo; j <= j_hi; ++j) {
-            const size_t phys = (ring > 0) ? (size_t)((kv_start + j) % ring) : (size_t)j;
-            const float s = block_dot(qs, k + (phys * n_head_kv + kvh) * (size_t)head_dim,
-                                      head_dim, tid, warp_part, &s_sh);
-            m = max(m, s);
-        }
-        double l = 0.0;                          // pass 2: sum exp(s - m), double (oracle :88)
-        for (int j = j_lo; j <= j_hi; ++j) {
-            const size_t phys = (ring > 0) ? (size_t)((kv_start + j) % ring) : (size_t)j;
-            const float s = block_dot(qs, k + (phys * n_head_kv + kvh) * (size_t)head_dim,
-                                      head_dim, tid, warp_part, &s_sh);
-            l += (double)expf(s - m);
-        }
-        const float inv = 1.0f / (float)l;       // oracle :93
-        for (int j = j_lo; j <= j_hi; ++j) {     // pass 3: p = exp(s - m) * inv, acc += p * V
-            const size_t phys = (ring > 0) ? (size_t)((kv_start + j) % ring) : (size_t)j;
-            const float s = block_dot(qs, k + (phys * n_head_kv + kvh) * (size_t)head_dim,
-                                      head_dim, tid, warp_part, &s_sh);
-            const float pj = expf(s - m) * inv;
-            const float* vr = v + (phys * n_head_kv + kvh) * (size_t)head_dim;
-            for (int d = tid; d < head_dim; d += 256) accs[d] += pj * vr[d];   // j ascending, :376-380
+        const int ns = j_hi - j_lo + 1;
+        if (ns <= kScoreCap) {
+            // phase A: one block_dot per position, the score into shared (the same call the old
+            // three passes each ran; every thread gets the same s and stores it - same value).
+            for (int j = j_lo; j <= j_hi; ++j) {
+                const size_t phys = (ring > 0) ? (size_t)((kv_start + j) % ring) : (size_t)j;
+                scores[j - j_lo] = block_dot(qs, k + (phys * n_head_kv + kvh) * (size_t)head_dim,
+                                             head_dim, tid, warp_part, &s_sh);
+            }
+            __syncthreads();
+            // phase B: the oracle's softmax over the row's scores (host_reference.hpp:86-96):
+            // f32 max (a tree - max is order-exact), expf(s - m) (:90), the sum in DOUBLE (:91),
+            // inv = 1 / (float)sum (:92-93), y *= inv (:95) - all in place in scores[].
+            float m = -INFINITY;
+            for (int i = tid; i < ns; i += 256) m = fmaxf(m, scores[i]);
+            m = wmax_f(m);
+            if ((tid & 31) == 0) wmax_sh[tid >> 5] = m;
+            __syncthreads();
+            if (tid == 0) {
+                float mm = wmax_sh[0];
+                for (int i = 1; i < 8; ++i) mm = fmaxf(mm, wmax_sh[i]);
+                s_sh = mm;
+            }
+            __syncthreads();
+            const float maxv = s_sh;
+            double l = 0.0;
+            for (int i = tid; i < ns; i += 256) {
+                scores[i] = expf(scores[i] - maxv);           // :90 (std::exp(float) -> expf)
+                l += (double) scores[i];                      // :91, the sum in double
+            }
+            l = wsum_d(l);
+            if ((tid & 31) == 0) warp_part[tid >> 5] = l;
+            __syncthreads();
+            if (tid == 0) {
+                double s = 0.0;
+                for (int i = 0; i < 8; ++i) s += warp_part[i];   // the 8 warp partials, in order
+                s_sh = 1.0f / (float) s;                         // :92-93
+            }
+            __syncthreads();
+            const float inv = s_sh;
+            for (int i = tid; i < ns; i += 256) scores[i] *= inv;   // :95
+            __syncthreads();
+            // phase C: the weighted sum of V (the old pass 3 without its block_dot): p from
+            // shared, j ascending, accs f32 - :374-380 line for line.
+            for (int j = j_lo; j <= j_hi; ++j) {
+                const size_t phys = (ring > 0) ? (size_t)((kv_start + j) % ring) : (size_t)j;
+                const float pj = scores[j - j_lo];
+                const float* vr = v + (phys * n_head_kv + kvh) * (size_t)head_dim;
+                for (int d = tid; d < head_dim; d += 256) accs[d] += pj * vr[d];
+            }
+        } else {
+            // the slow path: the old three passes, verbatim (max, exp-sum, p*V - each pass runs
+            // its own block_dot; correct for any ns, the fast path's shared is what runs out).
+            float m = -INFINITY;                     // pass 1: the max score (exact)
+            for (int j = j_lo; j <= j_hi; ++j) {
+                const size_t phys = (ring > 0) ? (size_t)((kv_start + j) % ring) : (size_t)j;
+                const float s = block_dot(qs, k + (phys * n_head_kv + kvh) * (size_t)head_dim,
+                                          head_dim, tid, warp_part, &s_sh);
+                m = max(m, s);
+            }
+            double l = 0.0;                          // pass 2: sum exp(s - m), double (oracle :88)
+            for (int j = j_lo; j <= j_hi; ++j) {
+                const size_t phys = (ring > 0) ? (size_t)((kv_start + j) % ring) : (size_t)j;
+                const float s = block_dot(qs, k + (phys * n_head_kv + kvh) * (size_t)head_dim,
+                                          head_dim, tid, warp_part, &s_sh);
+                l += (double)expf(s - m);
+            }
+            const float inv = 1.0f / (float)l;       // oracle :93
+            for (int j = j_lo; j <= j_hi; ++j) {     // pass 3: p = exp(s - m) * inv, acc += p * V
+                const size_t phys = (ring > 0) ? (size_t)((kv_start + j) % ring) : (size_t)j;
+                const float s = block_dot(qs, k + (phys * n_head_kv + kvh) * (size_t)head_dim,
+                                          head_dim, tid, warp_part, &s_sh);
+                const float pj = expf(s - m) * inv;
+                const float* vr = v + (phys * n_head_kv + kvh) * (size_t)head_dim;
+                for (int d = tid; d < head_dim; d += 256) accs[d] += pj * vr[d];   // j ascending, :376-380
+            }
         }
         for (int d = tid; d < head_dim; d += 256) out[(size_t)row * (size_t)head_dim + d] = accs[d];
         __syncthreads();
@@ -370,7 +460,7 @@ inline void attn_fwd_f32(const float* q, const float* k, const float* v, float* 
                          int kv_start, int ring, void* stream) {
     if (n_q <= 0 || n_head <= 0 || n_head_kv <= 0 || head_dim <= 0) return;
     const int blocks = n_q < 65535 ? n_q : 65535;
-    const int smem_bytes = 2 * head_dim * (int)sizeof(float);
+    const int smem_bytes = (2 * head_dim + kScoreCap) * (int)sizeof(float);
     k_attn_fwd<<<(unsigned)blocks, 256, smem_bytes, (cudaStream_t)stream>>>(
         q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start, ring);
 }
@@ -600,74 +690,116 @@ __device__ float dev_dequant_elem(uint32_t type, const uint8_t* data, int64_t of
     }
 }
 
-/// The full-warp xor tree over a float max (the wsum_d pattern): for the router's softmax max.
-__device__ __forceinline__ float wmax_f(float x) {
+/// TWO kernels per call, because ONE block cannot stream the router's weights fast: the old
+/// <<<n_rows, 256>>> shape (one block per row, one thread per expert) measured 190 us per launch
+/// on the RX 9070 - 23% of decode on a single CU whose only work was the matvec's loads.
+/// k_router_logits splits a row's experts over CHUNKS = ceil(n_expert / 16) blocks (8 CUs for
+/// this model's 128): each block recomputes the rms prologue into its OWN shared (the code is
+/// deterministic, so every chunk of a row sees the same r bit-for-bit) and its 16 threads run
+/// the oracle's f32 SEQUENTIAL logit chain - bit-exact against the host (host_reference.hpp:
+/// 502-505, the *_rn intrinsics; the section header above explains why not double) - with a
+/// 32-deep prefetch batch so the streaming column reads keep 32 loads in flight instead of
+/// eating one memory latency per element.  The logits land in a device scratch; k_router_topk
+/// then runs the old phases 3+4 VERBATIM (phase 3: softmax over ALL experts, the oracle's exact
+/// shape :85-95: f32 max, expf(x - max), the sum in DOUBLE, inv = 1 / (float)sum, probs *= inv.
+/// Phase 4: top-k DESC, ties by SMALLER INDEX FIRST, kept weights renormalised with the sum
+/// clamped to >= 2^-14 (softmax_top8, :128-149) - ONE WARP: lane l holds experts l, l+32,
+/// l+64, l+96 in registers and each of the kk = min(k, n_expert) passes takes the lane-local
+/// best (strict > keeps the smallest index within the lane), then the 5-step (prob, index)
+/// tree with larger-prob-wins, ties-by-smaller-index - the same total order the old sequential
+/// thread-0 scan produced (which cost 60.9 us per launch on one thread); a taken expert is
+/// masked to -1, then the double sum, the clamp, the divide - the oracle's :139-148 line by
+/// line).
+///
+/// The prologue (phase 1, in every block): r = unweighted rms_norm(x) * (1 / sqrt(n_embd)) *
+/// inp_scale[i] - the THREE separate f32 steps of gemma4.cpp:317-320 / host_reference.hpp:
+/// 496-500, in that order (the rms result into shared, then the two in-place multiplies; fusing
+/// them would change the rounding).  The rms itself is the k_rms_norm pattern (f32 squares in
+/// double, the warp tree).  The weights are [n_embd][n_expert] (TRANSPOSED at load, the engine's
+/// f32_router_t): one thread's column read walks the 512 B rows, and the block's 16 threads
+/// share each 64 B line - one coalesced line per step.
+__global__ void __launch_bounds__(256) k_router_logits(const float* __restrict__ x,
+                                                        const float* __restrict__ inp_w,
+                                                        const float* __restrict__ inp_scale,
+                                                        int n_embd, int n_expert, float eps,
+                                                        int chunks, float* __restrict__ logits) {
+    extern __shared__ float smem[];   // r[n_embd]
+    __shared__ double warp_part[8];
+    __shared__ float scale_sh;
+    float* r = smem;
+    const int tid = threadIdx.x;
+    const int row = blockIdx.x / chunks;
+    const int chunk = blockIdx.x % chunks;
+    const float* xr = x + (size_t) row * (size_t) n_embd;
+    const float inv_sqrt = 1.0f / sqrtf((float) n_embd);   // gemma4.cpp:318, f32 like the oracle :493
+    // phase 1: the unweighted rms norm into shared (the old k_router's phase 1, verbatim)
+    double acc = 0.0;
+    for (int i = tid; i < n_embd; i += 256) {
+        const float v = xr[i];
+        acc += (double) (v * v);
+    }
+    acc = wsum_d(acc);
+    if ((tid & 31) == 0) warp_part[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        double s = 0.0;
+        for (int i = 0; i < 8; ++i) s += warp_part[i];
+        const float mean = (float) (s / (double) n_embd);
+        scale_sh = 1.0f / sqrtf(mean + eps);
+    }
+    __syncthreads();
+    const float scale = scale_sh;
+    for (int i = tid; i < n_embd; i += 256) {
+        float v = xr[i] * scale;                    // the unweighted rms result (:496)
+        v = v * inv_sqrt;                           // gemma4.cpp:318, a separate step (:498)
+        if (inp_scale) v = v * inp_scale[i];        // gemma4.cpp:319, a separate step (:499)
+        r[i] = v;
+    }
+    __syncthreads();   // the matvec below reads the WHOLE r: every writer must be through
+    // phase 2: this chunk's 16 experts - one thread per expert, the oracle's f32 SEQUENTIAL
+    // chain (bit-exact: same values, same order, the *_rn intrinsics).  The 32-deep batch keeps
+    // 32 column loads in flight: the weights stream (each line read once per block), so without
+    // it every batch would eat a full memory latency.  (Measured on the RX 9070: 32-deep is the
+    // faster end - the wider batch costs more registers, but the decode loop runs ~0.4 ms/token
+    // quicker than 16-deep; per-launch averages between profile runs swing by 2x with clocks.)
+    if (tid < 16) {
+        const int e = chunk * 16 + tid;
+        if (e < n_expert) {
+            const float* wp = inp_w + (size_t) e;
+            const int64_t step = (int64_t) n_expert;
+            float a = 0.0f;
+            int i = 0;
+            for (; i + 32 <= n_embd; i += 32) {
+                const float* wb = wp + (int64_t) i * step;   // this batch's first row
+                float w[32];
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, o, 32));
-    return x;
+                for (int j = 0; j < 32; ++j) w[j] = wb[(int64_t) j * step];
+#pragma unroll
+                for (int j = 0; j < 32; ++j) a = __fadd_rn(a, __fmul_rn(w[j], r[i + j]));
+            }
+            for (; i < n_embd; ++i)
+                a = __fadd_rn(a, __fmul_rn(wp[(int64_t) i * step], r[i]));
+            logits[(size_t) row * (size_t) n_expert + (size_t) e] = a;
+        }
+    }
 }
 
-/// One block per token (grid-stride over rows), 256 threads.  Phase 1: the router input
-/// r = unweighted rms_norm(x) * (1 / sqrt(n_embd)) * inp_scale[i] - the THREE separate f32 steps
-/// of gemma4.cpp:317-320 / host_reference.hpp:496-500, in that order (the rms result into shared,
-/// then the two in-place multiplies; fusing them would change the rounding).  The rms itself is
-/// the k_rms_norm pattern (f32 squares in double, the warp tree).  Phase 2: logits[e] = r .
-/// inp_w[e], f32 SEQUENTIAL in the oracle's order (host_reference.hpp:502-505) with the *_rn
-/// intrinsics - bit-exact against the host (the section header explains why not double).  Phase
-/// 3: softmax over ALL experts, the oracle's exact shape (:85-95: f32 max, expf(x - max), the
-/// sum in DOUBLE, inv = 1 / (float)sum, probs *= inv).  Phase 4: top-k DESC, ties by SMALLER
-/// INDEX FIRST, kept weights renormalised with the sum clamped to >= 2^-14 (softmax_top8,
-/// :128-149) - thread 0 alone: kk = min(k, n_expert) selection passes over the shared probs
-/// (the strict > scan keeps the smallest index on ties by construction; a taken expert is masked
-/// to -1), then the double sum, the clamp, the divide - the oracle's :139-148 line by line.
-__global__ void __launch_bounds__(256) k_router(const float* __restrict__ x,
-                                                const float* __restrict__ inp_w,
-                                                const float* __restrict__ inp_scale, int n_embd,
-                                                int n_expert, int k, float eps, int n_rows,
-                                                int32_t* __restrict__ ids,
-                                                float* __restrict__ weights) {
-    extern __shared__ float smem[];   // r[n_embd] then probs[n_expert] (logits, then probs)
+/// The old k_router's phases 3+4 over the logits k_router_logits left in scratch: one block per
+/// row (grid-stride), 256 threads.
+__global__ void __launch_bounds__(256) k_router_topk(const float* __restrict__ logits,
+                                                      int n_expert, int k, int n_rows,
+                                                      int32_t* __restrict__ ids,
+                                                      float* __restrict__ weights) {
+    extern __shared__ float probs[];   // probs[n_expert] (logits, then probs)
     __shared__ double warp_part[8];
     __shared__ float warp_max[8];
-    __shared__ float scale_sh, max_sh, sum_sh;
-    float* r = smem;
-    float* probs = smem + n_embd;
+    __shared__ float max_sh, sum_sh;
     const int tid = threadIdx.x;
-    const float inv_sqrt = 1.0f / sqrtf((float)n_embd);   // gemma4.cpp:318, f32 like the oracle :493
     for (int row = blockIdx.x; row < n_rows; row += gridDim.x) {
-        const float* xr = x + (size_t)row * (size_t)n_embd;
-        // phase 1: the unweighted rms norm into shared
-        double acc = 0.0;
-        for (int i = tid; i < n_embd; i += 256) {
-            const float v = xr[i];
-            acc += (double)(v * v);
-        }
-        acc = wsum_d(acc);
-        if ((tid & 31) == 0) warp_part[tid >> 5] = acc;
+        for (int i = tid; i < n_expert; i += 256)
+            probs[i] = logits[(size_t) row * (size_t) n_expert + (size_t) i];
         __syncthreads();
-        if (tid == 0) {
-            double s = 0.0;
-            for (int i = 0; i < 8; ++i) s += warp_part[i];
-            const float mean = (float)(s / (double)n_embd);
-            scale_sh = 1.0f / sqrtf(mean + eps);
-        }
-        __syncthreads();
-        const float scale = scale_sh;
-        for (int i = tid; i < n_embd; i += 256) {
-            float v = xr[i] * scale;                    // the unweighted rms result (:496)
-            v = v * inv_sqrt;                           // gemma4.cpp:318, a separate step (:498)
-            if (inp_scale) v = v * inp_scale[i];        // gemma4.cpp:319, a separate step (:499)
-            r[i] = v;
-        }
-        // phase 2: the matvec - one thread per expert, f32 sequential (the section header)
-        for (int e = tid; e < n_expert; e += 256) {
-            const float* wr = inp_w + (size_t)e * (size_t)n_embd;
-            float a = 0.0f;
-            for (int i = 0; i < n_embd; ++i) a = __fadd_rn(a, __fmul_rn(wr[i], r[i]));
-            probs[e] = a;
-        }
-        __syncthreads();
-        // phase 3: softmax over ALL experts
+        // phase 3: softmax over ALL experts (the old k_router's phase 3, verbatim)
         float m = -INFINITY;
         for (int i = tid; i < n_expert; i += 256) m = fmaxf(m, probs[i]);
         m = wmax_f(m);
@@ -683,7 +815,7 @@ __global__ void __launch_bounds__(256) k_router(const float* __restrict__ x,
         double l = 0.0;
         for (int i = tid; i < n_expert; i += 256) {
             probs[i] = expf(probs[i] - maxv);           // :90 (std::exp(float) -> expf)
-            l += (double)probs[i];                      // :91, the sum in double
+            l += (double) probs[i];                     // :91, the sum in double
         }
         l = wsum_d(l);
         if ((tid & 31) == 0) warp_part[tid >> 5] = l;
@@ -691,52 +823,105 @@ __global__ void __launch_bounds__(256) k_router(const float* __restrict__ x,
         if (tid == 0) {
             double s = 0.0;
             for (int i = 0; i < 8; ++i) s += warp_part[i];
-            sum_sh = (float)s;
+            sum_sh = (float) s;
         }
         __syncthreads();
         const float inv = 1.0f / sum_sh;                // :93
         for (int i = tid; i < n_expert; i += 256) probs[i] = probs[i] * inv;   // :94
         __syncthreads();
-        // phase 4: top-k + renorm (thread 0; the section header)
-        if (tid == 0) {
+        // phase 4: top-k + renorm - ONE WARP (the old thread-0 scan measured 60.9 us per launch
+        // on the RX 9070: kk * n_expert sequential shared reads on a single thread).  Lane l
+        // holds experts l, l+32, l+64, l+96 in registers; each pass: the lane-local best (strict
+        // > keeps the smallest index within the lane), then the 5-step (prob, index) tree with
+        // "larger prob wins, ties by SMALLER index" - a total order, so the tree yields the same
+        // (max prob, min index) the sequential scan did.  Selection semantics are unchanged
+        // (softmax_top8 :128-149: ties by smaller index first, a taken expert masked to -1).
+        if (tid < 32) {
+            const int lane = tid;
+            float v[4];
+            int ei[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int e = lane + 32 * j;
+                ei[j] = e;
+                v[j] = (e < n_expert) ? probs[e] : -1.0f;   // slots past n_expert: never win
+            }
             const int kk = k < n_expert ? k : n_expert;   // softmax_top8 :129: k > n_expert clamps
             for (int s = 0; s < kk; ++s) {
-                float best = -1.0f;
-                int be = -1;
-                for (int e = 0; e < n_expert; ++e) {
-                    const float p = probs[e];
-                    if (p > best) { best = p; be = e; }   // strict >: ties keep the smaller index
+                int bj = 0;
+#pragma unroll
+                for (int j = 1; j < 4; ++j)
+                    if (v[j] > v[bj]) bj = j;               // strict >: smallest index in lane
+                float bp = v[bj];
+                int be = ei[bj];
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {          // (prob desc, index asc) tree
+                    const float op = __shfl_xor_sync(0xffffffffu, bp, o);
+                    const int oe = __shfl_xor_sync(0xffffffffu, be, o);
+                    if (op > bp || (op == bp && oe < be)) {
+                        bp = op;
+                        be = oe;
+                    }
                 }
-                ids[(size_t)row * (size_t)k + s] = be;
-                weights[(size_t)row * (size_t)k + s] = best;
-                probs[be] = -1.0f;                        // taken
+                if (lane == 0) {
+                    ids[(size_t) row * (size_t) k + s] = be;
+                    weights[(size_t) row * (size_t) k + s] = bp;
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    if (ei[j] == be) v[j] = -1.0f;           // taken
             }
-            double sum = 0.0;
-            for (int s = 0; s < kk; ++s)
-                sum += (double)weights[(size_t)row * (size_t)k + s];   // :139-144, double
-            if (sum < 6.103515625e-5) sum = 6.103515625e-5;            // :146 (2^-14)
-            const float winv = 1.0f / (float)sum;                      // :147
-            for (int s = 0; s < kk; ++s) {
-                float* w = weights + (size_t)row * (size_t)k + s;
-                *w = *w * winv;                                        // :148
+            if (lane == 0) {
+                double sum = 0.0;
+                for (int s = 0; s < kk; ++s)
+                    sum += (double) weights[(size_t) row * (size_t) k + s];   // :139-144, double
+                if (sum < 6.103515625e-5) sum = 6.103515625e-5;            // :146 (2^-14)
+                const float winv = 1.0f / (float) sum;                      // :147
+                for (int s = 0; s < kk; ++s) {
+                    float* w = weights + (size_t) row * (size_t) k + s;
+                    *w = *w * winv;                                        // :148
+                }
             }
         }
         __syncthreads();
     }
 }
 
+/// The router's logits scratch (n_rows * n_expert f32): k_router_logits writes, k_router_topk
+/// reads, same stream - the two-kernel split's only state.  Grown on demand like ffn_scratch.
+inline float* router_scratch(size_t need) {
+    static float* buf = nullptr;
+    static size_t cap = 0;
+    if (cap >= need) return buf;
+    float* nb = nullptr;
+    const size_t ncap = need < 4096 ? 4096 : need * 2;   // decode's n_expert floats get the floor
+    if (cudaMalloc(&nb, ncap * sizeof(float)) != cudaSuccess) {
+        std::fprintf(stderr, "gemma4k: router scratch allocation failed (%zu floats)\n", need);
+        std::exit(1);
+    }
+    if (buf) (void) cudaFree(buf);   // the new buffer is already live; a free failure is not fatal
+    buf = nb;
+    cap = ncap;
+    return buf;
+}
+
 /// n_rows rows (prefill): x [n_rows][n_embd] token-major, ids / weights [n_rows][k].  Only kk =
 /// min(k, n_expert) entries per row are written (the oracle's clamp - the caller's arrays are
 /// [n_rows][k] wide either way).  k and eps are parameters (the spec's sketch omitted them; the
-/// k > n_expert edge and the geometry's rms_eps need them).
+/// k > n_expert edge and the geometry's rms_eps need them).  TWO launches (the logits chunks,
+/// then the softmax/top-k) - same stream, so the order is guaranteed.
 inline void router_gemma4_multi(const float* x, const float* inp_w, const float* inp_scale,
                                 int n_embd, int n_expert, int k, float eps, int32_t* ids,
                                 float* weights, int n_rows, void* stream) {
     if (!x || !inp_w || !ids || !weights || n_rows <= 0 || n_embd <= 0 || n_expert <= 0) return;
+    const int chunks = (n_expert + 15) / 16;   // 16 experts per block (one thread each)
+    float* lg = router_scratch((size_t) n_rows * (size_t) n_expert);
+    k_router_logits<<<(unsigned) ((size_t) n_rows * (size_t) chunks), 256,
+                      (size_t) n_embd * (int) sizeof(float), (cudaStream_t) stream>>>(
+        x, inp_w, inp_scale, n_embd, n_expert, eps, chunks, lg);
     const int blocks = n_rows < 65535 ? n_rows : 65535;
-    const int smem_bytes = (n_embd + n_expert) * (int)sizeof(float);
-    k_router<<<(unsigned)blocks, 256, smem_bytes, (cudaStream_t)stream>>>(
-        x, inp_w, inp_scale, n_embd, n_expert, k, eps, n_rows, ids, weights);
+    k_router_topk<<<(unsigned) blocks, 256, (size_t) n_expert * (int) sizeof(float),
+                    (cudaStream_t) stream>>>(lg, n_expert, k, n_rows, ids, weights);
 }
 
 /// One row (the decode token): x [n_embd], ids / weights [k].  The multi-row form above is the
@@ -748,68 +933,121 @@ inline void router_gemma4(const float* x, const float* inp_w, const float* inp_s
     router_gemma4_multi(x, inp_w, inp_scale, n_embd, n_expert, k, eps, ids, weights, 1, stream);
 }
 
-/// Fused-dequant block dot: the row is DEQUANTISED on the fly (dev_dequant_elem at element offset
-/// elem_off + i) against the shared h row; the f32 products (the oracle's gr[i] * h[i],
-/// host_reference.hpp:163) accumulate in DOUBLE, warp tree + the 8 warp partials (the
-/// k_attn_fwd block_dot pattern), cast to f32 - the oracle's g / u / acc are f32.  Every thread
-/// gets the value back; the two __syncthreads must be reached by ALL threads of the block.
-/// Task 024 note: the FFN kernels no longer call this - they are warp-per-row (warp_dot_dequant)
-/// AND multi-block now (the single-block launch was the real 0.3 tok/s limit, not the barriers).
-/// It stays because the engine's k_matvec_dequant (gemma4_engine.cu:620) still uses it, and that
-/// file is out of this task's scope.
-__device__ float block_dot_dequant(uint32_t type, const uint8_t* __restrict__ row, int64_t elem_off,
-                                   const float* __restrict__ hs, int n, int tid, double* warp_part,
-                                   float* s_sh) {
-    double acc = 0.0;
-    for (int i = tid; i < n; i += 256) {
-        const float v = dev_dequant_elem(type, row, elem_off + (int64_t)i);
-        acc += (double)(v * hs[i]);
+/// Type-specialised fused-dequant dot, lane-stride-32 partition (warp_dot_dequant's inner loop).
+/// THE SWITCH IS OUTSIDE THE ELEMENT LOOP: each quant type gets its own tight loop the compiler can
+/// unroll and pipeline, and the per-superblock invariants are hoisted (Q4_K/Q6_K: d, dmin + the
+/// 12 scale bytes once per 256 elements; Q8_0/Q5_0: d once per 32).  The old per-element
+/// dev_dequant_elem call serialized the row behind one switch + call + full memory-latency stall
+/// per element: measured on the RX 9070 every dequant kernel sat at ~1-4% of ALU peak for want of
+/// exactly this.  Bit-exactness: same nibble / scale / fp16 derivation as dev_dequant_elem, same
+/// __fmul_rn / __fsub_rn shapes (no FMA fusion), same f32 products; the accumulation ORDER is the
+/// lane-stride-32 partition + the caller's wsum_f tree - unchanged, inside the 1e-5 rel / 1e-6 abs
+/// gate.  Rows that are not block-aligned, or types not listed here, fall through to the generic
+/// per-element path (bit-identical to before).
+__device__ __forceinline__ float warp_dot_typed(uint32_t type, const uint8_t* __restrict__ blob,
+                                                 int64_t off, const float* __restrict__ hs, int n,
+                                                 int lane) {
+    float acc = 0.0f;
+    if (type == kTypeQ4_K && (off & 255) == 0 && (n & 255) == 0) {
+        // 256-element superblock (144 B: d u16, dmin u16, scales[12], qs[128]).  This lane's
+        // element j = lane + 32*m sits in group g = m/2, half = m%2, so its scale index 2g+half
+        // is just m - one dev_get_scale_min_k4 per unrolled iteration, the 12 scale bytes CSE.
+        const int64_t base = off >> 8;
+        for (int sb = 0; sb < n >> 8; ++sb) {
+            const uint8_t* b = blob + (base + sb) * 144;
+            const float d = dev_fp16_to_fp32(dev_read_u16(b));
+            const float mn = dev_fp16_to_fp32(dev_read_u16(b + 2));
+            const uint8_t* scales = b + 4;
+            const uint8_t* q = b + 16;
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                uint8_t sc, mm;
+                dev_get_scale_min_k4(m, scales, sc, mm);
+                const float d1 = d * (float)sc, m1 = mn * (float)mm;
+                const uint8_t qb = q[(m >> 1) * 32 + lane];
+                const float code = (float)((m & 1) ? (qb >> 4) : (qb & 0x0F));
+                acc += __fsub_rn(__fmul_rn(d1, code), m1) * hs[sb * 256 + lane + 32 * m];
+            }
+        }
+    } else if (type == kTypeQ6_K && (off & 255) == 0 && (n & 255) == 0) {
+        // 256-element superblock (210 B: ql[128], qh[64], scales[16] int8, d u16 LAST).  j =
+        // lane + 32*m: nhalf = m/4, slot = m%4, the 32-group position is lane, is = lane/16.
+        const int64_t base = off >> 8;
+        for (int sb = 0; sb < n >> 8; ++sb) {
+            const uint8_t* b = blob + (base + sb) * 210;
+            const uint8_t* ql = b;
+            const uint8_t* qh = b + 128;
+            const int8_t* sc = (const int8_t*)(b + 192);
+            const float d = dev_fp16_to_fp32(dev_read_u16(b + 208));
+            const int is = lane >> 4;
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                const int nhalf = m >> 2;
+                const uint8_t qb = ql[nhalf * 64 + lane + 32 * (m & 1)];
+                const int nib = (m & 2) ? (qb >> 4) : (qb & 0x0F);
+                const int qv = nib | (((qh[nhalf * 32 + lane] >> (2 * (m & 3))) & 3) << 4);
+                const int q = qv - 32;
+                acc += __fmul_rn(__fmul_rn(d, (float)sc[nhalf * 8 + is + 2 * (m & 3)]), (float)q) *
+                       hs[sb * 256 + lane + 32 * m];
+            }
+        }
+    } else if (type == kTypeQ8_0 && (off & 31) == 0 && (n & 31) == 0) {
+        // 32-element block (34 B: d u16 + qs[32] int8).  j = lane + 32*m -> block m.
+        const int64_t base = off >> 5;
+        for (int m = 0; m < n >> 5; ++m) {
+            const uint8_t* b = blob + (base + m) * 34;
+            const float d = dev_fp16_to_fp32(dev_read_u16(b));
+            const int8_t q = ((const int8_t*)(b + 2))[lane];
+            acc += __fmul_rn((float)q, d) * hs[lane + 32 * m];
+        }
+    } else if (type == kTypeQ5_0 && (off & 31) == 0 && (n & 31) == 0) {
+        // 32-element block (22 B: d u16, qh[4], qs[16]).  j = lane + 32*m -> block m; the 5th bit
+        // of element j is bit j of qh (dev_dequant_elem's Q5_0 case, verbatim).
+        const int64_t base = off >> 5;
+        for (int m = 0; m < n >> 5; ++m) {
+            const uint8_t* b = blob + (base + m) * 22;
+            const float d = dev_fp16_to_fp32(dev_read_u16(b));
+            const uint32_t h = (uint32_t) b[2] | ((uint32_t) b[3] << 8) | ((uint32_t) b[4] << 16) |
+                               ((uint32_t) b[5] << 24);
+            const uint8_t* qs = b + 6;
+            const int x = (lane < 16)
+                              ? (int) (qs[lane] & 0x0F) | (int) (((h >> lane) & 1u) << 4)
+                              : (int) (qs[lane - 16] >> 4) | (int) (((h >> lane) & 1u) << 4);
+            acc += __fmul_rn((float) (x - 16), d) * hs[lane + 32 * m];
+        }
+    } else {
+        for (int i = lane; i < n; i += 32)
+            acc += dev_dequant_elem(type, blob, off + i) * hs[i];
     }
-    acc = wsum_d(acc);
-    if ((tid & 31) == 0) warp_part[tid >> 5] = acc;
-    __syncthreads();
-    if (tid == 0) {
-        double s = 0.0;
-        for (int i = 0; i < 8; ++i) s += warp_part[i];
-        *s_sh = (float)s;
-    }
-    __syncthreads();
-    return *s_sh;
+    return acc;
 }
 
-/// Warp-per-row fused-dequant dot (task 024): ONE warp reduces ONE row against the shared hs row -
-/// the barrier-free replacement for block_dot_dequant inside the expert FFN.  The 32 lanes cover n
-/// with stride 32 (lane, lane + 32, ...), dequantise + MAC into a double (the f32 product v * hs[i]
-/// widened exactly as block_dot_dequant does), then the 5-step __shfl_xor warp tree (wsum_d).  No
-/// __syncthreads: a warp shuffle is synchronous, so the per-dot-product barrier storm (2 barriers x
-/// 1408 dots x 8 experts x 30 layers = 675,840 per token) collapses.  Every lane gets the sum back;
-/// the caller (ffn_act_rows) has lane 0 store act[r].  The reduction ORDER differs from the block
-/// version (lane-stride-32 partition + 32-lane tree vs tid-stride-256 + the 8 warp partials) - the
-/// oracle gate (1e-5 rel / 1e-6 abs) covers that; the task pins only the f32 products, the double
-/// accumulation and the f32 cast, all preserved here.  All 32 lanes of a warp run the same row (the
+/// Warp-per-row fused-dequant dot (task 024): ONE warp reduces ONE row against the shared hs row,
+/// NO __syncthreads (a warp shuffle is synchronous - the per-dot-product barrier storm collapses).
+/// The 32 lanes cover n with stride 32 (lane, lane + 32, ...); the dot itself is warp_dot_typed's
+/// type-specialised loop; then the 5-step __shfl_xor tree (wsum_f) - every lane gets the sum back,
+/// the caller (ffn_act_rows) has lane 0 store act[r].  f32 accumulation like the oracle's
+/// expert_ffn dots (host_reference.hpp:163-170); a double accumulator is ~1/64 the FP32 rate on
+/// RDNA4 and dominated it.  The reduction ORDER is the lane-stride-32 partition + 32-lane tree -
+/// the oracle gate (1e-5 rel / 1e-6 abs) covers it.  All 32 lanes of a warp run the same row (the
 /// row index depends only on the warp), so the full-mask __shfl_xor_sync is always converged.
 __device__ float warp_dot_dequant(uint32_t type, const uint8_t* __restrict__ row, int64_t elem_off,
-                                  const float* __restrict__ hs, int n, int lane) {
-    double acc = 0.0;
-    for (int i = lane; i < n; i += 32) {
-        const float v = dev_dequant_elem(type, row, elem_off + (int64_t)i);
-        acc += (double)(v * hs[i]);
-    }
-    acc = wsum_d(acc);
-    return (float)acc;
+                                   const float* __restrict__ hs, int n, int lane) {
+    return wsum_f(warp_dot_typed(type, row, elem_off, hs, n, lane));
 }
 
 // --------------------------------------------------------------------------------------------
-// task 024: the FFN kernels are MULTI-BLOCK, and the arithmetic lives in TWO shared device bodies
-// (ffn_act_rows + ffn_down_dot) that BOTH kernel families call, so the expert pair and the dense
-// FFN cannot drift.  Measured on the RX 9070 (gfx1201, ~56 CUs): the old <<<1,256>>> launch put
+// task 024: the FFN kernels are MULTI-BLOCK, and the arithmetic lives in the shared device bodies
+// (ffn_act_rows for the act rows; the same warp-per-output down loop in all three down kernels)
+// that BOTH kernel families call, so the expert pair and the dense FFN cannot drift.  Measured on the RX 9070 (gfx1201, ~56 CUs): the old <<<1,256>>> launch put
 // the whole expert FFN (8 experts x 30 layers x 3*704*2816 ~= 1.4 billion dequantised elements per
 // token) - and the dense FFN (535 million) - on ONE compute unit while the GPU sat at 6.3%
 // utilization.  Killing the per-dot-product barrier storm FIRST (warp-per-row, above) changed
 // NOTHING (0.3 -> 0.3 tok/s): the unit was ALU-saturated, not barrier-stalled, so the only lever
-// left is more BLOCKS.  The split keeps every oracle-pinned bit: the geglu act rows and the down
-// dot product are the SAME device bodies as the single-block kernel used (f32 products, double
-// accumulation, f32 cast), the per-expert contribution t_s = (oe_s * sc_s) * w_s keeps the *_rn
+// left is more BLOCKS.  The split keeps every oracle-pinned bit: the geglu act rows are the
+// shared body ffn_act_rows and the three down kernels run the same warp-per-output loop (f32
+// products, f32 accumulation, f32 cast), the per-expert contribution t_s = (oe_s * sc_s) * w_s
+// keeps the *_rn
 // epilogue (:527), and the fold over experts is a left-to-right f32 chain in ROUTING ORDER -
 // bit-identical to the oracle's sequential accumulation (host_reference.hpp:517-528: moe starts at
 // 0 and takes k plain f32 += of the independent t_s; fadd(0, t_0) == t_0, so folding from 0 in
@@ -826,11 +1064,10 @@ __device__ float warp_dot_dequant(uint32_t type, const uint8_t* __restrict__ row
 /// left one 2-row chunk of 26).  The 32 lanes cover n_embd with stride 32; warp_dot_dequant
 /// reduces with __shfl_xor - NO __syncthreads per dot.  The expert kernels pass the FUSED
 /// gate_up blob (the up rows sit at n_ff + r, hence u_base = n_ff * n_embd); the dense kernel
-/// passes its two separate blobs (u_base = 0).  The reduction ORDER differs from
-/// block_dot_dequant's (lane-stride-32 partition + the 32-lane tree vs tid-stride-256 + the 8
-/// warp partials) - the oracle gate (1e-5 rel / 1e-6 abs) covers that; the pinned semantics (the
-/// f32 products v * hs[i], the double accumulation, the f32 cast, gelu_tanh_dev) are preserved
-/// exactly.
+/// passes its two separate blobs (u_base = 0).  The reduction ORDER is the lane-stride-32
+/// partition + the 32-lane tree (warp_dot_typed + wsum_f) - the oracle gate (1e-5 rel / 1e-6 abs)
+/// covers that; the pinned semantics (the f32 products v * hs[i], the f32 accumulation,
+/// gelu_tanh_dev) are preserved exactly.
 __device__ __forceinline__ void ffn_act_rows(uint32_t g_type, const uint8_t* __restrict__ gblob,
                                              int64_t g_base, uint32_t u_type,
                                              const uint8_t* __restrict__ ublob, int64_t u_base,
@@ -844,19 +1081,6 @@ __device__ __forceinline__ void ffn_act_rows(uint32_t g_type, const uint8_t* __r
                                          n_embd, lane);
         if (lane == 0) act[r] = gelu_tanh_dev(g) * u;   // geglu = gelu(gate) * up (:165)
     }
-}
-
-/// The down-projection dot (shared body 2): one output row o of the [n_embd][n_ff] down blob
-/// against the shared act vector - the f32 products widened to double, accumulated sequentially
-/// (the oracle's acc, host_reference.hpp:167-172), cast to f32.  The EPILOGUE is the caller's: the
-/// expert fold applies (oe * sc) * w with the *_rn intrinsics (:527), the dense FFN writes
-/// (float)acc straight to out (:443-450).
-__device__ __forceinline__ float ffn_down_dot(uint32_t d_type, const uint8_t* __restrict__ dblob,
-                                              const float* __restrict__ act, int64_t off, int n_ff) {
-    double acc = 0.0;
-    for (int r = 0; r < n_ff; ++r)
-        acc += (double)(dev_dequant_elem(d_type, dblob, off + r) * act[r]);
-    return (float)acc;
 }
 
 /// The FFN scratch (task 024): the act rows (k * n_ff for the expert pair, n_ff for the dense) and
@@ -965,9 +1189,17 @@ __global__ void __launch_bounds__(256) k_expert_down_ids(const uint8_t* __restri
     const uint8_t* dn = down + (size_t)e * (size_t)dn_slab;
     float* out_s = part + (size_t)s * (size_t)n_embd;
     const float w = weights[s];
-    for (int o = tid * b + c; o < n_embd; o += 256 * b) {
-        const float oe = ffn_down_dot(dn_type, dn, act, (int64_t)o * (int64_t)n_ff, n_ff);
-        out_s[o] = __fmul_rn(__fmul_rn(oe, sc), w);   // t_s = (oe * sc) * w, :527
+    // WARP-PER-OUTPUT (the qwen4 bf16_gemv_warp shape): the block's 8 warps take the n_embd rows in
+    // warp-stride order and each row's n_ff dot is split across 32 lanes (r, r+32, ...), so the
+    // quantised row reads COALESCED and the chain is n_ff/32 steps per lane.  The old one-thread-per-
+    // row left ~60% of the block idle (o = tid*b+c runs out of rows at tid~100 of 256) and put n_ff
+    // serial dequants on every live thread.  The warp tree (wsum_f) replaces the sequential acc - the
+    // same reordering the act rows already make, inside the 1e-5 / 1e-6 gate.
+    const int warp = tid >> 5, lane = tid & 31;
+    for (int o = c * 8 + warp; o < n_embd; o += b * 8) {
+        const int64_t off = (int64_t)o * (int64_t)n_ff;
+        const float acc = wsum_f(warp_dot_typed(dn_type, dn, off, act, n_ff, lane));
+        if (lane == 0) out_s[o] = __fmul_rn(__fmul_rn(acc, sc), w);   // t_s = (oe * sc) * w, :527
     }
 }
 
@@ -992,9 +1224,17 @@ __global__ void __launch_bounds__(256) k_expert_down_ptrs(const uint8_t* const* 
     const uint8_t* dn = dn_ptrs[s];
     float* out_s = part + (size_t)s * (size_t)n_embd;
     const float w = weights[s];
-    for (int o = tid * b + c; o < n_embd; o += 256 * b) {
-        const float oe = ffn_down_dot(dn_type, dn, act, (int64_t)o * (int64_t)n_ff, n_ff);
-        out_s[o] = __fmul_rn(__fmul_rn(oe, sc), w);   // t_s = (oe * sc) * w, :527
+    // WARP-PER-OUTPUT (the qwen4 bf16_gemv_warp shape): the block's 8 warps take the n_embd rows in
+    // warp-stride order and each row's n_ff dot is split across 32 lanes (r, r+32, ...), so the
+    // quantised row reads COALESCED and the chain is n_ff/32 steps per lane.  The old one-thread-per-
+    // row left ~60% of the block idle (o = tid*b+c runs out of rows at tid~100 of 256) and put n_ff
+    // serial dequants on every live thread.  The warp tree (wsum_f) replaces the sequential acc - the
+    // same reordering the act rows already make, inside the 1e-5 / 1e-6 gate.
+    const int warp = tid >> 5, lane = tid & 31;
+    for (int o = c * 8 + warp; o < n_embd; o += b * 8) {
+        const int64_t off = (int64_t)o * (int64_t)n_ff;
+        const float acc = wsum_f(warp_dot_typed(dn_type, dn, off, act, n_ff, lane));
+        if (lane == 0) out_s[o] = __fmul_rn(__fmul_rn(acc, sc), w);   // t_s = (oe * sc) * w, :527
     }
 }
 
@@ -1089,8 +1329,18 @@ __global__ void __launch_bounds__(256) k_dense_down(const uint8_t* __restrict__ 
     const int tid = threadIdx.x;
     for (int r = tid; r < n_ff; r += 256) act[r] = act_buf[r];
     __syncthreads();
-    for (int o = tid * b + blockIdx.x; o < n_embd; o += 256 * b)   // INTERLEAVED: o % b == block
-        out[o] = ffn_down_dot(d_type, down, act, (int64_t)o * (int64_t)n_ff, n_ff);   // :443-450
+    // WARP-PER-OUTPUT (the k_expert_down_ptrs shape): the block's 8 warps take the n_embd rows in
+    // warp-stride order and each row's n_ff dot is split across 32 lanes (r, r+32, ...), so the
+    // quantised row reads COALESCED and the chain is n_ff/32 steps per lane.  The old
+    // o = tid*b + blockIdx.x left only ~n_embd/b of 256 threads live (b=224 -> ~13, 95% idle) and
+    // put n_ff serial dequants on every live thread.  The dense branch has NO down scale (the
+    // oracle writes out plainly, host_reference.hpp:443-450), so out[o] = acc.
+    const int warp = tid >> 5, lane = tid & 31;
+    for (int o = blockIdx.x * 8 + warp; o < n_embd; o += b * 8) {
+        const int64_t off = (int64_t)o * (int64_t)n_ff;
+        const float acc = wsum_f(warp_dot_typed(d_type, down, off, act, n_ff, lane));
+        if (lane == 0) out[o] = acc;   // :443-450
+    }
 }
 
 /// The dense (shared-branch) FFN, decode (ONE token): out = down @ (gelu(gate @ h) * (up @ h)),

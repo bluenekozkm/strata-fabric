@@ -173,9 +173,9 @@ struct LayerWeights {
     float* pre_ffw_norm_2 = nullptr;
     float* post_ffw_norm = nullptr;      // the layer tail's norm
     float* layer_output_scale = nullptr; // [1]
-    float* router_inp = nullptr;         // ffn_gate_inp.weight, f32 [n_expert][n_embd] (byte-identical to the
-                                         // GGUF [n_embd, n_expert] dim0-contiguous - gemma4_kernels.cuh's
-                                         // router contract)
+    float* router_inp = nullptr;         // ffn_gate_inp.weight, f32 [n_embd][n_expert] - TRANSPOSED at
+                                         // load (f32_router_t) from the GGUF [n_embd, n_expert]
+                                         // dim0-contiguous blob so the router matvec's lanes coalesce
     float* router_scale = nullptr;       // ffn_gate_inp.scale [n_embd]
     float* down_exps_scale = nullptr;    // ffn_down_exps.scale [n_expert]
     uint8_t* attn_q = nullptr;
@@ -491,6 +491,33 @@ bool load(const std::string& path, Model& m, std::string& err) {
         m.uploaded += t->elements() * 4;
         return upload_f32(*t, src);
     };
+    // The router's matvec runs ONE THREAD PER EXPERT, f32 sequential (the oracle's order, bit-exact
+    // - gemma4_kernels.cuh's k_router); with the GGUF [n_expert][n_embd] row-major upload a step's
+    // 32 lanes read 32 rows n_embd apart - every load instruction pulls 32 cache lines for 128
+    // bytes of use (measured on the RX 9070: k_router 190 us per launch, 23% of decode).  Transpose
+    // once at load into [n_embd][n_expert] so a step's lanes read CONTIGUOUS bytes; the per-expert
+    // accumulation order is untouched, so the logits stay bit-exact.
+    auto f32_router_t = [&](const std::string& name, int64_t n_embd, int64_t n_expert) -> float* {
+        const strata::TensorInfo* t = find(name);
+        if (!t) return nullptr;
+        if (t->type != 0) {   // F32 only (the layout table's router type; upload_f32's BF16/F16 widening would go here if a file ever needed it)
+            std::fprintf(stderr, "strata-gemma4: %s is %s, expected F32\n", t->name.c_str(),
+                         t->type_name());
+            std::exit(1);
+        }
+        const size_t n = (size_t) n_embd * (size_t) n_expert;
+        const float* src = (const float*) gm.shard(shard).tensor_data(*t);
+        std::vector<float> tr(n);
+        for (int64_t e = 0; e < n_expert; ++e)
+            for (int64_t i = 0; i < n_embd; ++i)
+                tr[(size_t) i * (size_t) n_expert + (size_t) e] =
+                    src[(size_t) e * (size_t) n_embd + (size_t) i];
+        float* d = nullptr;
+        CK(cudaMalloc(&d, n * 4));
+        CK(cudaMemcpy(d, tr.data(), n * 4, cudaMemcpyHostToDevice));
+        m.uploaded += n * 4;
+        return d;
+    };
     auto raw = [&](const std::string& name, uint32_t* type) -> uint8_t* {
         const strata::TensorInfo* t = find(name);
         if (!t) return nullptr;
@@ -550,7 +577,7 @@ bool load(const std::string& path, Model& m, std::string& err) {
         L.pre_ffw_norm_2 = f32(B + "pre_ffw_norm_2.weight");
         L.post_ffw_norm = f32(B + "post_ffw_norm.weight");
         L.layer_output_scale = f32(B + "layer_output_scale.weight");
-        L.router_inp = f32(B + "ffn_gate_inp.weight");
+        L.router_inp = f32_router_t(B + "ffn_gate_inp.weight", g.n_embd, g.n_expert);
         L.router_scale = f32(B + "ffn_gate_inp.scale");
         L.down_exps_scale = f32(B + "ffn_down_exps.scale");
         for (const float* p : {L.attn_norm, L.attn_q_norm, L.attn_k_norm, L.post_attention_norm, L.ffn_norm,
@@ -612,24 +639,29 @@ void print_geometry(const strata::gemma4::Gemma4Geometry& g) {
 // The forward's own kernels: the projections and the head are matvecs against QUANTISED weights (the
 // GGUF bytes, dequantised on the fly - the same dev_dequant_elem the FFN kernels use, bitwise against
 // the host reference), and the block's residuals, the layer tail and the logit softcap / argmax are
-// small f32 ops.  The arithmetic follows the house pattern: the matvec dot is block_dot_dequant's
-// double block reduction (k_attn_fwd's shape - the oracle's f32 sequential dot is the accuracy floor,
-// the 1e-4 parity gate lives with it; recorded), and the residual / tail fusions keep the oracle's op
+// small f32 ops.  The arithmetic follows the house pattern: the matvec dot is warp-per-row with f32
+// accumulation (the oracle's f32 sequential dot is the accuracy floor, the 1e-4 parity gate lives
+// with it; recorded - the old double block reduction ran ~1/64 rate on RDNA4's FP64), and the
+// residual / tail fusions keep the oracle's op
 // order with the *_rn intrinsics so no FMA fuses a step the host reference performs separately.
 // --------------------------------------------------------------------------------------------
 
-/// y[o] = sum_i dequant(W[o * n_in + i]) * x[i] - one block per output row (grid-stride), the row
-/// dequantised on the fly against the shared x.  W is [n_out][n_in] row-major: the GGUF dim0-contiguous
-/// projection layout IS this (layout.hpp:50), no transpose anywhere.  Used for attn_q / attn_k / attn_v
-/// ([n_head*hd | nkv*hd][n_embd]), attn_output ([n_embd][n_head*hd]) and the tied head
-/// ([n_vocab][n_embd]).
+/// y[o] = sum_i dequant(W[o * n_in + i]) * x[i] - WARP-PER-ROW: the block's 8 warps take the output
+/// rows in warp-stride order and each row's n_in dot is split across 32 lanes (r, r+32, ...), so the
+/// quantised row reads COALESCED, the accumulation is FLOAT (RDNA4's FP64 runs ~1/64 the FP32 rate,
+/// and the oracle's dot is f32 sequential anyway - host_reference.hpp), and the 5-step shfl tree
+/// (wsum_f) replaces block_dot_dequant's 2 __syncthreads + double reduction per row.  W is
+/// [n_out][n_in] row-major: the GGUF dim0-contiguous projection layout IS this (layout.hpp:50), no
+/// transpose anywhere.  Used for attn_q / attn_k / attn_v ([n_head*hd | nkv*hd][n_embd]),
+/// attn_output ([n_embd][n_head*hd]) and the tied head ([n_vocab][n_embd]).
 __global__ void __launch_bounds__(256) k_matvec_dequant(const float* __restrict__ x, const uint8_t* __restrict__ w,
                                                         uint32_t type, float* __restrict__ y, int n_out, int n_in) {
-    __shared__ double warp_part[8];
-    __shared__ float s_sh;
-    const int tid = threadIdx.x;
-    for (int o = blockIdx.x; o < n_out; o += gridDim.x)
-        y[o] = gemma4k::block_dot_dequant(type, w, (int64_t) o * (int64_t) n_in, x, n_in, tid, warp_part, &s_sh);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int o = blockIdx.x * 8 + warp; o < n_out; o += gridDim.x * 8) {
+        const int64_t off = (int64_t) o * (int64_t) n_in;
+        const float acc = gemma4k::wsum_f(gemma4k::warp_dot_typed(type, w, off, x, n_in, lane));
+        if (lane == 0) y[o] = acc;
+    }
 }
 
 /// dst[i] = dequant(emb[tok * n + i]) * scale - the embedding row (one block).  The scale is sqrt(n_embd)
@@ -748,7 +780,10 @@ __global__ void k_argmax(const float* __restrict__ x, int n, int* __restrict__ o
 inline void matvec_dequant(const float* x, const void* w, uint32_t type, float* y, int n_out, int n_in,
                            void* stream) {
     if (n_out <= 0 || n_in <= 0) return;
-    const int blocks = n_out < 65535 ? n_out : 65535;
+    const int rows_per_block = 8;   // one warp per output row
+    const int blocks = (n_out + rows_per_block - 1) / rows_per_block < 65535
+                           ? (n_out + rows_per_block - 1) / rows_per_block
+                           : 65535;
     k_matvec_dequant<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(x, (const uint8_t*) w, type, y, n_out,
                                                                            n_in);
 }
@@ -849,6 +884,25 @@ struct Session {
 /// post_ffw_norm_2) -> post_ffw_norm + residual -> layer_output_scale.  x holds the running hidden
 /// state [n_embd]; s.pos carries the token's absolute position; the cache stores it at slot(l, pos)
 /// (an SWA layer: pos % window).
+// --------------------------------------------------------------------------------------------
+// STRATA_PHASE_STATS=1: per-phase timing, DIAGNOSTIC ONLY.  Every boundary cudaDeviceSynchronize-s,
+// so the numbers are the serialized truth (no overlap across a boundary) - that is the point: it
+// shows where the ms/token actually goes.  Off by default; generate() sets g_ph.on per call.
+// --------------------------------------------------------------------------------------------
+struct PhaseStats {
+    bool on = false;
+    double attn = 0, dense = 0, host = 0, expert = 0, tail = 0, head = 0, sample = 0;
+    long long n_moe = 0, n_pos = 0;
+    Clock::time_point t{};
+};
+PhaseStats g_ph;
+
+inline void ph_mark(double& acc) {
+    CK(cudaDeviceSynchronize());
+    acc += std::chrono::duration<double, std::milli>(Clock::now() - g_ph.t).count();
+    g_ph.t = Clock::now();
+}
+
 void block_forward(const Model& m, Session& s, int64_t l, int pos) {
     const LayerWeights& L = m.layers[(size_t) l];
     const strata::gemma4::Gemma4Geometry& g = m.g;
@@ -861,6 +915,7 @@ void block_forward(const Model& m, Session& s, int64_t l, int pos) {
     // RoPE factors: FULL-ATTENTION layers ONLY, the global rope_freqs.weight (gemma4.cpp:201-205;
     // host_reference.hpp:288-294)
     const float* factors = (!L.is_swa && m.rope_freqs) ? m.rope_freqs : nullptr;
+    if (g_ph.on) g_ph.t = Clock::now();
 
     // ---- attention: norm -> Q -> per-head norm + RoPE ----
     gemma4k::rms_norm_f32(s.x, s.hn, L.attn_norm, 1, ne, eps, nullptr);
@@ -892,11 +947,13 @@ void block_forward(const Model& m, Session& s, int64_t l, int pos) {
     // ---- wo -> post_attention_norm + residual ----
     matvec_dequant(s.attn_buf, L.attn_o, L.attn_o_type, s.wo, ne, nh * hd, nullptr);
     rms_add(s.x, s.wo, L.post_attention_norm, ne, eps, nullptr);   // s.x = attn_out from here on
+    if (g_ph.on) ph_mark(g_ph.attn);
 
     // ---- the shared (dense) FFN ----
     gemma4k::rms_norm_f32(s.x, s.h1, L.ffn_norm, 1, ne, eps, nullptr);
     gemma4k::dense_ffn_gelu(s.h1, L.ffn_gate, L.ffn_gate_type, L.ffn_up, L.ffn_up_type, L.ffn_down,
                             L.ffn_down_type, ne, (int) g.n_ff_dense, s.mlp, nullptr);
+    if (g_ph.on) ph_mark(g_ph.dense);
 
     // ---- the MoE branch (a non-MoE layer - no ffn_gate_inp - skips it whole, gemma4.cpp:291;
     // host_reference.hpp:453-538) ----
@@ -931,9 +988,11 @@ void block_forward(const Model& m, Session& s, int64_t l, int pos) {
                       cudaMemcpyHostToDevice));
         CK(cudaMemcpy(s.tier.dn_ptrs, s.tier.h_dn.data(), (size_t) g.n_expert_used * sizeof(const uint8_t*),
                       cudaMemcpyHostToDevice));
+        if (g_ph.on) { ph_mark(g_ph.host); ++g_ph.n_moe; }
         gemma4k::expert_ffn_gelu_ptrs(s.moe_in, s.tier.gu_ptrs, L.gate_up_exps_type, s.tier.dn_ptrs,
                                       L.down_exps_type, L.down_exps_scale, s.ids, s.wts, ne,
                                       (int) g.n_ff_exp, (int) g.n_expert_used, s.moe_out, nullptr);
+        if (g_ph.on) ph_mark(g_ph.expert);
         // post_ffw_norm_2 on the expert sum, then mlp + moe (:531-537)
         gemma4k::rms_norm_f32(s.moe_out, s.moe_out, L.post_ffw_norm_2, 1, ne, eps, nullptr);
         vec_add(s.mlp, s.moe_out, ne, nullptr);
@@ -941,6 +1000,7 @@ void block_forward(const Model& m, Session& s, int64_t l, int pos) {
 
     // ---- the layer tail: post_ffw_norm + residual + layer_output_scale ----
     tail(s.x, s.mlp, L.post_ffw_norm, L.layer_output_scale, ne, eps, nullptr);
+    if (g_ph.on) { ph_mark(g_ph.tail); ++g_ph.n_pos; }
 }
 
 /// task 013's report: the kv cache budget - SWA layers ring at the window, full layers linear over
@@ -991,6 +1051,8 @@ GenResult generate(const Model& m, Session& s, const std::vector<int32_t>& ids, 
                    const std::atomic<bool>* stop,
                    const std::function<void(int64_t, double)>& on_prompt,
                    const std::function<void(int32_t)>& on_token) {
+    const char* phs = std::getenv("STRATA_PHASE_STATS");
+    g_ph.on = phs != nullptr && phs[0] != '\0';
     const strata::gemma4::Gemma4Geometry& g = m.g;
     const float emb_scale = std::sqrt((float) g.n_embd);   // gemma4.cpp:164
     const int64_t P = (int64_t) ids.size();
@@ -1039,7 +1101,9 @@ GenResult generate(const Model& m, Session& s, const std::vector<int32_t>& ids, 
     const auto t1 = Clock::now();
     for (int64_t i = 0; i < n_gen; ++i) {
         if (stop && stop->load()) { r.cancelled = true; break; }
+        if (g_ph.on) g_ph.t = Clock::now();
         head_logits();
+        if (g_ph.on) ph_mark(g_ph.head);
         if (ff) {
             CK(cudaMemcpy(logits_row.data(), s.logits, logits_row.size() * 4, cudaMemcpyDeviceToHost));
             if (std::fwrite(logits_row.data(), 4, logits_row.size(), ff) != logits_row.size()) {
@@ -1049,6 +1113,7 @@ GenResult generate(const Model& m, Session& s, const std::vector<int32_t>& ids, 
         }
         argmax(s.logits, (int) g.n_vocab, s.top1, nullptr);
         CK(cudaMemcpy(&top1_host, s.top1, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        if (g_ph.on) ph_mark(g_ph.sample);
         r.gen.push_back(top1_host);
         if (on_token) on_token(top1_host);
         if (i + 1 == n_gen) break;
@@ -1057,6 +1122,14 @@ GenResult generate(const Model& m, Session& s, const std::vector<int32_t>& ids, 
         if (fl) write_layers();
     }
     r.decode_ms = ms_since(t1);
+    if (g_ph.on) {
+        std::fprintf(stderr,
+                     "strata-gemma4: phase stats ms total: attn=%.1f dense=%.1f host=%.1f expert=%.1f "
+                     "tail=%.1f head=%.1f sample=%.1f | layer-calls=%lld moe-calls=%lld\n",
+                     g_ph.attn, g_ph.dense, g_ph.host, g_ph.expert, g_ph.tail, g_ph.head, g_ph.sample,
+                     g_ph.n_pos, g_ph.n_moe);
+        std::fflush(stderr);
+    }
     return r;
 }
 
@@ -1223,6 +1296,16 @@ int serve(const Model& m, int ctx, int64_t expert_cache_slots, double resident_g
         std::printf("DONE %d %d %.1f %.1f %s\n", (int) r.gen.size(), (int) P, r.prompt_ms, r.decode_ms,
                     r.finish());
         std::fflush(stdout);
+        if (const char* ts = std::getenv("STRATA_TIER_STATS"); ts != nullptr && ts[0] != '\0') {
+            const ExpertTier& t = sess.tier;
+            const long long tot = (long long) (t.hits + t.staged + t.file_served);
+            std::fprintf(stderr,
+                         "strata-gemma4: tier stats: hits=%lld (%.1f%%) admits=%lld staged=%lld ram_served=%lld file_served=%lld total_refs=%lld\n",
+                         (long long) t.hits, tot > 0 ? 100.0 * (double) t.hits / (double) tot : 0.0,
+                         (long long) t.admits, (long long) t.staged, (long long) t.ram_served,
+                         (long long) t.file_served, tot);
+            std::fflush(stderr);
+        }
     }
     return 0;
 }
