@@ -497,6 +497,12 @@ inline void attn_fwd_f32(const float* q, const float* k, const float* v, float* 
 // --------------------------------------------------------------------------------------------
 
 /// Warp-per-row forward attention.  Same layout contract as k_attn_fwd's header above.
+/// NQ4 = head_dim / 128: each lane owns the float4 tiles at d = lane*4 + i*128, so a K/V row is
+/// NQ4 vectorised loads per position (4 at head_dim 512, 2 at 256) - the same bytes as the scalar
+/// form in a quarter of the load instructions, fully coalesced and 16B-aligned (head_dim a
+/// multiple of 128; every cache row's base a multiple of 256 floats).  Templated so the inner
+/// loops fold completely.
+template <int NQ4>
 __global__ void __launch_bounds__(256) k_attn_fwd_tc(const float* __restrict__ q,
                                                      const float* __restrict__ k,
                                                      const float* __restrict__ v,
@@ -515,58 +521,75 @@ __global__ void __launch_bounds__(256) k_attn_fwd_tc(const float* __restrict__ q
     const int lo = window > 0 ? max(kv_start, p - window + 1) : kv_start;
     const int hi = min(p, kv_start + n_kv - 1);
     if (hi < lo) {                                      // the position is outside the cache: zeros
-        for (int d = lane; d < head_dim; d += 32) out[(size_t) row * head_dim + d] = 0.0f;
+        float4* o = (float4*) (out + (size_t) row * head_dim) + lane;
+        for (int i = 0; i < NQ4; ++i) o[i * 32] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
-    // this lane's q slice: d = lane + 32*i, i < head_dim/32 (head_dim is 256 or 512 here)
-    float qr[16];
-    const int nq = head_dim >> 5;
+    const float* qr = q + (size_t) row * head_dim + lane * 4;
+    float4 qk[NQ4];
 #pragma unroll
-    for (int i = 0; i < 16; ++i)
-        qr[i] = (i < nq) ? q[(size_t) row * head_dim + lane + (i << 5)] : 0.0f;
-    float acc[16];
+    for (int i = 0; i < NQ4; ++i) qk[i] = *(const float4*) (qr + i * 128);
+    float4 acc[NQ4];
 #pragma unroll
-    for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+    for (int i = 0; i < NQ4; ++i) acc[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float m = -INFINITY, l = 0.0f;
     for (int j = lo; j <= hi; ++j) {
         const size_t phys = (ring > 0) ? (size_t) ((kv_start + j) % ring) : (size_t) j;
-        const float* kr = k + (phys * n_head_kv + kvh) * (size_t) head_dim;
-        const float* vr = v + (phys * n_head_kv + kvh) * (size_t) head_dim;
+        const float* kr = k + (phys * n_head_kv + kvh) * (size_t) head_dim + lane * 4;
+        const float* vr = v + (phys * n_head_kv + kvh) * (size_t) head_dim + lane * 4;
         float s = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 16; ++i)
-            if (i < nq) s += qr[i] * kr[lane + (i << 5)];
+        for (int i = 0; i < NQ4; ++i) {
+            const float4 a = *(const float4*) (kr + i * 128);
+            s += qk[i].x * a.x + qk[i].y * a.y + qk[i].z * a.z + qk[i].w * a.w;
+        }
         s = wsum_f(s);                                  // the score, f32 products, no barrier
         const float mn = fmaxf(m, s);                   // online softmax (flash form)
         const float sc = (m == -INFINITY) ? 0.0f : expf(m - mn);
         const float pj = expf(s - mn);
         l = l * sc + pj;
-#pragma unroll
-        for (int i = 0; i < 16; ++i)
-            if (i < nq) acc[i] = acc[i] * sc + pj * vr[lane + (i << 5)];
         m = mn;
+#pragma unroll
+        for (int i = 0; i < NQ4; ++i) {
+            const float4 b = *(const float4*) (vr + i * 128);
+            acc[i].x = acc[i].x * sc + pj * b.x;
+            acc[i].y = acc[i].y * sc + pj * b.y;
+            acc[i].z = acc[i].z * sc + pj * b.z;
+            acc[i].w = acc[i].w * sc + pj * b.w;
+        }
     }
     const float inv = 1.0f / l;
-    for (int i = 0; i < nq; ++i)
-        out[(size_t) row * head_dim + lane + (i << 5)] = acc[i] * inv;
+    float4* o = (float4*) (out + (size_t) row * head_dim) + lane;
+#pragma unroll
+    for (int i = 0; i < NQ4; ++i)
+        o[i * 32] = make_float4(acc[i].x * inv, acc[i].y * inv, acc[i].z * inv, acc[i].w * inv);
 }
 
 /// One launch of k_attn_fwd_tc - the layout contract is k_attn_fwd's (same arguments minus
 /// score_cap).  8 rows (warps) per block; degenerate shapes write nothing, as there.  A head_dim
-/// past the register tile (512) falls back to the pair path's kernel - the TC path's shapes are
-/// 512 (full) and 256 (SWA).
+/// that is not a multiple of 128 (or past the register tile, 512) falls back to the pair path's
+/// kernel - the TC path's shapes are 512 (full) and 256 (SWA).
 inline void attn_fwd_tc(const float* q, const float* k, const float* v, float* out,
                         const int32_t* pos, int n_q, int n_kv, int n_head, int n_head_kv,
                         int head_dim, int window, int kv_start, int ring, void* stream) {
     if (n_q <= 0 || n_head <= 0 || n_head_kv <= 0 || head_dim <= 0) return;
-    if (head_dim > 512) {
+    if (head_dim % 128 != 0 || head_dim > 512) {
         attn_fwd_f32(q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start,
                      ring, stream);
         return;
     }
     const int blocks = (n_q + 7) / 8;
-    k_attn_fwd_tc<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
-        q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start, ring);
+    const unsigned b = (unsigned) blocks;
+    cudaStream_t st = (cudaStream_t) stream;
+    if (head_dim == 512)
+        k_attn_fwd_tc<4><<<b, 256, 0, st>>>(q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv,
+                                            head_dim, window, kv_start, ring);
+    else if (head_dim == 256)
+        k_attn_fwd_tc<2><<<b, 256, 0, st>>>(q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv,
+                                            head_dim, window, kv_start, ring);
+    else
+        k_attn_fwd_tc<1><<<b, 256, 0, st>>>(q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv,
+                                            head_dim, window, kv_start, ring);
 }
 
 // --------------------------------------------------------------------------------------------
