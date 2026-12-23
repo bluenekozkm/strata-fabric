@@ -704,6 +704,20 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       set_tests_properties(gemma4_attention_test PROPERTIES SKIP_RETURN_CODE 77)
       list(APPEND _strata_hip_tests gemma4_attention_test)
     endif()
+    # Gemma 4's KV cache (task 013): the SWA ring (window rows) + full-history (ctx rows) buffers,
+    # the slot mapping and the attention kernel's additive `ring` argument - against the same
+    # block_forward:357-382 mirror as gemma4_attention_test, at both layer classes' real shapes
+    # plus the ring-eviction crux.  GPU, synthetic, no model; exit 77 without a device.  The .cpp
+    # pulls in __global__ kernels through the header, so it compiles as HIP.
+    if(STRATA_BUILD_TESTS)
+      set_source_files_properties(tests/gemma4/kv_cache_test.cpp PROPERTIES LANGUAGE HIP)
+      add_executable(gemma4_kv_cache_test tests/gemma4/kv_cache_test.cpp)
+      target_include_directories(gemma4_kv_cache_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/gemma4)
+      target_link_libraries(gemma4_kv_cache_test PRIVATE strata_kernels strata_hip_runtime)
+      add_test(NAME gemma4_kv_cache_test COMMAND gemma4_kv_cache_test)
+      set_tests_properties(gemma4_kv_cache_test PROPERTIES SKIP_RETURN_CODE 77)
+      list(APPEND _strata_hip_tests gemma4_kv_cache_test)
+    endif()
     # Gemma 4's MoE kernels (task 009): router_gemma4 (the LOCAL (128, 8) router - rms+scale
     # prologue, matvec, softmax, top-k), expert_ffn_gelu and dense_ffn_gelu (GELU, NOT SwiGLU, with
     # on-device scalar dequant) against the host oracle's MoE branch (host_reference.hpp:453-536),

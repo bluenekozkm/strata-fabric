@@ -212,7 +212,7 @@ void run_random(const char* what, int n_head, int n_head_kv, int head_dim, int w
     int32_t* dpos = dup(pos);
     float* dout = dzero(q.size());
     gk::attn_fwd_f32(dq, dk, dv, dout, dpos, n_q, n_kv, n_head, n_head_kv, head_dim, window,
-                     kv_start, nullptr);
+                     kv_start, 0, nullptr);
     lck(what);
     const std::vector<float> got = ddown(dout, q.size());
     check(all_close(got.data(), want.data(), q.size()), what);
@@ -281,7 +281,7 @@ void test_window_eviction() {
         int32_t* dpos = dup(pos);
         float* dout = dzero(q.size());
         gk::attn_fwd_f32(dq, dk, dv, dout, dpos, n_head, n_kv, n_head, n_head_kv, head_dim, window,
-                         kv_start, nullptr);
+                         kv_start, 0, nullptr);
         lck("eviction random");
         const std::vector<float> got = ddown(dout, q.size());
         check(all_close(got.data(), want.data(), q.size()),
@@ -319,7 +319,7 @@ void test_window_eviction() {
         int32_t* dpos = dup(pos);
         float* dout = dzero(q.size());
         gk::attn_fwd_f32(dq, dk, dv, dout, dpos, (int) (pos.size() * n_head), n_kv, n_head,
-                         n_head_kv, head_dim, window, kv_start, nullptr);
+                         n_head_kv, head_dim, window, kv_start, 0, nullptr);
         lck("eviction hand window");
         const std::vector<float> got = ddown(dout, q.size());
         bool ok = true;
@@ -376,7 +376,7 @@ void test_gqa_guard() {
         int32_t* dpos = dup(pos);
         float* dout = dzero(q.size());
         gk::attn_fwd_f32(dq, dk, dv, dout, dpos, n_head, n_kv, n_head, n_head_kv, head_dim, window,
-                         kv_start, nullptr);
+                         kv_start, 0, nullptr);
         lck(what);
         const std::vector<float> got = ddown(dout, q.size());
 
@@ -452,7 +452,7 @@ void test_scale_guard() {
     float* dv = dup(v);
     int32_t* dpos = dup(pos);
     float* dout = dzero(q.size());
-    gk::attn_fwd_f32(dq, dk, dv, dout, dpos, 1, n_kv, 1, 1, head_dim, 0, 0, nullptr);
+    gk::attn_fwd_f32(dq, dk, dv, dout, dpos, 1, n_kv, 1, 1, head_dim, 0, 0, 0, nullptr);
     lck("scale guard");
     const std::vector<float> got = ddown(dout, q.size());
     check(all_close(got.data(), ref1.data(), q.size()),
@@ -491,7 +491,7 @@ void test_degenerate() {
         int32_t* dpos = dup(pos);
         float* dout = dzero(q.size());
         gk::attn_fwd_f32(dq, dk, dv, dout, dpos, (int) (pos.size() * n_head), n_kv, n_head,
-                         n_head_kv, head_dim, 1024, kv_start, nullptr);
+                         n_head_kv, head_dim, 1024, kv_start, 0, nullptr);
         lck("degenerate outside-cache");
         const std::vector<float> got = ddown(dout, q.size());
         bool zeros = true;
@@ -519,7 +519,7 @@ void test_degenerate() {
         float* dv = dup(v);
         int32_t* dpos = dup(pos);
         float* dout = dzero(q.size());
-        gk::attn_fwd_f32(dq, dk, dv, dout, dpos, n_head, 1, n_head, n_head_kv, head_dim, 0, 9, nullptr);
+        gk::attn_fwd_f32(dq, dk, dv, dout, dpos, n_head, 1, n_head, n_head_kv, head_dim, 0, 9, 0, nullptr);
         lck("degenerate single key");
         const std::vector<float> got = ddown(dout, q.size());
         bool same = true;

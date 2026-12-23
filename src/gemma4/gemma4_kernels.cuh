@@ -240,6 +240,14 @@ inline void gelu_tanh_f32(const float* x, float* y, int64_t n, void* stream) {
 //       array rope_f32 consumes).
 //   out [n_q, head_dim], the layout of q.
 //   Cache slot j <-> ABSOLUTE position kv_start + j; the cache holds [kv_start, kv_start + n_kv - 1].
+//   ring (task 013): the cache's PHYSICAL slot count when the cache is a RING.  ring <= 0: the
+//       cache is LINEAR - physical slot = j, the behaviour above, bit-identical.  ring > 0: the
+//       physical slot holding absolute position q is q % ring, so cache index j reads physical
+//       slot (kv_start + j) % ring.  The driver (kv_cache.hpp's Gemma4KvCache) sizes an SWA
+//       layer's cache at exactly `window` rows and passes ring = window with
+//       kv_start = max(0, p - window + 1), n_kv = min(p + 1, window); kv_start / n_kv / window
+//       are unchanged, so the attended ABSOLUTE range is identical either way - only WHERE each
+//       row lives in memory moves.
 //
 // Semantics - the oracle is the attention block INLINE in host_reference.hpp's block_forward
 // (:357-382; there is no standalone oracle attention function - recorded deviation):
@@ -294,7 +302,7 @@ __global__ void __launch_bounds__(256) k_attn_fwd(const float* __restrict__ q, c
                                                   const float* __restrict__ v, float* __restrict__ out,
                                                   const int32_t* __restrict__ pos, int n_q, int n_kv,
                                                   int n_head, int n_head_kv, int head_dim, int window,
-                                                  int kv_start) {
+                                                  int kv_start, int ring) {
     extern __shared__ float smem[];   // [head_dim] the q row, then [head_dim] the V accumulator
     __shared__ float s_sh;
     __shared__ double warp_part[8];
@@ -322,22 +330,25 @@ __global__ void __launch_bounds__(256) k_attn_fwd(const float* __restrict__ q, c
         const int j_lo = lo - kv_start, j_hi = hi - kv_start;
         float m = -INFINITY;                     // pass 1: the max score (exact)
         for (int j = j_lo; j <= j_hi; ++j) {
-            const float s = block_dot(qs, k + ((size_t)j * n_head_kv + kvh) * (size_t)head_dim,
+            const size_t phys = (ring > 0) ? (size_t)((kv_start + j) % ring) : (size_t)j;
+            const float s = block_dot(qs, k + (phys * n_head_kv + kvh) * (size_t)head_dim,
                                       head_dim, tid, warp_part, &s_sh);
             m = max(m, s);
         }
         double l = 0.0;                          // pass 2: sum exp(s - m), double (oracle :88)
         for (int j = j_lo; j <= j_hi; ++j) {
-            const float s = block_dot(qs, k + ((size_t)j * n_head_kv + kvh) * (size_t)head_dim,
+            const size_t phys = (ring > 0) ? (size_t)((kv_start + j) % ring) : (size_t)j;
+            const float s = block_dot(qs, k + (phys * n_head_kv + kvh) * (size_t)head_dim,
                                       head_dim, tid, warp_part, &s_sh);
             l += (double)expf(s - m);
         }
         const float inv = 1.0f / (float)l;       // oracle :93
         for (int j = j_lo; j <= j_hi; ++j) {     // pass 3: p = exp(s - m) * inv, acc += p * V
-            const float s = block_dot(qs, k + ((size_t)j * n_head_kv + kvh) * (size_t)head_dim,
+            const size_t phys = (ring > 0) ? (size_t)((kv_start + j) % ring) : (size_t)j;
+            const float s = block_dot(qs, k + (phys * n_head_kv + kvh) * (size_t)head_dim,
                                       head_dim, tid, warp_part, &s_sh);
             const float pj = expf(s - m) * inv;
-            const float* vr = v + ((size_t)j * n_head_kv + kvh) * (size_t)head_dim;
+            const float* vr = v + (phys * n_head_kv + kvh) * (size_t)head_dim;
             for (int d = tid; d < head_dim; d += 256) accs[d] += pj * vr[d];   // j ascending, :376-380
         }
         for (int d = tid; d < head_dim; d += 256) out[(size_t)row * (size_t)head_dim + d] = accs[d];
@@ -348,17 +359,20 @@ __global__ void __launch_bounds__(256) k_attn_fwd(const float* __restrict__ q, c
 /// One launch of k_attn_fwd - the section header carries the full layout contract and semantics.
 /// window == 0 is full history, window > 0 the SWA window (the attended lower bound is
 /// p - window + 1).  kv_start is the cache's first ABSOLUTE position (slot j <-> kv_start + j).
-/// n_q = n_head for one decode token, n_q = n_tokens_q * n_head for a prefill chunk (row r =
-/// t * n_head + h, pos[t] per token).  No launch for a degenerate shape (n_q / n_head / n_head_kv /
-/// head_dim <= 0); n_kv == 0 leaves every range empty and writes zeros (no k/v read).
+/// ring <= 0: linear cache (physical slot = j, bit-identical to task 008); ring > 0: the cache is
+/// a ring of `ring` physical rows, cache index j reads physical slot (kv_start + j) % ring (task
+/// 013's Gemma4KvCache).  n_q = n_head for one decode token, n_q = n_tokens_q * n_head for a
+/// prefill chunk (row r = t * n_head + h, pos[t] per token).  No launch for a degenerate shape
+/// (n_q / n_head / n_head_kv / head_dim <= 0); n_kv == 0 leaves every range empty and writes zeros
+/// (no k/v read).
 inline void attn_fwd_f32(const float* q, const float* k, const float* v, float* out, const int32_t* pos,
                          int n_q, int n_kv, int n_head, int n_head_kv, int head_dim, int window,
-                         int kv_start, void* stream) {
+                         int kv_start, int ring, void* stream) {
     if (n_q <= 0 || n_head <= 0 || n_head_kv <= 0 || head_dim <= 0) return;
     const int blocks = n_q < 65535 ? n_q : 65535;
     const int smem_bytes = 2 * head_dim * (int)sizeof(float);
     k_attn_fwd<<<(unsigned)blocks, 256, smem_bytes, (cudaStream_t)stream>>>(
-        q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start);
+        q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start, ring);
 }
 
 // --------------------------------------------------------------------------------------------

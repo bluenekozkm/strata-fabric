@@ -36,6 +36,7 @@
 #include "strata/gemma4/layout.hpp"
 
 #include "gemma4_kernels.cuh"   // tasks 007-009's kernels (ONE translation unit includes them: this file)
+#include "kv_cache.hpp"         // task 013: the SWA ring + full-history KV cache
 
 #include <cuda_runtime.h>
 
@@ -774,8 +775,9 @@ inline void argmax(const float* x, int n, int* out, void* stream) {
 
 // --------------------------------------------------------------------------------------------
 // The session: one forward's device state.  The activations are a handful of [n_embd] buffers; the KV
-// cache is a plain per-layer in-memory vector (task 013 gives it a structure - here it simply grows with
-// the positions run, and the attention kernel's window handles the SWA layers over it).  The MoE
+// cache is task 013's Gemma4KvCache - per-layer geometry: an SWA layer is a ring of `window` rows
+// (bounded, 400 MiB total at window 1024), a full-attention layer linear over --max-context - sized
+// from ctx up front (serve gets positions incrementally), not from the run's positions.  The MoE
 // branch's expert bytes live in the ExpertTier (STEP-1a): the kernel reads them through per-expert
 // device pointers, one launch per layer covers the top-8 in the oracle's sequential order
 // (host_reference.hpp:517-527).
@@ -791,7 +793,7 @@ struct Session {
     float* dump_buf = nullptr;   // [n_layers][n_embd] the per-position layer dump (--dump-layers only)
     ExpertTier tier;             // the VRAM expert tier (STEP-1a): slots + RAM complement + staging
     std::vector<int32_t> ids_h;  // the router's top-k ids, host side (the tier resolves them)
-    std::vector<float*> k_cache, v_cache;   // per layer [total_pos][n_head_kv * head_dim]
+    gemma4k::Gemma4KvCache kv;   // task 013: per-layer K/V - SWA ring (window rows) + full (ctx rows)
 
     ~Session() {
         void** all[] = {(void**) &x, (void**) &hn, (void**) &head_in, (void**) &q, (void**) &k, (void**) &v,
@@ -801,13 +803,12 @@ struct Session {
         // (void): a destructor cannot report a failed free (the house CK would exit(1) mid-unload)
         for (void** p : all)
             if (*p) (void) cudaFree(*p);
-        for (float* p : k_cache) if (p) (void) cudaFree(p);
-        for (float* p : v_cache) if (p) (void) cudaFree(p);
+        kv.close();
     }
 
-    /// total_pos: every position this run will execute (the prompt + the tokens fed back); the caches
-    /// are sized for exactly that many slots.
-    bool alloc(const Model& m, int64_t total_pos, bool want_dump_layers) {
+    /// ctx: --max-context - every position this run may reach is < ctx (the caller guards
+    /// P + n_gen - 1 <= ctx before the decode loop); the caches are sized for exactly that.
+    bool alloc(const Model& m, int64_t ctx, bool want_dump_layers) {
         const strata::gemma4::Gemma4Geometry& g = m.g;
         const int64_t ne = g.n_embd;
         int64_t max_q = 0, max_kv = 0;
@@ -825,23 +826,18 @@ struct Session {
         CK(cudaMalloc(&top1, sizeof(int32_t)));
         if (want_dump_layers) fbuf(dump_buf, g.n_layers * ne);
         ids_h.resize((size_t) g.n_expert_used);
-        k_cache.resize((size_t) g.n_layers);
-        v_cache.resize((size_t) g.n_layers);
-        for (int64_t l = 0; l < g.n_layers; ++l) {
-            const int64_t n = total_pos * g.n_head_kv[(size_t) l] * g.head_dim[(size_t) l];
-            CK(cudaMalloc(&k_cache[(size_t) l], (size_t) n * 4));
-            CK(cudaMalloc(&v_cache[(size_t) l], (size_t) n * 4));
-        }
-        return true;
+        return kv.open(g, ctx);
     }
 };
 
 /// One transformer block over the current token (host_reference.hpp's block_forward, :269-554, op for
 /// op): attn_norm -> Q/K/V (per-head norms, RoPE on Q and K, V = the raw K projection on a full layer)
-/// -> attention (scale 1.0, causal, the SWA window over the in-memory cache) -> wo -> post_attention
-/// residual -> the shared FFN -> post_ffw_norm_1 -> the MoE branch (router, top-8, the streamed expert
-/// slabs, post_ffw_norm_2) -> post_ffw_norm + residual -> layer_output_scale.  x holds the running
-/// hidden state [n_embd]; s.pos carries the token's absolute position; the cache slot is `pos`.
+/// -> attention (scale 1.0, causal, the SWA window over the task-013 cache: an SWA layer reads its
+/// ring of `window` rows, a full layer its linear history) -> wo -> post_attention residual -> the
+/// shared FFN -> post_ffw_norm_1 -> the MoE branch (router, top-8, the streamed expert slabs,
+/// post_ffw_norm_2) -> post_ffw_norm + residual -> layer_output_scale.  x holds the running hidden
+/// state [n_embd]; s.pos carries the token's absolute position; the cache stores it at slot(l, pos)
+/// (an SWA layer: pos % window).
 void block_forward(const Model& m, Session& s, int64_t l, int pos) {
     const LayerWeights& L = m.layers[(size_t) l];
     const strata::gemma4::Gemma4Geometry& g = m.g;
@@ -873,14 +869,14 @@ void block_forward(const Model& m, Session& s, int64_t l, int pos) {
     gemma4k::rope_f32(s.k, s.pos, 1, nkv, nr, L.rope_base, factors, hd, nullptr);
     gemma4k::rms_norm_f32(s.v, s.v, nullptr, nkv, hd, eps, nullptr);   // V: UNWEIGHTED, no RoPE (:353)
 
-    // ---- the cache append (slot j <-> absolute position kv_start + j, kv_start = 0: slot pos <-> pos) ----
-    const size_t kv_row = (size_t) nkv * hd * 4;
-    CK(cudaMemcpyAsync(s.k_cache[(size_t) l] + (size_t) pos * nkv * hd, s.k, kv_row, cudaMemcpyDeviceToDevice));
-    CK(cudaMemcpyAsync(s.v_cache[(size_t) l] + (size_t) pos * nkv * hd, s.v, kv_row, cudaMemcpyDeviceToDevice));
-
-    // ---- attention: scale 1.0, causal, the SWA window over [0, pos]; one q row per head ----
-    gemma4k::attn_fwd_f32(s.q, s.k_cache[(size_t) l], s.v_cache[(size_t) l], s.attn_buf, s.pos, nh, pos + 1, nh,
-                          nkv, hd, L.is_swa ? (int) g.sliding_window : 0, 0, nullptr);
+    // ---- the cache append + attention (task 013): the cache owns the geometry - an SWA layer is a
+    // ring of `window` rows (position q -> row q % window), a full layer linear over ctx; the kernel
+    // gets the ring as ONE additive parameter (ring <= 0 = the linear path, bit-identical). ----
+    CK(s.kv.write(l, pos, s.k, s.v, nkv, hd));
+    int kv_start = 0, n_kv = 0, ring = 0;
+    s.kv.attn_args(l, pos, &kv_start, &n_kv, &ring);
+    gemma4k::attn_fwd_f32(s.q, s.kv.k[(size_t) l], s.kv.v[(size_t) l], s.attn_buf, s.pos, nh, n_kv, nh,
+                          nkv, hd, L.is_swa ? (int) g.sliding_window : 0, kv_start, ring, nullptr);
 
     // ---- wo -> post_attention_norm + residual ----
     matvec_dequant(s.attn_buf, L.attn_o, L.attn_o_type, s.wo, ne, nh * hd, nullptr);
@@ -980,6 +976,13 @@ int strata::gemma4::run(int argc, char** argv) {
                          "strata-gemma4: MTP not supported yet — the Gemma 4 assistant is not implemented; use the main "
                          "model file\n");
             return 2;
+        }
+        // task 013: the KV cache is f32 only (gemma4 v1); --kv is refused with its own message
+        // instead of falling into the usage branch
+        else if (a == "--kv") {
+            (void) next();
+            std::fprintf(stderr, "strata-gemma4: kv quantization: not supported yet for gemma4\n");
+            return 2;
         } else {
             std::fprintf(stderr,
                          "usage: strata-gemma4 --model GGUF [--max-context N]\n"
@@ -1022,6 +1025,12 @@ int strata::gemma4::run(int argc, char** argv) {
     if (!forced.empty()) n_gen = (int) forced.size() + 1;   // q36's rule (q36_engine.cu's run shape)
     const int64_t P = (int64_t) ids.size();
     const int64_t total_pos = P + (n_gen > 0 ? (int64_t) n_gen - 1 : 0);
+    // task 013: the cache is sized from --max-context (serve gets positions incrementally); a batch
+    // run may not exceed it - the server respects max_tokens, so this only fires on a misuse.
+    if (total_pos > ctx) {
+        std::fprintf(stderr, "strata-gemma4: prompt + generation exceeds --max-context %d\n", ctx);
+        return 2;
+    }
     FILE* ff = nullptr;
     FILE* fl = nullptr;
     if (!dump_full.empty() && !(ff = std::fopen(dump_full.c_str(), "wb"))) {
@@ -1034,9 +1043,21 @@ int strata::gemma4::run(int argc, char** argv) {
     }
 
     Session sess;
-    if (!sess.alloc(m, total_pos, fl != nullptr)) {
+    if (!sess.alloc(m, ctx, fl != nullptr)) {
         std::fprintf(stderr, "strata-gemma4: session allocation failed\n");
         return 1;
+    }
+    // task 013: the cache budget - SWA layers ring at the window, full layers linear over ctx
+    {
+        const strata::gemma4::Gemma4Geometry& g = m.g;
+        int64_t n_swa = 0;
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            if (g.is_swa[(size_t) l]) ++n_swa;
+        std::fprintf(stderr,
+                     "strata-gemma4: kv cache: %.1f MiB (%lld SWA layers: ring of %lld slots, %lld full "
+                     "layers: %lld positions)\n",
+                     (double) sess.kv.bytes() / (1024.0 * 1024.0), (long long) n_swa,
+                     (long long) g.sliding_window, (long long) (g.n_layers - n_swa), (long long) ctx);
     }
     // STEP-1a: the VRAM expert tier.  --expert-cache 0 disables it (every routed expert is staged,
     // the pre-cache path's bytes); auto sizes the slot arena from the free VRAM less the reserve.
