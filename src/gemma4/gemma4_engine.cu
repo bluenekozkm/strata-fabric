@@ -1186,8 +1186,11 @@ void block_forward(const Model& m, Session& s, int64_t l, int pos) {
 
     // ---- the cache append + attention (task 013): the cache owns the geometry - an SWA layer is a
     // ring of `window` rows (position q -> row q % window), a full layer linear over ctx; the kernel
-    // gets the ring as ONE additive parameter (ring <= 0 = the linear path, bit-identical). ----
-    CK(s.kv.write(l, pos, s.k, s.v, nkv, hd));
+    // gets the ring as ONE additive parameter (ring <= 0 = the linear path, bit-identical).  The cache
+    // stores BF16: this rounds the f32 K/V row to bf16 (the same rounding the attention reads back). ----
+    const int ring_w = L.is_swa ? (int) s.kv.rows[(size_t) l] : 0;
+    gemma4k::kv_write_batch(s.k, s.v, s.kv.k[(size_t) l], s.kv.v[(size_t) l], s.pos, nkv * hd,
+                            nkv * hd, ring_w, 1, nullptr);
     int kv_start = 0, n_kv = 0, ring = 0;
     s.kv.attn_args(l, pos, &kv_start, &n_kv, &ring);
     gemma4k::attn_fwd_f32(s.q, s.kv.k[(size_t) l], s.kv.v[(size_t) l], s.attn_buf, s.pos, nh, n_kv, nh,
@@ -1328,11 +1331,17 @@ void block_forward_batch(const Model& m, Session& s, int64_t l, int n_tok, int64
                             nullptr);
 #if defined(STRATA_GEMMA4_TENSOR_CORE)
     if (s.tc_on) {
-        // step 3: the warp-per-row online-softmax attention (same math contract, no per-score
-        // barriers) - the pair path's kernel's barriers dominated the phase at chunk scale.
-        gemma4k::attn_fwd_tc(s.qb, s.kv.k[(size_t) l], s.kv.v[(size_t) l], s.attnb, s.posb,
-                             n_tok * nh, (int) (pos0 + n_tok), nh, nkv, hd,
-                             L.is_swa ? (int) g.sliding_window : 0, 0, ring, nullptr);
+        // step 4: the WMMA attention on the matrix cores (the same math contract, FP16 operands).
+        // Short prompts keep the warp-per-row kernel: at a few chunks the WMMA path's staging is
+        // not yet paid for, and the pair path's FP32 scores are the bit-exact reference.
+        if (pos0 + n_tok > 4096)
+            gemma4k::attn_fwd_wmma(s.qb, s.kv.k[(size_t) l], s.kv.v[(size_t) l], s.attnb, s.posb,
+                                   n_tok * nh, (int) (pos0 + n_tok), nh, nkv, hd,
+                                   L.is_swa ? (int) g.sliding_window : 0, 0, ring, nullptr);
+        else
+            gemma4k::attn_fwd_tc(s.qb, s.kv.k[(size_t) l], s.kv.v[(size_t) l], s.attnb, s.posb,
+                                 n_tok * nh, (int) (pos0 + n_tok), nh, nkv, hd,
+                                 L.is_swa ? (int) g.sliding_window : 0, 0, ring, nullptr);
     } else
 #endif
     gemma4k::attn_fwd_f32(s.qb, s.kv.k[(size_t) l], s.kv.v[(size_t) l], s.attnb, s.posb,

@@ -31,8 +31,8 @@
 namespace gemma4k {
 
 struct Gemma4KvCache {
-    std::vector<float*> k;        // [n_layers] per-layer device K buffer
-    std::vector<float*> v;        // [n_layers] per-layer device V buffer
+    std::vector<uint16_t*> k;    // [n_layers] per-layer device K buffer (BF16 storage)
+    std::vector<uint16_t*> v;    // [n_layers] per-layer device V buffer (BF16 storage)
     std::vector<int64_t> rows;    // [n_layers] physical rows allocated (SWA: window, full: ctx)
     std::vector<int64_t> width;   // [n_layers] the row width in floats (n_head_kv * head_dim)
     std::vector<bool> swa;        // [n_layers] the layer class (copied at open)
@@ -72,7 +72,7 @@ struct Gemma4KvCache {
             swa[(size_t) l] = s;
             rows[(size_t) l] = s ? window + rows_extra : ctx;
             width[(size_t) l] = nkv * hd;
-            const size_t bytes = (size_t) rows[(size_t) l] * (size_t) width[(size_t) l] * sizeof(float);
+            const size_t bytes = (size_t) rows[(size_t) l] * (size_t) width[(size_t) l] * sizeof(uint16_t);
             if (cudaMalloc(&k[(size_t) l], bytes) != cudaSuccess ||
                 cudaMalloc(&v[(size_t) l], bytes) != cudaSuccess) {
                 close();
@@ -83,8 +83,8 @@ struct Gemma4KvCache {
     }
 
     void close() {
-        for (float* p : k) if (p) (void) cudaFree(p);
-        for (float* p : v) if (p) (void) cudaFree(p);
+        for (uint16_t* p : k) if (p) (void) cudaFree(p);
+        for (uint16_t* p : v) if (p) (void) cudaFree(p);
         k.clear();
         v.clear();
         rows.clear();
@@ -99,17 +99,6 @@ struct Gemma4KvCache {
     /// guards the ctx bound before the decode loop).
     int64_t slot(int64_t l, int64_t pos) const {
         return swa[(size_t) l] ? pos % rows[(size_t) l] : pos;
-    }
-
-    /// Store this position's K/V row (nkv * hd floats each, device side) at the layer's slot for
-    /// `pos` - two async D2D copies, queued in the caller's stream order (the default stream here).
-    cudaError_t write(int64_t l, int64_t pos, const float* k_dev, const float* v_dev, int64_t nkv,
-                      int64_t hd) {
-        const size_t row = (size_t) slot(l, pos) * (size_t) width[(size_t) l];
-        const size_t bytes = (size_t) nkv * hd * sizeof(float);
-        cudaError_t e = cudaMemcpyAsync(k[(size_t) l] + row, k_dev, bytes, cudaMemcpyDeviceToDevice);
-        if (e != cudaSuccess) return e;
-        return cudaMemcpyAsync(v[(size_t) l] + row, v_dev, bytes, cudaMemcpyDeviceToDevice);
     }
 
     /// The attention kernel's cache arguments for layer l at position pos (the kernel's contract,
@@ -143,11 +132,11 @@ struct Gemma4KvCache {
         }
     }
 
-    /// The allocated bytes (K + V, f32) - the budget report.
+    /// The allocated bytes (K + V, BF16) - the budget report.
     int64_t bytes() const {
         int64_t n = 0;
         for (size_t l = 0; l < rows.size(); ++l)
-            n += rows[l] * width[l] * (int64_t) sizeof(float) * 2;
+            n += rows[l] * width[l] * (int64_t) sizeof(uint16_t) * 2;
         return n;
     }
 };
