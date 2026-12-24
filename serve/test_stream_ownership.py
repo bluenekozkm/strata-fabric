@@ -157,7 +157,10 @@ class ReplicaOwnership(FakeEngines, unittest.TestCase):
     request's whole native exchange (STOP, DONE), and the DONE statistics must belong to the request that read them."""
 
     def setUp(self):
-        self.engines = self.make_engines(2)
+        # the fake's token cadence (STEP s/token, 421 tokens a reply) is the whole iteration's cost; the
+        # invariants below are lock/order enforced, not cadence enforced, so a 1 ms cadence keeps the
+        # forced schedules and the hold windows (0-0.05 s, A's finalisation is ~15 ms) and runs 4x faster
+        self.engines = self.make_engines(2, step=0.001)
         self.rep = ReplicaEngine(self.engines)
         self.rep.heal = lambda: None
         self.engines[1].ended = True          # only replica 0 is alive: every request goes to it
@@ -386,7 +389,8 @@ class BatchOwnership(FakeEngines, unittest.TestCase):
     it on the same slot, the same control lines or the same engine process."""
 
     def setUp(self):
-        self.engines = self.make_engines(1, batch=4)
+        # a 1 ms token cadence like ReplicaOwnership's: the frames under test are own/not-own, not paced
+        self.engines = self.make_engines(1, batch=4, step=0.001)
         self.engine = self.engines[0]
         # 0.3 s instead of 300 s for the wait that ends an interrupted exchange (a wrapper that works on every version)
         orig = self.engine._drain_control

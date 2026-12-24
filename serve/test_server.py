@@ -4196,13 +4196,14 @@ class SharingTheGpu(unittest.TestCase):
     def test_min_free_vram_refuses_to_load(self):
         self.svc.min_free_vram_mib = 8000
         self.svc.free_vram_mib = lambda: 2000
+        self.svc.vram_free_wait_s = 1.0                          # the wait-then-refuse logic at test speed (default: 15 s)
         self.svc.unload()
         t0 = time.time()
         s, b = self.chat()
         self.assertEqual(s, 503)
         self.assertIn("in use by another program", b["error"]["message"])
         self.assertFalse(self.engine.alive())
-        self.assertGreater(time.time() - t0, 10)                    # waited for memory being given back first
+        self.assertGreater(time.time() - t0, 0.5)                   # waited for memory being given back first
         self.svc.free_vram_mib = lambda: 9000
         self.assertEqual(self.chat()[0], 200)
 
