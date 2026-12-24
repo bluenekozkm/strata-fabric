@@ -4814,14 +4814,22 @@ def end_token_ids(tokenizer) -> set[int]:
     Qwen's <|im_end|> and <|endoftext|> end a reply only where each is ONE token.  A tokenizer without them (one that
     splits "<|im_end|>" into '<', '|', 'im', '_end', '|', '>') would make every piece of them a stop id: the reply ended in front
     of the first "|", ">", "end", "of", "text" or "im" it wrote, so "Nerazim" came out as "Neraz" (#4576, and a table's first
-    "|" in #4137).  Those ids are left out, and the end token the tokenizer names (special_ids "eos") ends the reply instead."""
+    "|" in #4137).  Those ids are left out, and the end token the tokenizer names ends the reply instead - its id
+    under special_ids "eos", or under the GGUF's own "tokenizer.ggml.eos_token_id" (the key the tokenizer packs carry).
+
+    Gemma 4 names three reply-end tokens (llama.cpp's special_eog_ids for the family): <eos>, <turn|> (closes a turn) and
+    <|tool_response> (the model yielding to the tool).  A reply that wrote <turn|>, or that started to fabricate its own
+    tool response with <|tool_response>, is over there - without these ids the reply ran on into a fabricated response and
+    a loop.  They are tried exactly like the Qwen markers: added only where each is ONE token, so a tokenizer that lacks
+    one splits it into pieces and adds nothing (the #4576 rule covers them too)."""
     ids: set[int] = set()
-    for marker in (IM_END, "<|endoftext|>"):
+    for marker in (IM_END, "<|endoftext|>", "<eos>", "<turn|>", "<|tool_response>"):
         got = tokenizer.encode(marker, parse_special=True)
         if len(got) == 1:
             ids.add(int(got[0]))
     if not ids:
-        eos = (getattr(tokenizer, "special_ids", None) or {}).get("eos")
+        sp = getattr(tokenizer, "special_ids", None) or {}
+        eos = sp.get("eos", sp.get("tokenizer.ggml.eos_token_id"))
         if eos is not None:
             ids.add(int(eos))
     return ids

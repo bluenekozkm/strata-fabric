@@ -106,6 +106,24 @@ class EndTokenIds(Fixture):
                 return list(text.encode())
         self.assertEqual(end_token_ids(Bare()), set())
 
+    def test_the_gguf_eos_key_names_the_stop_id(self):
+        # the tokenizer packs carry the GGUF's own key, not "eos": Gemma 4's <eos> is id 1 under it
+        tok = nerazim_tokenizer()
+        tok.special_ids = {"tokenizer.ggml.eos_token_id": 1}
+        self.assertEqual(end_token_ids(tok), {1})
+
+    def test_gemma4_ends_on_its_own_three_end_tokens(self):
+        # Gemma 4's pack names <eos>, <turn|> and <|tool_response> as single special tokens (llama.cpp's
+        # special_eog_ids for the family); Qwen's <|im_end|> / <|endoftext|> are not Gemma tokens and split,
+        # so a reply ends on Gemma's three - never on a piece of a marker it does not have.  These are the
+        # ids the reply loop checks (Service.stop_ids = end_token_ids), so a generated <turn|> or
+        # <|tool_response> ends the reply instead of running on into a fabricated tool response.
+        class Gemma4Like:
+            SPECIAL = {"<eos>": 1, "<turn|>": 106, "<|tool_response>": 50}
+            def encode(self, text, parse_special=False, plain=()):
+                return [self.SPECIAL[text]] if parse_special and text in self.SPECIAL else list(text.encode())
+        self.assertEqual(end_token_ids(Gemma4Like()), {1, 106, 50})
+
     def test_a_service_without_a_family_does_not_stop_on_im(self):
         svc = Service(DsEngine(self.tok, "x"), self.tok, ChatTemplate(TEMPLATE))
         im = self.tok.encode("im")[0]
