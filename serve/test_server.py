@@ -2501,6 +2501,17 @@ class PeerDevice(unittest.TestCase):
         self.assertEqual(engine_args({"args": list(done), "vision": {"gpu": True}}), done)
         self.assertEqual(engine_args({"args": list(args)}), args)                # no section: no images
 
+    def test_the_vision_note_is_silent_when_not_announcing(self):
+        # engine_args is called several times per start (the real one, and the announce=False ones for the
+        # budget check and the retry arguments); the note must be said once, at the real start, never in the
+        # quiet builds - but the arguments it changes are the same either way.
+        args = ["--native", "x"]
+        quiet = io.StringIO()
+        with contextlib.redirect_stdout(quiet):
+            got = engine_args({"args": list(args), "vision": {"exe": "v", "gpu": True}}, announce=False)
+        self.assertEqual(got, args + ["--vision", "--vram-reserve-mib", "700"])   # the arguments still change
+        self.assertEqual(quiet.getvalue(), "")                                    # but nothing is printed
+
     def test_split_added_for_several_gpus(self):
         self.assertEqual(engine_args({"args": ["--native", "x"], "gpu": [0, 1]}),
                          ["--native", "x", "--layer-split", "auto"])
