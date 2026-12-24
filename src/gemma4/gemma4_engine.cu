@@ -10,7 +10,9 @@
 // dequant-on-the-fly matvec kernels of this file) -> output_norm -> the tied head (token_embd, Q6_K, dequant
 // on the fly - no repack: the 26B file is 16.8 GB against 16 GB of VRAM, and the head alone is 577 MiB) ->
 // the logit softcap (the graph's three steps, third_party/strata-llama/src/models/gemma4.cpp:426-429) ->
-// greedy argmax.  The per-position layer dump is llama.cpp's "l_out-N" (gemma4.cpp:398: the block output AFTER
+// the pick: the greedy argmax, or a request's sampling chain (strata::kernels::sample_tokens - the same
+// one the qwen4 engine runs: penalties -> top_k -> top_p -> min_p -> temperature -> Philox draw) when the
+// request's GEN keys name one.  The per-position layer dump is llama.cpp's "l_out-N" (gemma4.cpp:398: the block output AFTER
 // the layer_output_scale multiply, gemma4.cpp:392-393) in the [pos][layer][n_embd] f32 layout the reference
 // dumper writes; the full-logits dump is the POST-softcap logits of every greedy step (the reference graph
 // softcaps in-graph, so its dumps are post-softcap too).
@@ -35,6 +37,7 @@
 #include "strata/gemma4/geometry.hpp"
 #include "strata/gemma4/images.hpp"
 #include "strata/gemma4/layout.hpp"
+#include "strata/kernels/sampler.hpp"   // the family's sampler chain (penalties -> top_k -> top_p -> min_p -> temperature)
 #if defined(STRATA_GEMMA4_TENSOR_CORE)
 #include "strata/prefill/gemm.hpp"   // step 1: the prefill subsystem's tensor-core GEMM (hipBLASLt / WMMA)
 #endif
@@ -215,6 +218,7 @@ struct LayerWeights {
 struct Model {
     std::shared_ptr<strata::GgufModel> file;
     strata::gemma4::Gemma4Geometry g;
+    int64_t eos_id = 1;                  // tokenizer.ggml.eos_token_id (the Gemma layout's <eos>); serve stops a reply on it
     float* output_norm = nullptr;        // [n_embd]
     float* rope_freqs = nullptr;         // [n_rot_full / 2], nullptr when the file carries none
     uint8_t* token_embd = nullptr;       // Q6_K [n_embd, n_vocab] (the tied head AND the embedding)
@@ -547,6 +551,8 @@ bool load(const std::string& path, Model& m, std::string& err) {
         err = e;
         return false;
     }
+    if (const strata::MetaValue* v = meta.get("tokenizer.ggml.eos_token_id"))
+        if (v->is_num() && v->u > 0) m.eos_id = (int64_t) v->u;
 
     // ---- the uploads.  The layout check above has already validated every name, shape and type, so a
     // missing tensor here is an internal inconsistency; the optional ones (rope_freqs) are the only
@@ -1618,11 +1624,17 @@ void report_tier(const Session& s) {
 // The decode machinery (task 014): the prompt + greedy loop shared by --tokens (run()) and --serve.
 // A VALUE-PRESERVING refactor of run()'s loop - the op order is the same, step for step - so
 // --tokens produces the same tokens as before.  One position at a time (the per-position prefill
-// contract): the prompt's P positions, then n_gen greedy steps - head_logits -> argmax -> on_token
-// -> run_position of the next token (forced[i] when --force names one, else the argmax; the last
-// generated token is never fed back).  `stop` (serve's STOP flag) is checked before every prompt
+// contract): the prompt's P positions, then n_gen steps - head_logits -> pick -> on_token
+// -> run_position of the next token (forced[i] when --force names one, else the pick; the last
+// generated token is never fed back).  The pick is the request's sampling chain (rs: temperature /
+// top_k / top_p / min_p / penalties / seed, the family's strata::kernels::sample_tokens) when the
+// request named one, the greedy argmax otherwise - --tokens passes no rs, so the dumps and the
+// parity gates stay bit-identical.  `stop` (serve's STOP flag) is checked before every prompt
 // position and every decode step: set mid-run, the loop ends with finish "cancel" (the tokens
-// already emitted are the ones counted); reaching max_new is "length".  on_prompt fires once after
+// already emitted are the ones counted); reaching max_new is "length".  With `eos_stop` (serve only,
+// qwen4's contract, generate.cpp:5150) the model's own end token (m.eos_id) ends the reply - the
+// token is emitted, then finish "stop"; --tokens leaves it off, so the parity dumps stay complete.
+// on_prompt fires once after
 // the prompt (serve's PP line); on_token fires per generated token (serve's "T <id>" line).  ff / fl
 // are the --dump-full-logits / --dump-layers files (--tokens only; serve passes nullptr).
 // --------------------------------------------------------------------------------------------
@@ -1655,14 +1667,26 @@ struct GenResult {
     std::vector<int32_t> gen;      // the generated tokens (produced = gen.size())
     double prompt_ms = 0.0, decode_ms = 0.0;
     bool cancelled = false;        // `stop` was set mid-run
-    const char* finish() const { return cancelled ? "cancel" : "length"; }
+    bool stopped = false;          // the model's own end token was picked (serve only; qwen4's "stop", generate.cpp:16923)
+    const char* finish() const { return stopped ? "stop" : cancelled ? "cancel" : "length"; }
 };
+
+// One request's sampling: the family's chain parameters (include/strata/kernels/sampler.hpp - the same
+// SamplerParams the qwen4 engine fills from a request's GEN keys) plus pen_from, where a continued
+// request's reply began: the penalty window's start (qwen4's key of the same name, generate.cpp:17993).
+// Absent from a request: the greedy argmax, v1's contract.
+struct ReqSampling {
+    strata::kernels::SamplerParams sp;
+    long long pen_from = -1;
+    ReqSampling() { sp.top_p = 1.0f; }   // an absent top_p key is the filter off, as qwen4's request default
+};                                       // (generate.cpp:17988) - SamplerParams' own 0.95 is not this engine's
 
 GenResult generate(const Model& m, Session& s, const std::vector<int32_t>& ids, int64_t n_gen,
                    const std::vector<int32_t>& forced, FILE* ff, FILE* fl,
                    const std::atomic<bool>* stop,
                    const std::function<void(int64_t, double)>& on_prompt,
-                   const std::function<void(int32_t)>& on_token) {
+                   const std::function<void(int32_t)>& on_token,
+                   const ReqSampling* rs = nullptr, bool eos_stop = false) {
     const char* phs = std::getenv("STRATA_PHASE_STATS");
     g_ph.on = phs != nullptr && phs[0] != '\0';
     const strata::gemma4::Gemma4Geometry& g = m.g;
@@ -1749,6 +1773,18 @@ GenResult generate(const Model& m, Session& s, const std::vector<int32_t>& ids, 
     r.prompt_ms = ms_since(t0);
     if (on_prompt) on_prompt(p_done, r.prompt_ms);
     const auto t1 = Clock::now();
+    // The pick: the request's sampling chain when it named one (a temperature > 0), the greedy argmax
+    // otherwise.  The penalty window is the reply's own tokens (#4590 - the prompt is not counted), or
+    // from pen_from on a continued request; the kernel counts occurrences over its last penalty_last_n.
+    const bool sampled = rs != nullptr && !rs->sp.greedy && rs->sp.temperature > 0.0f;
+    const bool penalized = sampled && rs->sp.penalty_last_n > 0;
+    std::vector<int32_t> pen_prefill, pen_win;
+    int32_t* pen_dev = nullptr;
+    if (penalized) {
+        const int64_t from = rs->pen_from >= 0 ? std::max<long long>(0, rs->pen_from) : P;
+        for (int64_t t = from; t < P; ++t) pen_prefill.push_back(ids[(size_t) t]);
+        CK(cudaMalloc(&pen_dev, (size_t) rs->sp.penalty_last_n * sizeof(int32_t)));
+    }
     for (int64_t i = 0; i < n_gen; ++i) {
         if (stop && stop->load()) { r.cancelled = true; break; }
         if (g_ph.on) g_ph.t = Clock::now();
@@ -1761,17 +1797,41 @@ GenResult generate(const Model& m, Session& s, const std::vector<int32_t>& ids, 
                 std::exit(1);
             }
         }
-        argmax(s.logits, (int) g.n_vocab, s.top1, nullptr);
+        // The pick: Philox(seed, the token's position) over the request's chain, as qwen4's decode draws
+        // (generate.cpp:22956); the greedy argmax keeps v1's contract (the --tokens path, the parity dumps).
+        int hist_len = 0;
+        if (sampled) {
+            strata::kernels::SamplerParams q = rs->sp;
+            q.counter = (uint64_t) (P + i);
+            if (penalized) {
+                const int64_t pre = (int64_t) pen_prefill.size();
+                const int64_t total = pre + (int64_t) r.gen.size();
+                const int64_t take = std::min<int64_t>((int64_t) q.penalty_last_n, total);
+                pen_win.clear();
+                for (int64_t t = total - take; t < total; ++t)
+                    pen_win.push_back(t < pre ? pen_prefill[(size_t) t] : r.gen[(size_t) (t - pre)]);
+                // the kernel needs a row whenever penalty_last_n > 0; -1 is outside the vocabulary and
+                // counts nothing (the first pick of a request with an empty window)
+                if (pen_win.empty()) pen_win.push_back(-1);
+                CK(cudaMemcpy(pen_dev, pen_win.data(), pen_win.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                hist_len = (int) pen_win.size();
+            }
+            strata::kernels::sample_tokens(s.logits, 1, (int) g.n_vocab, pen_dev, hist_len, q, s.top1, nullptr);
+        } else {
+            argmax(s.logits, (int) g.n_vocab, s.top1, nullptr);
+        }
         CK(cudaMemcpy(&top1_host, s.top1, sizeof(int32_t), cudaMemcpyDeviceToHost));
         if (g_ph.on) ph_mark(g_ph.sample);
         r.gen.push_back(top1_host);
         if (on_token) on_token(top1_host);
+        if (eos_stop && top1_host == (int32_t) m.eos_id) { r.stopped = true; break; }
         if (i + 1 == n_gen) break;
         const int32_t nx = i < (int64_t) forced.size() ? forced[(size_t) i] : top1_host;
         run_position(nx, (int) (P + i));
         if (fl) write_layers();
     }
     r.decode_ms = ms_since(t1);
+    if (pen_dev) CK(cudaFree(pen_dev));
     if (g_ph.on) {
         std::fprintf(stderr,
                      "strata-gemma4: phase stats ms total: attn=%.1f dense=%.1f host=%.1f expert=%.1f "
@@ -1900,9 +1960,12 @@ int serve(const Model& m, int ctx, int64_t expert_cache_slots, double resident_g
         }
         // GEN / GENI, one parse (q36's shape): GEN <max_new> [key=value ...] <id,id,...>, GENI adds
         // the embeddings file between the keys and the ids.  qwen4's field-splitting shape
-        // (generate.cpp:17971) - skip the tokens with '=', the next token without one starts the
-        // payload (GEN: the ids; GENI: the file path, then the ids).  v1 is greedy: the server's
-        // sampling / budget / penalty keys are ignored (the engine's contract is argmax).
+        // (generate.cpp:17971) - the tokens with '=' are the request's keys, the next token without one
+        // starts the payload (GEN: the ids; GENI: the file path, then the ids).  The sampling keys are
+        // read (qwen4's names and defaults, generate.cpp:17988): temperature=F, top_p=F, top_k=N,
+        // min_p=F, penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N,
+        // pen_from=N.  A request with no temperature (or 0) keeps the greedy argmax; the engine's other
+        // keys (hold, cvec, logprobs, ...) are still skipped.
         const bool geni = line.rfind("GENI ", 0) == 0;
         if (!geni && line.rfind("GEN ", 0) != 0) {
             std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...> or "
@@ -1912,14 +1975,36 @@ int serve(const Model& m, int ctx, int64_t expert_cache_slots, double resident_g
         }
         char* endp = nullptr;
         const long long max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
+        ReqSampling rsp;
+        float req_temperature = 0.0f;
+        unsigned long long req_seed = 0;
         for (;;) {
             while (*endp == ' ') ++endp;
             const char* start = endp;
             while (*endp != '\0' && *endp != ' ') ++endp;
             if (endp == start) break;
             const std::string tok(start, (size_t) (endp - start));
-            if (tok.find('=') == std::string::npos) { endp = const_cast<char*>(start); break; }
+            const size_t eq = tok.find('=');
+            if (eq == std::string::npos) { endp = const_cast<char*>(start); break; }
+            const std::string key = tok.substr(0, eq);
+            const std::string val = tok.substr(eq + 1);
+            if (key == "temperature") req_temperature = std::strtof(val.c_str(), nullptr);
+            else if (key == "top_p") rsp.sp.top_p = std::strtof(val.c_str(), nullptr);
+            else if (key == "top_k") rsp.sp.top_k = std::atoi(val.c_str());
+            else if (key == "min_p") rsp.sp.min_p = std::clamp(std::strtof(val.c_str(), nullptr), 0.0f, 1.0f);
+            else if (key == "penalty_last_n") rsp.sp.penalty_last_n = std::max(0, std::atoi(val.c_str()));
+            else if (key == "penalty_repeat") rsp.sp.penalty_repeat = std::strtof(val.c_str(), nullptr);
+            else if (key == "penalty_freq") rsp.sp.penalty_freq = std::strtof(val.c_str(), nullptr);
+            else if (key == "penalty_present") rsp.sp.penalty_present = std::strtof(val.c_str(), nullptr);
+            else if (key == "seed") req_seed = std::strtoull(val.c_str(), nullptr, 10);
+            else if (key == "pen_from") rsp.pen_from = std::atoll(val.c_str());
+            // every other key is skipped as before
         }
+        rsp.sp.greedy = req_temperature <= 0.0f;
+        rsp.sp.temperature = req_temperature;
+        if (!rsp.sp.greedy && req_seed == 0)
+            req_seed = (unsigned long long) Clock::now().time_since_epoch().count();   // qwen4's serve default
+        rsp.sp.seed = req_seed;
         std::string emb;
         if (geni) {   // the token without '=' at endp is the embeddings file's path (no spaces)
             char* e = endp;
@@ -1977,7 +2062,8 @@ int serve(const Model& m, int ctx, int64_t expert_cache_slots, double resident_g
                                      [](int32_t tok) {
                                          std::printf("T %d\n", tok);   // streamed as it is generated
                                          std::fflush(stdout);
-                                     });
+                                     },
+                                     &rsp, true);   // eos_stop: the model's end token ends the reply, finish "stop"
         std::printf("DONE %d %d %.1f %.1f %s\n", (int) r.gen.size(), (int) P, r.prompt_ms, r.decode_ms,
                     r.finish());
         std::fflush(stdout);
