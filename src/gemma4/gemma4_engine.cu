@@ -43,6 +43,7 @@
 #endif
 
 #include "gemma4_kernels.cuh"   // tasks 007-009's kernels (ONE translation unit includes them: this file)
+#include "gemma4_cpu_expert.hpp" // the CPU expert path's math (decode's misses, host side)
 #include "kv_cache.hpp"         // task 013: the SWA ring + full-history KV cache
 
 #include <cuda_runtime.h>
@@ -85,8 +86,19 @@ namespace {
     } while (0)
 
 using Clock = std::chrono::steady_clock;
+namespace cpe = strata::gemma4::cpu;   // the CPU expert path's math
 double ms_since(const Clock::time_point& t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+/// The spin-loop pause: x86's PAUSE yields the SMT sibling's issue slot (the pool's workers
+/// spin between layers); elsewhere a no-op (the spin budget bounds the burn regardless).
+inline void cpu_pause() {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#else
+    std::this_thread::yield();
+#endif
 }
 
 std::vector<int32_t> parse_ids(const char* s) {
@@ -186,6 +198,7 @@ struct LayerWeights {
                                          // dim0-contiguous blob so the router matvec's lanes coalesce
     float* router_scale = nullptr;       // ffn_gate_inp.scale [n_embd]
     float* down_exps_scale = nullptr;    // ffn_down_exps.scale [n_expert]
+    std::vector<float> down_exps_scale_h; // the host mirror (the CPU experts read sc per miss)
     uint8_t* attn_q = nullptr;
     uint32_t attn_q_type = 0;
     uint8_t* attn_k = nullptr;
@@ -251,17 +264,23 @@ struct ExpertTier {
     int64_t quota = 0;                     // slots per layer (per-layer admission, R4.2g)
     // The RAM complement: append-only host copies of the experts no slot holds, up to
     // --resident-budget-gib (qwen4's resident mode), so a miss reads RAM instead of the file.
-    // Step 6: the copy itself runs on a BACKGROUND filler thread, never on resolve()'s critical
-    // path - a miss stages this launch from the file (the mmap reads at the same ~13 GiB/s as the
-    // complement) and queues the blob; once the filler has it, later misses (the next chunks, the
-    // decode steps) read RAM fault-free.  Measured: the synchronous fill cost ~0.9 s of the host
-    // phase per 2048-token prefill and bought that launch nothing.
+    // Two fill paths, both off resolve()'s critical path: an EAGER pre-fill at tier open
+    // (eager_prefill: round-robin across layers until the budget is spent - qwen4's
+    // pin_cache_complement shape, so the first request's misses read RAM, not the file), and
+    // the BACKGROUND filler (fill_loop) for whatever the budget could not take: a miss stages
+    // this launch from the file (the mmap reads at the same ~13 GiB/s as the complement) and
+    // queues the blob; once the filler has it, later misses read RAM fault-free.  Measured:
+    // a synchronous fill on resolve()'s path cost ~0.9 s of the host phase per 2048-token
+    // prefill and bought that launch nothing - but the on-demand filler alone lagged a
+    // burst's miss stream (16% of a 5858-token request's staging copies read the file).
     uint8_t* ram = nullptr;
     int64_t ram_size = 0;
     bool ram_pinned = false;              // the complement is cudaHostAlloc'd: staging copies are true DMA
     std::vector<int64_t> ram_at;           // [n_layers * n_expert]: -1 absent, -2 queued/filling,
                                            // >=0 offset in ram (written by the filler, read under ram_mu)
     int64_t ram_used = 0;
+    int64_t ram_prefilled = 0;             // blobs the eager pre-fill copied at open
+    int64_t ram_wasted = 0;                // complement copies a later VRAM admission made dead weight
     struct RamFill {
         const uint8_t* gu;
         const uint8_t* dn;
@@ -286,6 +305,48 @@ struct ExpertTier {
     int64_t hits = 0, admits = 0, staged = 0, ram_served = 0, file_served = 0;
     bool verified = false;                 // the first fill has been read back
 
+    // ---- the CPU experts (decode).  A layer whose VRAM quota is full sends its misses
+    // here: the host computes them from the RAM complement (or the file's mmap) - zero weight
+    // bytes cross PCIe - while the GPU runs the hits and the miss slots' zeros (the pointer
+    // table points them at the zeroed arena below, so their part rows come out 0).  The host's
+    // rows then land in `part` at the miss slots' positions and expert_fold finishes the
+    // routing-order chain.  Measured motivation: the H2D staging of ~72 misses/token was 13.8 ms
+    // of a 33 ms decode (the host phase), the GPU idle for the whole of it.
+    bool cpu_moe = false;                  // STRATA_GEMMA4_CPU_MOE=0 disables; default on with the tier
+    uint8_t* zero_gu = nullptr;            // device, zeroed max_gu bytes: the miss slots' gu blob
+    uint8_t* zero_dn = nullptr;            // device, zeroed max_dn bytes: the miss slots' dn blob
+    float* cpu_rows = nullptr;             // pinned host, [n_expert_used][n_embd]: the computed rows
+    struct CpuJob {
+        const uint8_t* gu = nullptr;       // host blob addresses (complement or file mmap)
+        const uint8_t* dn = nullptr;
+        const float* h = nullptr;          // moe_in, host side
+        float* out = nullptr;              // the slot's part row (pinned, [n_embd])
+        int32_t slot = 0;                  // the routing slot (where out lands in part)
+        int32_t n_embd = 0, n_ff = 0;
+        uint32_t gu_type = 0, dn_type = 0;
+        float sc = 0.0f, w = 0.0f;         // down scale + router weight
+    };
+    std::vector<CpuJob> cpu_jobs;          // this layer's misses, in routing order
+    bool cpu_avx2 = false;
+    bool cpu_bmi2 = false;                 // the pdep Q5_0 bit spread (Haswell+)
+    int cpu_nthreads = 0;
+    std::atomic<uint64_t> cpu_gen{0};      // the published generation (release)
+    std::atomic<int> cpu_done{0};          // workers finished this generation
+    std::atomic<bool> cpu_stop{false};
+    std::mutex cpu_mu;
+    std::condition_variable cpu_cv;
+    std::vector<std::thread> cpu_ths;
+    int64_t cpu_served = 0;                // misses computed on the host (report counter)
+    // the row-split scheduling: a layer's ~2 misses cannot fill the pool alone, so each job's
+    // rows are split across cpu_nthreads workers (a task = (job, row range)); the tasks are
+    // published with the generation and walked stride-wise (worker w takes tasks w, w+W, ...).
+    // The act phase of a job needs a barrier (its down rows read EVERY act row) - cpu_arrived[j]
+    // counts the job's act tasks; the workers' assignment is computed at publish.
+    std::vector<float> cpu_acts;                    // [n_expert_used][n_ff]: the act scratch
+    std::atomic<int> cpu_arrived[64];               // [n_expert_used]: per-job barrier counters
+    int cpu_ntasks = 0;
+    int cpu_task_job[64] = {}, cpu_task_sub[64] = {}, cpu_task_nsub[64] = {};
+
     ~ExpertTier() {
         {                                   // step 6: stop the complement filler before ram dies
             std::lock_guard<std::mutex> lk(ram_mu);
@@ -293,6 +354,15 @@ struct ExpertTier {
         }
         ram_cv.notify_one();
         if (ram_th.joinable()) ram_th.join();
+        {                                   // stop the CPU expert pool before its inputs die
+            cpu_stop.store(true, std::memory_order_relaxed);
+            cpu_cv.notify_all();
+        }
+        for (std::thread& t : cpu_ths)
+            if (t.joinable()) t.join();
+        if (zero_gu) (void) cudaFree(zero_gu);
+        if (zero_dn) (void) cudaFree(zero_dn);
+        if (cpu_rows) (void) cudaFreeHost(cpu_rows);
         if (gu_ptrs) (void) cudaFree((void*) gu_ptrs);
         if (dn_ptrs) (void) cudaFree((void*) dn_ptrs);
         if (stage_gu) (void) cudaFree(stage_gu);
@@ -364,7 +434,14 @@ struct ExpertTier {
             strata::core::detail::HostMemory hm;
             if (strata::core::detail::host_available_memory(hm)) {
                 const uint64_t headroom = 4ull << 30;
-                want = hm.available > headroom ? std::min(want, hm.available - headroom) : 0;
+                const uint64_t clamped = hm.available > headroom ? std::min(want, hm.available - headroom) : 0;
+                if (clamped != want)   // say it: the budget the flag asked for is not the one the host gives
+                    std::fprintf(stderr,
+                                 "strata-gemma4: RAM complement: the budget asks %.1f GiB but the host has %.1f GiB "
+                                 "available minus the 4 GiB headroom - the complement takes %.1f GiB\n",
+                                 (double) want / 1073741824.0, (double) hm.available / 1073741824.0,
+                                 (double) clamped / 1073741824.0);
+                want = clamped;
             }
             if (want > 0) {
                 // Pin the complement (cudaHostAlloc): a miss's staging copy then runs as true DMA
@@ -375,20 +452,235 @@ struct ExpertTier {
                 // bounces.  Not zeroed: written before read.
                 cudaError_t he = cudaHostAlloc((void**) &ram, (size_t) want, cudaHostAllocDefault);
                 if (he != cudaSuccess) {
+                    std::fprintf(stderr,
+                                 "strata-gemma4: RAM complement: cudaHostAlloc refused (%s) - the complement falls "
+                                 "back to malloc'd RAM (pageable: the staging copies bounce through the driver)\n",
+                                 cudaGetErrorString(he));
                     (void) cudaGetLastError();               // clear: the fallback below decides
                     ram = (uint8_t*) std::malloc((size_t) want);
                 } else {
                     ram_pinned = true;
                 }
-                if (!ram) want = 0;
-                else {
+                if (!ram) {
+                    std::fprintf(stderr,
+                                 "strata-gemma4: RAM complement: the allocation of %.1f GiB failed - no complement, "
+                                 "every miss reads the file\n",
+                                 (double) want / 1073741824.0);
+                    want = 0;
+                } else {
                     ram_size = (int64_t) want;
-                    ram_th = std::thread([this] { fill_loop(); });   // step 6: the fill runs off-path
+                    std::fprintf(stderr,
+                                 "strata-gemma4: RAM complement: %.1f GiB %s\n",
+                                 (double) want / 1073741824.0,
+                                 ram_pinned ? "pinned (cudaHostAlloc)" : "malloc'd (pageable)");
                 }
             }
         }
+        cpu_setup(m);                                            // the CPU expert path's pool
         ram_at.assign((size_t) (g.n_layers * g.n_expert), -1);
+        if (ram) {
+            eager_prefill(m);                                   // qwen4's resident mode fills at open
+            ram_th = std::thread([this] { fill_loop(); });       // step 6: the rest of the fill runs off-path
+        }
         return true;
+    }
+
+    /// The eager complement fill at tier open: copy expert blobs into the arena now, round-robin
+    /// across layers (expert e of every layer, then e+1, ...), until the budget is exhausted.
+    /// Why not leave the fill to the background filler alone: measured, a burst's miss stream
+    /// outruns it - 16% of a 5858-token request's staging copies read the file instead of RAM -
+    /// and the flag's promise is qwen4's resident mode, which fills at open.  The order is
+    /// deterministic (this model carries no expert profile); blobs the budget cannot take stay
+    /// for the filler / the file, as before.  Runs inside open(), before serve(): no resolve()
+    /// runs yet, so the copy holds ram_mu for its whole duration.
+    void eager_prefill(const Model& m) {
+        const strata::gemma4::Gemma4Geometry& g = m.g;
+        int64_t done = 0;
+        bool full = false;
+        for (int64_t e = 0; e < g.n_expert && !full; ++e) {
+            for (int64_t l = 0; l < g.n_layers && !full; ++l) {
+                const LayerWeights& L = m.layers[(size_t) l];
+                const size_t at = (size_t) (l * g.n_expert + e);
+                if (ram_at[at] >= 0) continue;   // cannot happen at open, but never overwrite
+                const int64_t bl = L.gu_slab + L.dn_slab;
+                std::lock_guard<std::mutex> lk(ram_mu);
+                if (ram_used + bl > ram_size) { full = true; break; }
+                const int64_t off = ram_used;
+                ram_used += bl;
+                uint8_t* dst = ram + (size_t) off;
+                std::memcpy(dst, L.gate_up_exps + (size_t) e * (size_t) L.gu_slab, (size_t) L.gu_slab);
+                std::memcpy(dst + L.gu_slab, L.down_exps + (size_t) e * (size_t) L.dn_slab, (size_t) L.dn_slab);
+                ram_at[at] = off;
+                ++done;
+            }
+        }
+        ram_prefilled = done;
+        std::fprintf(stderr,
+                     "strata-gemma4: RAM complement: pre-filled %lld blobs (%.2f GiB) at open - "
+                     "the first request's misses read RAM, not the file\n",
+                     (long long) done, (double) ram_used / 1073741824.0);
+    }
+
+    /// decide the CPU expert path at tier open and bring its pool up.  Env-gated
+    /// (STRATA_GEMMA4_CPU_MOE=0 disables; STRATA_GEMMA4_CPU_MOE_THREADS sets the worker count,
+    /// default hardware_concurrency - 1 so the serving thread keeps a core), default ON with the
+    /// tier.  The quant mix must be the CPU math's set - gate_up Q4_K, down Q8_0 / Q5_0, block-
+    /// aligned shapes (gemma4_cpu_expert.hpp's contract) - anything else keeps the GPU staging.
+    void cpu_setup(const Model& m) {
+        if (!on) return;
+        const strata::gemma4::Gemma4Geometry& g = m.g;
+        const char* ce = std::getenv("STRATA_GEMMA4_CPU_MOE");
+        const bool want = !(ce && ce[0] == '0');
+        bool shapes = g.n_embd % 256 == 0 && g.n_ff_exp % 32 == 0;
+        for (int64_t l = 0; l < g.n_layers && shapes; ++l) {
+            const LayerWeights& L = m.layers[(size_t) l];
+            shapes = L.gate_up_exps_type == gemma4k::kTypeQ4_K &&
+                     (L.down_exps_type == gemma4k::kTypeQ8_0 ||
+                      L.down_exps_type == gemma4k::kTypeQ5_0) &&
+                     !L.down_exps_scale_h.empty();
+        }
+        if (!want) return;
+        if (!shapes) {
+            std::fprintf(stderr,
+                         "strata-gemma4: CPU experts off - the expert quant mix is not the CPU "
+                         "path's (gate_up Q4_K + down Q8_0/Q5_0, block-aligned shapes)\n");
+            return;
+        }
+        cpu_moe = true;
+        int nt = (int) std::thread::hardware_concurrency();
+        const char* tenv = std::getenv("STRATA_GEMMA4_CPU_MOE_THREADS");
+        if (tenv && tenv[0] != '\0') {
+            const long v = std::strtol(tenv, nullptr, 10);
+            if (v > 0) nt = (int) v;
+        }
+        // hw - 2: the serving thread keeps a core for the launch/sync path, the OS one - bandwidth
+        // saturates around 6 threads anyway (measured 42 GB/s aggregate at 11), so the extra
+        // workers only add sync pressure
+        cpu_nthreads = std::max(1, std::min(nt, 32) - 2);
+        cpu_avx2 = cpe::cpu_has_avx2();
+        cpu_bmi2 = cpu_avx2 && cpe::cpu_has_bmi2();
+        CK(cudaMalloc(&zero_gu, (size_t) max_gu));
+        CK(cudaMemset(zero_gu, 0, (size_t) max_gu));
+        CK(cudaMalloc(&zero_dn, (size_t) max_dn));
+        CK(cudaMemset(zero_dn, 0, (size_t) max_dn));
+        CK(cudaHostAlloc((void**) &cpu_rows,
+                         (size_t) g.n_expert_used * (size_t) g.n_embd * 4, cudaHostAllocDefault));
+        cpu_acts.resize((size_t) g.n_expert_used * (size_t) g.n_ff_exp);
+        for (int64_t j = 0; j < g.n_expert_used && j < 64; ++j)
+            cpu_arrived[j].store(0, std::memory_order_relaxed);
+        cpu_jobs.reserve((size_t) g.n_expert_used);
+        for (int i = 0; i < cpu_nthreads; ++i)
+            cpu_ths.emplace_back([this, i] { cpu_worker(i); });
+        std::fprintf(stderr,
+                     "strata-gemma4: CPU experts on (%d threads, %s%s) - decode misses compute on "
+                     "the host from the RAM complement, zero weight bytes over PCIe\n",
+                     cpu_nthreads, cpu_avx2 ? "AVX2" : "portable",
+                     cpu_bmi2 ? "+BMI2" : "");
+    }
+
+    /// One worker: wait for the next publish, walk this worker's tasks (stride cpu_nthreads)
+    /// and compute their rows.  HOT SPIN first (decode publishes a layer's misses every ~0.3-2 ms;
+    /// measured, a sleep-per-publish storm costs ~1 ms/layer of wake latency - 30 ms/token), then
+    /// the condvar: prefill and idle burn nothing (one spin, then sleep until the next publish).
+    void cpu_worker(int idx) {
+        uint64_t my_gen = 0;
+        while (true) {
+            uint64_t g = 0;
+            for (int spins = 0; spins < 250000; ++spins) {   // ~2-5 ms: a decode's layer gap
+                g = cpu_gen.load(std::memory_order_acquire);
+                if (g != my_gen || cpu_stop.load(std::memory_order_relaxed)) break;
+                cpu_pause();
+            }
+            if (g == my_gen && !cpu_stop.load(std::memory_order_relaxed)) {
+                std::unique_lock<std::mutex> lk(cpu_mu);
+                cpu_cv.wait(lk, [&] {
+                    return cpu_stop.load(std::memory_order_relaxed) ||
+                           cpu_gen.load(std::memory_order_acquire) != my_gen;
+                });
+            }
+            if (cpu_stop.load(std::memory_order_relaxed)) return;
+            my_gen = cpu_gen.load(std::memory_order_acquire);
+            const int nt = cpu_nthreads;
+            const int ntasks = cpu_ntasks;          // published before the gen's release store
+            for (int task = idx; task < ntasks; task += nt) {
+                const int j = cpu_task_job[task];
+                const int sub = cpu_task_sub[task], nsub = cpu_task_nsub[task];
+                const CpuJob& jb = cpu_jobs[(size_t) j];
+                const int64_t ne = jb.n_embd, nf = jb.n_ff;
+                float* const act = cpu_acts.data() + (size_t) j * (size_t) nf;
+                // the act rows [sub, (sub+1)/nsub * n_ff): gate/up dots + the geglu epilogue
+                const int64_t a0 = (int64_t) sub * nf / nsub, a1 = (int64_t)(sub + 1) * nf / nsub;
+                if (jb.gu_type == gemma4k::kTypeQ4_K) {
+                    if (cpu_avx2)
+                        cpe::expert_act_range(jb.gu, jb.h, act, ne, nf, a0, a1,
+                                              cpe::avx2::dot_q4_k);
+                    else
+                        cpe::expert_act_range(jb.gu, jb.h, act, ne, nf, a0, a1, cpe::dot_q4_k);
+                }
+                if (nsub > 1) {   // the job's down rows read EVERY act row: barrier on the count
+                    cpu_arrived[(size_t) j].fetch_add(1, std::memory_order_release);
+                    while (cpu_arrived[(size_t) j].load(std::memory_order_acquire) < nsub)
+                        cpu_pause();
+                }
+                // the down rows [sub, (sub+1)/nsub * n_embd) with the GPU's epilogue
+                const int64_t d0 = (int64_t) sub * ne / nsub, d1 = (int64_t)(sub + 1) * ne / nsub;
+                if (jb.dn_type == gemma4k::kTypeQ8_0) {
+                    if (cpu_avx2)
+                        cpe::expert_down_q8_range(jb.dn, act, jb.out, ne, nf, d0, d1, jb.sc, jb.w,
+                                                  cpe::avx2::dot_q8_0);
+                    else
+                        cpe::expert_down_q8_range(jb.dn, act, jb.out, ne, nf, d0, d1, jb.sc, jb.w,
+                                                  cpe::dot_q8_0);
+                } else if (jb.dn_type == gemma4k::kTypeQ5_0) {
+                    if (cpu_bmi2)
+                        cpe::expert_down_q5_range(jb.dn, act, jb.out, ne, nf, d0, d1, jb.sc, jb.w,
+                                                  cpe::avx2::dot_q5_0);
+                    else if (cpu_avx2)
+                        cpe::expert_down_q5_range(jb.dn, act, jb.out, ne, nf, d0, d1, jb.sc, jb.w,
+                                                  cpe::avx2::dot_q5_0_nobmi2);
+                    else
+                        cpe::expert_down_q5_range(jb.dn, act, jb.out, ne, nf, d0, d1, jb.sc, jb.w,
+                                                  cpe::dot_q5_0);
+                }
+            }
+            cpu_done.fetch_add(1, std::memory_order_release);   // every worker counts, tasks or none
+        }
+    }
+
+    /// Publish this layer's miss tasks to the pool and wait for the rows.  Called between
+    /// expert_act_down_ptrs' launch and the part H2D: the stream order (K2 -> memcpy -> fold)
+    /// needs the rows READY in the pinned buffer when the memcpy executes, and this wait is the
+    /// only sync the CPU path adds (the GPU's K1+K2 run while the workers compute).
+    ///
+    /// The split: each job's rows go to as many workers as the pool allows (a layer's ~2 misses
+    /// cannot fill 10 workers alone); worker w walks tasks w, w+W, ...  When the pool is larger
+    /// than the job count every worker gets exactly one task; when smaller, jobs go whole.
+    void cpu_publish_wait() {
+        const int n = (int) cpu_jobs.size();
+        const int W = cpu_nthreads;
+        auto ceil_div = [](long long a, long long b) { return (a + b - 1) / b; };
+        int t = 0;
+        for (int j = 0; j < n && j < 64; ++j) {   // 64: cpu_arrived / the task arrays' size
+            const int nsub = W >= n ? (int)(ceil_div((long long)(j + 1) * W, n) -
+                                            ceil_div((long long) j * W, n))
+                                    : 1;
+            for (int s = 0; s < nsub && t < 64; ++s) {
+                cpu_task_job[t] = j;
+                cpu_task_sub[t] = s;
+                cpu_task_nsub[t] = nsub;
+                ++t;
+            }
+        }
+        cpu_ntasks = t;
+        for (int j = 0; j < n && j < 64; ++j)
+            cpu_arrived[(size_t) j].store(0, std::memory_order_relaxed);
+        cpu_done.store(0, std::memory_order_relaxed);
+        cpu_gen.fetch_add(1, std::memory_order_release);
+        cpu_cv.notify_all();
+        int spins = 0;
+        while (cpu_done.load(std::memory_order_acquire) < W) {
+            if (++spins > 20000) std::this_thread::yield();
+        }
     }
 
     /// Step 6's complement filler: pops queued blobs and copies them file->RAM, off every
@@ -441,10 +733,19 @@ struct ExpertTier {
     /// once (the k-slot default arena is the decode shape).  stage_i then indexes THAT arena with
     /// the given strides.  All four null/zero (the default) = the tier's own stage_gu / stage_dn at
     /// the max_gu / max_dn strides - the decode path, unchanged.
+    ///
+    /// kind_out / host_gu / host_dn: the CPU expert path's query.  kind_out (when set)
+    /// receives 0 = the device pointers are the launch's (a hit, or an admission), 1 = a quota-full
+    /// miss the CPU takes: gu_out / dn_out then point at the zeroed arena (the GPU's miss slots
+    /// compute zeros) and host_gu / host_dn carry the blob's HOST addresses (the RAM complement
+    /// when it holds the blob, else the file's mmap) for the host's own compute.  The prefill
+    /// batch path leaves all three null - the staging path, unchanged.
     bool resolve(int64_t l, int64_t e, int64_t stage_i, const LayerWeights& L, int64_t n_expert,
                  const uint8_t** gu_out, const uint8_t** dn_out, std::string& err,
                  uint8_t* st_gu = nullptr, uint8_t* st_dn = nullptr,
-                 int64_t st_stride_gu = 0, int64_t st_stride_dn = 0) {
+                 int64_t st_stride_gu = 0, int64_t st_stride_dn = 0,
+                 int* kind_out = nullptr, const uint8_t** host_gu = nullptr,
+                 const uint8_t** host_dn = nullptr) {
         // This layer's OWN slabs: the down slab's quantisation differs by layer, so the file offsets, the
         // slot fill and the RAM complement all use L's sizes, never a uniform guess.
         const int64_t gu_slab = L.gu_slab;
@@ -467,6 +768,7 @@ struct ExpertTier {
                                (size_t) dn_slab, cudaMemcpyHostToDevice, nullptr));
             *gu_out = gbase + (size_t) stage_i * (size_t) gs;
             *dn_out = dbase + (size_t) stage_i * (size_t) ds;
+            if (kind_out) *kind_out = 0;
             staged++;
             return true;
         }
@@ -476,6 +778,7 @@ struct ExpertTier {
             hits++;
             *gu_out = cache.device_slot(slot);
             *dn_out = *gu_out + gu_slab;
+            if (kind_out) *kind_out = 0;
             return true;
         }
         // A MISS.  Try the VRAM quota first: a free slot of this layer's is claimed and filled
@@ -492,8 +795,13 @@ struct ExpertTier {
             }
             admits++;
             file_served++;
+            if (ram) {   // the expert also sits in the complement: the VRAM slot made that copy dead weight
+                std::lock_guard<std::mutex> lk(ram_mu);
+                if (ram_at[(size_t) (l * n_expert + e)] >= 0) ram_wasted++;
+            }
             *gu_out = cache.device_slot(slot);
             *dn_out = *gu_out + gu_slab;
+            if (kind_out) *kind_out = 0;
             return true;
         }
         // This layer's quota is full: the expert cannot live in VRAM.  Stage it for this launch
@@ -526,6 +834,15 @@ struct ExpertTier {
         }
         if (from_ram) ram_served++;
         else file_served++;
+        if (kind_out) {   // the CPU expert path takes it from here - no H2D at all
+            *kind_out = 1;
+            if (host_gu) *host_gu = src_gu;
+            if (host_dn) *host_dn = src_dn;
+            *gu_out = zero_gu;   // the GPU's miss slots compute zeros (the part rows come out 0)
+            *dn_out = zero_dn;
+            cpu_served++;
+            return true;
+        }
         CK(cudaMemcpyAsync(gbase + (size_t) stage_i * (size_t) gs, src_gu,
                            (size_t) gu_slab, cudaMemcpyHostToDevice, nullptr));
         CK(cudaMemcpyAsync(dbase + (size_t) stage_i * (size_t) ds, src_dn,
@@ -680,6 +997,13 @@ bool load(const std::string& path, Model& m, std::string& err) {
         L.router_inp = f32_router_t(B + "ffn_gate_inp.weight", g.n_embd, g.n_expert);
         L.router_scale = f32(B + "ffn_gate_inp.scale");
         L.down_exps_scale = f32(B + "ffn_down_exps.scale");
+        {   // the host mirror (the CPU experts' epilogue reads sc on the host)
+            const strata::TensorInfo* ts = find(B + "ffn_down_exps.scale");
+            if (ts && ts->type == 0) {
+                const float* src = (const float*) gm.shard(shard).tensor_data(*ts);
+                L.down_exps_scale_h.assign(src, src + (size_t) g.n_expert);
+            }
+        }
         for (const float* p : {L.attn_norm, L.attn_q_norm, L.attn_k_norm, L.post_attention_norm, L.ffn_norm,
                                L.post_ffw_norm_1, L.post_ffw_norm_2, L.pre_ffw_norm_2, L.post_ffw_norm,
                                L.layer_output_scale, L.router_inp, L.router_scale, L.down_exps_scale})
@@ -976,8 +1300,15 @@ struct Session {
     int32_t* pos = nullptr;      // [1] the absolute position of the token being run
     int32_t* top1 = nullptr;     // [1] the argmax of the last head_logits()
     float* dump_buf = nullptr;   // [n_layers][n_embd] the per-position layer dump (--dump-layers only)
+    float* attn_part = nullptr;  // the split-KV workspace decode's attention shares (attn_fwd_tc's
+                                 // split path): kSplitMaxNq rows x kSplitMaxChunks chunks x the
+                                 // widest partial (512 + 4 floats) - 8.4 MiB, sized for the gate
     ExpertTier tier;             // the VRAM expert tier (STEP-1a): slots + RAM complement + staging
     std::vector<int32_t> ids_h;  // the router's top-k ids, host side (the tier resolves them)
+    // CPU experts (decode): moe_in's pinned host copy (the ids D2H window carries it) and
+    // the router weights' host copy - the inputs the host's miss compute reads
+    float* moe_in_h = nullptr;
+    std::vector<float> wts_h;
     gemma4k::Gemma4KvCache kv;   // task 013: per-layer K/V - SWA ring (window rows) + full (ctx rows)
 
     // ---- task 025: the batched prefill - the prompt runs in chunks of `batch` tokens through the
@@ -1085,7 +1416,7 @@ struct Session {
                         (void**) &dab, (void**) &mab, (void**) &mpb, (void**) &idsb, (void**) &posb,
                         (void**) &tokb, (void**) &wtsb, (void**) &bgu, (void**) &bgd,
                         (void**) &bst_gu, (void**) &bst_dn, (void**) &e_act1, (void**) &e_part1,
-                        (void**) &d_img};
+                        (void**) &attn_part, (void**) &d_img};
         // (void): a destructor cannot report a failed free (the house CK would exit(1) mid-unload)
         for (void** p : all)
             if (*p) (void) cudaFree(*p);
@@ -1098,6 +1429,7 @@ struct Session {
         if (tc_rows) (void) cudaFree(tc_rows);
         if (tc_offs) (void) cudaFree(tc_offs);
 #endif
+        if (moe_in_h) (void) cudaFreeHost(moe_in_h);
         kv.close();
     }
 
@@ -1121,12 +1453,19 @@ struct Session {
         // act / part buffers; the decode path's are k rows)
         fbuf(e_act1, g.n_expert_used * g.n_ff_exp);
         fbuf(e_part1, g.n_expert_used * ne);
+        // the split-KV workspace decode's attention shares (attn_fwd_tc's split path): every
+        // gated row x chunk pair x the widest partial (head_dim 512 + the 4-float header)
+        CK(cudaMalloc((void**) &attn_part,
+                      (size_t) gemma4k::kSplitMaxNq * gemma4k::kSplitMaxChunks * (512 + 4) * 4));
         CK(cudaMalloc(&ids, (size_t) g.n_expert_used * sizeof(int32_t)));
         CK(cudaMalloc(&wts, (size_t) g.n_expert_used * sizeof(float)));
         CK(cudaMalloc(&pos, sizeof(int32_t)));
         CK(cudaMalloc(&top1, sizeof(int32_t)));
         if (want_dump_layers) fbuf(dump_buf, g.n_layers * ne);
         ids_h.resize((size_t) g.n_expert_used);
+        // CPU experts: moe_in's pinned host copy + the router weights' host copy
+        wts_h.resize((size_t) g.n_expert_used);
+        CK(cudaHostAlloc((void**) &moe_in_h, (size_t) ne * 4, cudaHostAllocDefault));
 
         // ---- task 025: the batched prefill's buffers.  STRATA_PREFILL_BATCH overrides the chunk
         // size (clamped [1, 2048]); 1 = the per-position path.  The SWA ring's extra rows are the
@@ -1207,6 +1546,11 @@ struct Session {
 struct PhaseStats {
     bool on = false;
     double attn = 0, dense = 0, host = 0, expert = 0, tail = 0, head = 0, sample = 0;
+    // the host phase's three parts (decode's MoE branch only, diagnostic): the ids D2H's wait,
+    // the resolve loop, the pointer tables' H2D - their sum against host is the sync's own cost
+    double d2h = 0, resolve = 0, ptr = 0;
+    // the CPU experts' wait (publish -> rows ready), inside the host phase
+    double cpu = 0;
     long long n_moe = 0, n_pos = 0;
     Clock::time_point t{};
 };
@@ -1268,9 +1612,14 @@ void block_forward(const Model& m, Session& s, int64_t l, int pos) {
     // token sharing each kv head's slice, so L2 serves the group from a single read.  That per-score
     // barrier is what made a long-context decode crawl (the pair path reads every kv row once per query
     // head).  Off - the default, and the parity dumps - the pair path runs, bit-identical.
+    // The split-KV workspace (attn_part) turns the small-n_q launch into (row, chunk) pairs + a
+    // merge - 2 blocks on 56 CUs was the long-context decode's whole cost (see attn_fwd_tc's
+    // header); the unsplit kernel still runs when the chunk count computes to 1.
     if (s.tc_on)
         gemma4k::attn_fwd_tc(s.q, s.kv.view(l, pos), s.attn_buf, s.pos, nh, n_kv, nh, nkv, hd,
-                             L.is_swa ? (int) g.sliding_window : 0, kv_start, ring, nullptr);
+                             L.is_swa ? (int) g.sliding_window : 0, kv_start, ring, nullptr,
+                             s.attn_part, hd + 4,
+                             gemma4k::kSplitMaxNq * gemma4k::kSplitMaxChunks);
     else
 #endif
         gemma4k::attn_fwd_f32(s.q, s.kv.view(l, pos), s.attn_buf, s.pos, nh, n_kv, nh, nkv, hd,
@@ -1302,17 +1651,62 @@ void block_forward(const Model& m, Session& s, int64_t l, int pos) {
         // queued on the default stream, ordered before this layer's kernel; the kernel then runs the
         // oracle's sequential top-8 in routing order (host_reference.hpp:517-527), no extra rounding.
         s.ids_h.resize((size_t) g.n_expert_used);
-        CK(cudaMemcpy(s.ids_h.data(), s.ids, (size_t) g.n_expert_used * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        const bool ph_on = g_ph.on;
+        auto ph_t = Clock::now();
+        if (s.tier.cpu_moe) {
+            // the ids + router weights + moe_in ride the D2H window - one sync covers all
+            // three.  The host's miss-expert compute reads these after the sync.
+            CK(cudaMemcpyAsync(s.ids_h.data(), s.ids, (size_t) g.n_expert_used * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, nullptr));
+            CK(cudaMemcpyAsync(s.wts_h.data(), s.wts, (size_t) g.n_expert_used * sizeof(float),
+                               cudaMemcpyDeviceToHost, nullptr));
+            CK(cudaMemcpyAsync(s.moe_in_h, s.moe_in, (size_t) ne * 4, cudaMemcpyDeviceToHost,
+                               nullptr));
+            CK(cudaStreamSynchronize(nullptr));
+        } else {
+            CK(cudaMemcpy(s.ids_h.data(), s.ids,
+                          (size_t) g.n_expert_used * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        }
+        if (ph_on) {
+            g_ph.d2h += std::chrono::duration<double, std::milli>(Clock::now() - ph_t).count();
+            ph_t = Clock::now();
+        }
         std::string terr;
+        s.tier.cpu_jobs.clear();
         for (int64_t i = 0; i < g.n_expert_used; ++i) {
             const uint8_t *gu = nullptr, *dn = nullptr;
-            if (!s.tier.resolve(l, s.ids_h[(size_t) i], i, L, g.n_expert, &gu, &dn, terr)) {
+            int kind = 0;                       // 0 = the device pointers are the launch's
+            const uint8_t *hgu = nullptr, *hdn = nullptr;   // a CPU miss's host blob addresses
+            const bool cpu_q = s.tier.cpu_moe;
+            if (!s.tier.resolve(l, s.ids_h[(size_t) i], i, L, g.n_expert, &gu, &dn, terr,
+                                nullptr, nullptr, 0, 0,
+                                cpu_q ? &kind : nullptr, cpu_q ? &hgu : nullptr,
+                                cpu_q ? &hdn : nullptr)) {
                 std::fprintf(stderr, "strata-gemma4: expert tier resolve(layer %lld, expert %lld) failed: %s\n",
                              (long long) l, (long long) s.ids_h[(size_t) i], terr.c_str());
                 std::exit(1);
             }
             s.tier.h_gu[(size_t) i] = gu;
             s.tier.h_dn[(size_t) i] = dn;
+            if (kind == 1) {
+                ExpertTier::CpuJob jb;
+                jb.gu = hgu;
+                jb.dn = hdn;
+                jb.h = s.moe_in_h;
+                jb.out = s.tier.cpu_rows + (size_t) i * (size_t) ne;
+                jb.slot = (int32_t) i;
+                jb.n_embd = (int32_t) ne;
+                jb.n_ff = (int32_t) g.n_ff_exp;
+                jb.gu_type = L.gate_up_exps_type;
+                jb.dn_type = L.down_exps_type;
+                jb.sc = L.down_exps_scale_h[(size_t) s.ids_h[(size_t) i]];
+                jb.w = s.wts_h[(size_t) i];
+                s.tier.cpu_jobs.push_back(jb);
+            }
+        }
+        if (ph_on) {
+            g_ph.resolve += std::chrono::duration<double, std::milli>(Clock::now() - ph_t).count();
+            ph_t = Clock::now();
         }
         // the pointer tables to the device (a synchronous copy: it orders after this layer's fills and
         // lands the addresses where the kernel reads them), then ONE top-8 launch
@@ -1320,11 +1714,30 @@ void block_forward(const Model& m, Session& s, int64_t l, int pos) {
                       cudaMemcpyHostToDevice));
         CK(cudaMemcpy(s.tier.dn_ptrs, s.tier.h_dn.data(), (size_t) g.n_expert_used * sizeof(const uint8_t*),
                       cudaMemcpyHostToDevice));
+        if (ph_on) g_ph.ptr += std::chrono::duration<double, std::milli>(Clock::now() - ph_t).count();
         if (g_ph.on) { ph_mark(g_ph.host); ++g_ph.n_moe; }
-        gemma4k::expert_ffn_gelu_ptrs(s.moe_in, s.tier.gu_ptrs, L.gate_up_exps_type, s.tier.dn_ptrs,
-                                      L.down_exps_type, L.down_exps_scale, s.ids, s.wts, ne,
-                                      (int) g.n_ff_exp, (int) g.n_expert_used, 1, s.e_act1,
-                                      s.e_part1, s.moe_out, nullptr);
+        if (!s.tier.cpu_jobs.empty()) {
+            // the GPU runs the hits (the miss slots read the zeroed arena - their part rows
+            // come out 0) WHILE the host computes the misses' rows from the RAM complement; the
+            // rows land in `part` at the miss slots' positions (stream-ordered after K2's zeros)
+            // and the fold finishes the routing-order chain exactly as expert_ffn_gelu_ptrs' K3.
+            gemma4k::expert_act_down_ptrs(s.moe_in, s.tier.gu_ptrs, L.gate_up_exps_type,
+                                          s.tier.dn_ptrs, L.down_exps_type, L.down_exps_scale,
+                                          s.ids, s.wts, ne, (int) g.n_ff_exp,
+                                          (int) g.n_expert_used, 1, s.e_act1, s.e_part1, nullptr);
+            const auto cpu_t = Clock::now();
+            s.tier.cpu_publish_wait();
+            for (const auto& jb : s.tier.cpu_jobs)
+                CK(cudaMemcpyAsync(s.e_part1 + (size_t) jb.slot * (size_t) ne, jb.out,
+                                   (size_t) ne * 4, cudaMemcpyHostToDevice, nullptr));
+            gemma4k::expert_fold(s.e_part1, ne, (int) g.n_expert_used, 1, s.moe_out, nullptr);
+            if (ph_on) g_ph.cpu += ms_since(cpu_t);
+        } else {
+            gemma4k::expert_ffn_gelu_ptrs(s.moe_in, s.tier.gu_ptrs, L.gate_up_exps_type, s.tier.dn_ptrs,
+                                          L.down_exps_type, L.down_exps_scale, s.ids, s.wts, ne,
+                                          (int) g.n_ff_exp, (int) g.n_expert_used, 1, s.e_act1,
+                                          s.e_part1, s.moe_out, nullptr);
+        }
         if (g_ph.on) ph_mark(g_ph.expert);
         // post_ffw_norm_2 on the expert sum, then mlp + moe (:531-537)
         gemma4k::rms_norm_f32(s.moe_out, s.moe_out, L.post_ffw_norm_2, 1, ne, eps, nullptr);
@@ -1797,6 +2210,21 @@ GenResult generate(const Model& m, Session& s, const std::vector<int32_t>& ids, 
     }
     r.prompt_ms = ms_since(t0);
     if (on_prompt) on_prompt(p_done, r.prompt_ms);
+    if (g_ph.on) {
+        // Split the measurement: the prompt's own phases are reported here and the accumulators
+        // zeroed, so the end-of-run line covers the DECODE loop alone (per token = value / the
+        // token count the line reports).  Both lines are the serialized truth: every ph_mark
+        // cudaDeviceSynchronizes.
+        std::fprintf(stderr,
+                     "strata-gemma4: phase stats ms PROMPT: attn=%.1f dense=%.1f host=%.1f expert=%.1f "
+                     "tail=%.1f | positions=%lld moe-calls=%lld\n",
+                     g_ph.attn, g_ph.dense, g_ph.host, g_ph.expert, g_ph.tail,
+                     (long long) p_done, (long long) g_ph.n_moe);
+        g_ph.attn = g_ph.dense = g_ph.host = g_ph.expert = g_ph.tail = g_ph.head = g_ph.sample = 0;
+        g_ph.d2h = g_ph.resolve = g_ph.ptr = g_ph.cpu = 0;
+        g_ph.n_moe = g_ph.n_pos = 0;
+        std::fflush(stderr);
+    }
     const auto t1 = Clock::now();
     // The pick: the request's sampling chain when it named one (a temperature > 0), the greedy argmax
     // otherwise.  The penalty window is the reply's own tokens (#4590 - the prompt is not counted), or
@@ -1859,10 +2287,12 @@ GenResult generate(const Model& m, Session& s, const std::vector<int32_t>& ids, 
     if (pen_dev) CK(cudaFree(pen_dev));
     if (g_ph.on) {
         std::fprintf(stderr,
-                     "strata-gemma4: phase stats ms total: attn=%.1f dense=%.1f host=%.1f expert=%.1f "
-                     "tail=%.1f head=%.1f sample=%.1f | layer-calls=%lld moe-calls=%lld\n",
-                     g_ph.attn, g_ph.dense, g_ph.host, g_ph.expert, g_ph.tail, g_ph.head, g_ph.sample,
-                     g_ph.n_pos, g_ph.n_moe);
+                     "strata-gemma4: phase stats ms DECODE: attn=%.1f dense=%.1f host=%.1f "
+                     "(d2h=%.1f resolve=%.1f ptr=%.1f cpu=%.1f) expert=%.1f "
+                     "tail=%.1f head=%.1f sample=%.1f | tokens=%zu layer-calls=%lld moe-calls=%lld\n",
+                     g_ph.attn, g_ph.dense, g_ph.host, g_ph.d2h, g_ph.resolve, g_ph.ptr, g_ph.cpu,
+                     g_ph.expert, g_ph.tail, g_ph.head, g_ph.sample,
+                     r.gen.size(), g_ph.n_pos, g_ph.n_moe);
         std::fflush(stderr);
     }
     return r;
@@ -2096,10 +2526,16 @@ int serve(const Model& m, int ctx, int64_t expert_cache_slots, double resident_g
             const ExpertTier& t = sess.tier;
             const long long tot = (long long) (t.hits + t.staged + t.file_served);
             std::fprintf(stderr,
-                         "strata-gemma4: tier stats: hits=%lld (%.1f%%) admits=%lld staged=%lld ram_served=%lld file_served=%lld total_refs=%lld\n",
+                         "strata-gemma4: tier stats: hits=%lld (%.1f%%) admits=%lld staged=%lld ram_served=%lld file_served=%lld cpu_served=%lld total_refs=%lld\n",
                          (long long) t.hits, tot > 0 ? 100.0 * (double) t.hits / (double) tot : 0.0,
                          (long long) t.admits, (long long) t.staged, (long long) t.ram_served,
-                         (long long) t.file_served, tot);
+                         (long long) t.file_served, (long long) t.cpu_served, tot);
+            std::fprintf(stderr,
+                         "strata-gemma4: tier stats: RAM complement holds %lld of %lld MiB (%s), pre-filled %lld, "
+                         "%lld copies wasted by VRAM admission\n",
+                         (long long) (t.ram_used >> 20), (long long) (t.ram_size >> 20),
+                         t.ram ? (t.ram_pinned ? "pinned" : "malloc'd") : "none",
+                         (long long) t.ram_prefilled, (long long) t.ram_wasted);
             std::fflush(stderr);
         }
     }
@@ -2303,10 +2739,11 @@ int strata::gemma4::run(int argc, char** argv) {
     if (sess.tier.on)
         std::fprintf(stderr,
                      "strata-gemma4: expert tier: %lld resident of %lld slots, hits %lld, admits %lld, staged %lld "
-                     "(ram %lld, file %lld), RAM complement %lld/%lld MiB\n",
+                     "(ram %lld, file %lld), cpu %lld, RAM complement %lld/%lld MiB\n",
                      (long long) sess.tier.cache.resident(), (long long) sess.tier.cache.slots(),
                      (long long) sess.tier.hits, (long long) sess.tier.admits, (long long) sess.tier.staged,
                      (long long) sess.tier.ram_served, (long long) sess.tier.file_served,
+                     (long long) sess.tier.cpu_served,
                      (long long) (sess.tier.ram_used >> 20), (long long) (sess.tier.ram_size >> 20));
     return 0;
 }

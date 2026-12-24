@@ -384,6 +384,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(gemma4_images_test tests/gemma4/images_test.cpp)
   target_include_directories(gemma4_images_test PRIVATE include)
   add_test(NAME gemma4_images_test COMMAND gemma4_images_test)
+  # gemma4: the CPU expert path's math (src/gemma4/gemma4_cpu_expert.hpp) against an independent
+  # all-doubles reference: header-only, no GPU, no model load - runs wherever the suite runs
+  add_executable(gemma4_cpu_expert_test tests/gemma4/cpu_expert_test.cpp)
+  target_include_directories(gemma4_cpu_expert_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/gemma4)
+  add_test(NAME gemma4_cpu_expert_test COMMAND gemma4_cpu_expert_test)
   # RingWait's table: a quiet wait fires at the limit, a busy file tier holds (the slow-storage allowance)
   add_executable(ring_wait_test tests/core/ring_wait_test.cpp)
   target_include_directories(ring_wait_test PRIVATE include)

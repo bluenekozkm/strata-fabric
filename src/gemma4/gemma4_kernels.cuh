@@ -825,9 +825,200 @@ __global__ void __launch_bounds__(256) k_attn_fwd_tc(const float* __restrict__ q
 /// score_cap).  8 rows (warps) per block; degenerate shapes write nothing, as there.  A head_dim
 /// that is not a multiple of 128 (or past the register tile, 512) falls back to the pair path's
 /// kernel - the TC path's shapes are 512 (full) and 256 (SWA).
+///
+/// SPLIT-KV (flash-decoding), for decode's small n_q: k_attn_fwd_tc gives one row per warp and
+/// scans the whole attended range, so a decode step (n_q = n_head = 16) launches (16+7)/8 = 2
+/// blocks - 2 of the card's 56 CUs - and the attention phase becomes the long-context decode's
+/// whole cost (measured 62.5 ms/token at 5858 ctx, RX 9070 XT).  When a workspace is passed
+/// (part_ws / ws_stride / ws_pairs) and n_q is small, every row's range is split into `chunks`
+/// pieces instead: one (row, chunk) pair per warp writes that piece's partial online-softmax
+/// state (m, l, acc) - the MATH CONTRACT is k_attn_fwd_tc's (the same q/k/v/out layout, the same
+/// per-row lo/hi, window/ring/cold semantics, zero rows), only the summation order changes - and
+/// k_attn_merge_tc combines the pieces per row (m = max m_c, l = sum l_c e^(m_c-m), acc likewise).
+/// Workspace layout: pair = chunk * n_q + row, (head_dim + 4) floats each - [m, l, 2 pad,
+/// acc[head_dim]], the pad keeping acc 16B-aligned for the float4 stores; a block's consecutive
+/// pairs are the same chunk's rows, so the GQA rows sharing a kv head stay adjacent (the L2
+/// reuse the unsplit kernel's block layout gets).  The chunk count comes out of a pair budget and
+/// the cache's extent; a launch computing 1 chunk runs the unsplit kernel untouched (the parity
+/// dumps and every no-workspace caller keep their exact bytes).
+constexpr int kSplitTargetPairs = 448;   // ~56 CUs x 8 warps: the pair count that fills the card
+constexpr int kSplitMaxNq = 64;          // above this the unsplit kernel is already parallel
+constexpr int kSplitMaxChunks = 64;
+constexpr int kSplitMinChunk = 32;       // a chunk shorter than this is launch overhead, not work
+
+template <int NQ4>
+__global__ void __launch_bounds__(256) k_attn_split_tc(const float* __restrict__ q, KvView kv,
+                                                       float* __restrict__ part,
+                                                       const int32_t* __restrict__ pos, int n_q,
+                                                       int n_kv, int n_head, int n_head_kv,
+                                                       int head_dim, int window, int kv_start,
+                                                       int ring, int chunks) {
+    const int pair = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (pair >= n_q * chunks) return;
+    const int row = pair % n_q;
+    const int lane = threadIdx.x & 31;
+    const int t = row / n_head;
+    const int h = row - t * n_head;
+    const int kvh = h / (n_head / n_head_kv);          // DIVISION mapping (the section header)
+    const int p = pos[t];
+    const int lo0 = window > 0 ? max(kv_start, p - window + 1) : kv_start;
+    const int hi0 = min(p, kv_start + n_kv - 1);
+    float* const pdst = part + (size_t) pair * (head_dim + 4);
+    // This chunk's slice of the row's range: the step is uniform, the last piece may be shorter.
+    const int ns = hi0 - lo0 + 1;
+    const int step = ns > 0 ? (ns + chunks - 1) / chunks : 0;
+    const int lo = lo0 + (pair / n_q) * step;
+    const int hi = min(hi0, lo + step - 1);
+    if (hi < lo) {                       // an empty piece: the merge skips it (m = -inf)
+        pdst[0] = -INFINITY;
+        pdst[1] = 0.0f;
+        return;
+    }
+    const float* qr = q + (size_t) row * head_dim + lane * 4;
+    float4 qk[NQ4];
+#pragma unroll
+    for (int i = 0; i < NQ4; ++i) qk[i] = *(const float4*) (qr + i * 128);
+    float4 acc[NQ4];
+#pragma unroll
+    for (int i = 0; i < NQ4; ++i) acc[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float m = -INFINITY, l = 0.0f;
+    // j is the ABSOLUTE position, exactly as the unsplit kernel's loop - the same cold/ring
+    // index contract; only the range is this chunk's slice.
+    for (int j = lo; j <= hi; ++j) {
+        const bool cold = kv.hot_start >= 0 && j < kv.hot_start;
+        const size_t phys = cold ? (size_t) j
+                                 : (ring > 0 ? (size_t) (j % ring) : (size_t) j);
+        float s = 0.0f;
+        if (kv.kc) {
+            const int8_t* kr =
+                (cold ? kv.hkc : kv.kc) + (phys * n_head_kv + kvh) * (size_t) head_dim + lane * 4;
+            const float* ksc = q8_scale_row(cold ? kv.hks : kv.ks, phys, n_head_kv, kvh, head_dim);
+#pragma unroll
+            for (int i = 0; i < NQ4; ++i) {
+                const int8_t* kp = kr + i * 128;
+                // this lane's four dims (lane*4 + i*128 + 0..3) share one 64-value block
+                const float qsc = ksc[(lane >> 4) + i * 2];
+                s += qk[i].x * ((float) kp[0] * qsc) + qk[i].y * ((float) kp[1] * qsc) +
+                     qk[i].z * ((float) kp[2] * qsc) + qk[i].w * ((float) kp[3] * qsc);
+            }
+        } else {
+            const uint16_t* kr =
+                (cold ? kv.hk16 : kv.k16) + (phys * n_head_kv + kvh) * (size_t) head_dim + lane * 4;
+#pragma unroll
+            for (int i = 0; i < NQ4; ++i) {
+                const uint16_t* kp = kr + i * 128;
+                s += qk[i].x * g4_b2f(kp[0]) + qk[i].y * g4_b2f(kp[1]) + qk[i].z * g4_b2f(kp[2]) +
+                     qk[i].w * g4_b2f(kp[3]);
+            }
+        }
+        s = wsum_f(s);                                  // the score, f32 products, no barrier
+        const float mn = fmaxf(m, s);                   // online softmax (flash form)
+        const float sc = (m == -INFINITY) ? 0.0f : expf(m - mn);
+        const float pj = expf(s - mn);
+        l = l * sc + pj;
+        m = mn;
+        if (kv.vc) {
+            const int8_t* vr =
+                (cold ? kv.hvc : kv.vc) + (phys * n_head_kv + kvh) * (size_t) head_dim + lane * 4;
+            const float* vsc = q8_scale_row(cold ? kv.hvs : kv.vs, phys, n_head_kv, kvh, head_dim);
+#pragma unroll
+            for (int i = 0; i < NQ4; ++i) {
+                const int8_t* vp = vr + i * 128;
+                const float qsc = vsc[(lane >> 4) + i * 2];
+                acc[i].x = acc[i].x * sc + pj * ((float) vp[0] * qsc);
+                acc[i].y = acc[i].y * sc + pj * ((float) vp[1] * qsc);
+                acc[i].z = acc[i].z * sc + pj * ((float) vp[2] * qsc);
+                acc[i].w = acc[i].w * sc + pj * ((float) vp[3] * qsc);
+            }
+        } else if (kv.vq) {
+            // the hybrid's V: the rotated q4_0 pool.  The lane's four dims (lane*4 + i*128) sit
+            // in ONE 32-value block (4 divides 32); element j of the block is the low nibble of
+            // qs[j] and j + 16 the high one, and the block's scale is its fp16 d.
+            const uint8_t* vrow = (cold ? kv.hvq : kv.vq) +
+                                  (phys * n_head_kv + kvh) * (size_t) (head_dim >> 5) * kKvQ4BlockBytes;
+#pragma unroll
+            for (int i = 0; i < NQ4; ++i) {
+                const int d0 = lane * 4 + i * 128;
+                const kv_q4_block* qb = (const kv_q4_block*) (vrow + (size_t) (d0 >> 5) * kKvQ4BlockBytes);
+                const float vd = strata::kernels::f32_from_f16(qb->d);
+                const int rem = d0 & 31;
+                const uint8_t* bytes = qb->qs + (rem < 16 ? rem : rem - 16);
+                const int sh = rem < 16 ? 0 : 4;
+                acc[i].x = acc[i].x * sc + pj * (float) (((int) bytes[0] >> sh & 15) - 8) * vd;
+                acc[i].y = acc[i].y * sc + pj * (float) (((int) bytes[1] >> sh & 15) - 8) * vd;
+                acc[i].z = acc[i].z * sc + pj * (float) (((int) bytes[2] >> sh & 15) - 8) * vd;
+                acc[i].w = acc[i].w * sc + pj * (float) (((int) bytes[3] >> sh & 15) - 8) * vd;
+            }
+        } else {
+            const uint16_t* vr =
+                (cold ? kv.hv16 : kv.v16) + (phys * n_head_kv + kvh) * (size_t) head_dim + lane * 4;
+#pragma unroll
+            for (int i = 0; i < NQ4; ++i) {
+                const uint16_t* vp = vr + i * 128;
+                acc[i].x = acc[i].x * sc + pj * g4_b2f(vp[0]);
+                acc[i].y = acc[i].y * sc + pj * g4_b2f(vp[1]);
+                acc[i].z = acc[i].z * sc + pj * g4_b2f(vp[2]);
+                acc[i].w = acc[i].w * sc + pj * g4_b2f(vp[3]);
+            }
+        }
+    }
+    pdst[0] = m;
+    pdst[1] = l;
+    float4* o = (float4*) (pdst + 4) + lane;
+#pragma unroll
+    for (int i = 0; i < NQ4; ++i) o[i * 32] = acc[i];   // unscaled: the merge weights and divides
+}
+
+/// The split path's merge: one warp per row, the C pieces' (m, l, acc) combined by the standard
+/// flash-decoding merge.  A piece with m = -inf contributed nothing (its acc was never written -
+/// skipping it also keeps 0 * uninitialized out of the sum); a row whose every piece is empty is
+/// outside the cache and gets zeros, the unsplit kernel's contract.
+template <int NQ4>
+__global__ void __launch_bounds__(256) k_attn_merge_tc(const float* __restrict__ part,
+                                                       float* __restrict__ out, int n_q, int chunks,
+                                                       int head_dim) {
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (row >= n_q) return;
+    const int lane = threadIdx.x & 31;
+    const size_t stride = (size_t) (head_dim + 4);
+    float m = -INFINITY;
+    for (int c = 0; c < chunks; ++c)
+        m = fmaxf(m, part[(size_t) (c * n_q + row) * stride]);
+    float4* o = (float4*) (out + (size_t) row * head_dim) + lane;
+    if (m == -INFINITY) {
+        for (int i = 0; i < NQ4; ++i) o[i * 32] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+    float4 acc[NQ4];
+#pragma unroll
+    for (int i = 0; i < NQ4; ++i) acc[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float l = 0.0f;
+    for (int c = 0; c < chunks; ++c) {
+        const float* p = part + (size_t) (c * n_q + row) * stride;
+        const float mc = p[0];
+        if (mc == -INFINITY) continue;
+        const float w = expf(mc - m);
+        l += p[1] * w;
+        const float4* a = (const float4*) (p + 4) + lane;
+#pragma unroll
+        for (int i = 0; i < NQ4; ++i) {
+            const float4 x = a[i * 32];
+            acc[i].x += x.x * w;
+            acc[i].y += x.y * w;
+            acc[i].z += x.z * w;
+            acc[i].w += x.w * w;
+        }
+    }
+    const float inv = 1.0f / l;
+#pragma unroll
+    for (int i = 0; i < NQ4; ++i)
+        o[i * 32] = make_float4(acc[i].x * inv, acc[i].y * inv, acc[i].z * inv, acc[i].w * inv);
+}
+
 inline void attn_fwd_tc(const float* q, const KvView& kv, float* out, const int32_t* pos, int n_q,
                         int n_kv, int n_head, int n_head_kv, int head_dim, int window, int kv_start,
-                        int ring, void* stream) {
+                        int ring, void* stream, float* part_ws = nullptr, int ws_stride = 0,
+                        int ws_pairs = 0) {
     if (n_q <= 0 || n_head <= 0 || n_head_kv <= 0 || head_dim <= 0) return;
     if (head_dim % 128 != 0 || head_dim > 512) {
         attn_fwd_f32(q, kv, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start,
@@ -837,6 +1028,39 @@ inline void attn_fwd_tc(const float* q, const KvView& kv, float* out, const int3
     const int blocks = (n_q + 7) / 8;
     const unsigned b = (unsigned) blocks;
     cudaStream_t st = (cudaStream_t) stream;
+    // The chunk count: the pair budget over n_q, bounded by the cache's extent (a chunk shorter
+    // than kSplitMinChunk is overhead, not work) and the workspace's capacity.  1 chunk = the
+    // unsplit kernel's launch, byte for byte.
+    int chunks = 1;
+    if (part_ws && ws_stride >= head_dim + 4 && n_q <= kSplitMaxNq && n_kv > 0) {
+        int by_budget = kSplitTargetPairs / n_q;
+        int by_extent = n_kv / kSplitMinChunk;
+        int by_ws = ws_pairs / n_q;
+        chunks = by_budget < by_extent ? by_budget : by_extent;
+        if (by_ws < chunks) chunks = by_ws;
+        if (chunks < 1) chunks = 1;
+    }
+    if (chunks > 1) {
+        const unsigned sb = (unsigned) ((n_q * chunks + 7) / 8);
+        if (head_dim == 512) {
+            k_attn_split_tc<4><<<sb, 256, 0, st>>>(q, kv, part_ws, pos, n_q, n_kv, n_head,
+                                                   n_head_kv, head_dim, window, kv_start, ring,
+                                                   chunks);
+            k_attn_merge_tc<4><<<b, 256, 0, st>>>(part_ws, out, n_q, chunks, head_dim);
+        } else if (head_dim == 256) {
+            k_attn_split_tc<2><<<sb, 256, 0, st>>>(q, kv, part_ws, pos, n_q, n_kv, n_head,
+                                                   n_head_kv, head_dim, window, kv_start, ring,
+                                                   chunks);
+            k_attn_merge_tc<2><<<b, 256, 0, st>>>(part_ws, out, n_q, chunks, head_dim);
+        } else {
+            k_attn_split_tc<1><<<sb, 256, 0, st>>>(q, kv, part_ws, pos, n_q, n_kv, n_head,
+                                                   n_head_kv, head_dim, window, kv_start, ring,
+                                                   chunks);
+            k_attn_merge_tc<1><<<b, 256, 0, st>>>(part_ws, out, n_q, chunks, head_dim);
+        }
+        if (kv.vq) unrotate_rows(out, n_q, head_dim, stream);   // the merged rows are rotated sums
+        return;
+    }
     if (head_dim == 512)
         k_attn_fwd_tc<4><<<b, 256, 0, st>>>(q, kv, out, pos, n_q, n_kv, n_head, n_head_kv,
                                             head_dim, window, kv_start, ring);
@@ -852,12 +1076,13 @@ inline void attn_fwd_tc(const float* q, const KvView& kv, float* out, const int3
 /// The task-013 shape: a bf16 device cache, no streaming.
 inline void attn_fwd_tc(const float* q, const uint16_t* k, const uint16_t* v, float* out,
                         const int32_t* pos, int n_q, int n_kv, int n_head, int n_head_kv,
-                        int head_dim, int window, int kv_start, int ring, void* stream) {
+                        int head_dim, int window, int kv_start, int ring, void* stream,
+                        float* part_ws = nullptr, int ws_stride = 0, int ws_pairs = 0) {
     KvView kv;
     kv.k16 = k;
     kv.v16 = v;
     attn_fwd_tc(q, kv, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start, ring,
-                stream);
+                stream, part_ws, ws_stride, ws_pairs);
 }
 
 // --------------------------------------------------------------------------------------------
@@ -1983,15 +2208,29 @@ inline void expert_ffn_gelu(const float* h2, const void* gate_up, uint32_t gu_ty
     k_expert_fold<<<(n_embd + 255) / 256, 256, 0, (cudaStream_t)stream>>>(part, n_embd, k, 1, out);
 }
 
+/// The routing-order fold on its own (k_expert_fold's launcher): the grouped path's scatter
+/// fills the per-pair part buffer, this finishes the sum exactly as expert_ffn_gelu_ptrs' K3.
+/// The CPU-expert decode path uses the pair without the fold: it launches expert_act_down_ptrs,
+/// computes the miss slots' rows on the host meanwhile, H2Ds them into `part` at the miss slots'
+/// positions, then calls this - the fold sees exactly the routing-order chain it would otherwise.
+inline void expert_fold(const float* part, int n_embd, int k, int n_tokens, float* out,
+                        void* stream) {
+    if (!part || !out || n_tokens <= 0) return;
+    const int64_t total = (int64_t) n_tokens * (int64_t) n_embd;
+    const int64_t want = (total + 255) / 256;
+    k_expert_fold<<<(unsigned) (want < 65535 ? want : 65535), 256, 0, (cudaStream_t) stream>>>(
+        part, n_embd, k, n_tokens, out);
+}
+
 /// The expert-tier launch (k_expert_act_ptrs / k_expert_down_ptrs): gu_ptrs / dn_ptrs are DEVICE
 /// arrays of k blob pointers (one per routed expert, in routing order); everything else is
 /// expert_ffn_gelu's - the same three-launch split (task 024).
-inline void expert_ffn_gelu_ptrs(const float* h2, const uint8_t* const* gu_ptrs, uint32_t gu_type,
+inline void expert_act_down_ptrs(const float* h2, const uint8_t* const* gu_ptrs, uint32_t gu_type,
                                  const uint8_t* const* dn_ptrs, uint32_t dn_type,
                                  const float* down_scales, const int32_t* ids,
                                  const float* weights, int n_embd, int n_ff, int k, int n_tokens,
-                                 float* act_buf, float* part, float* out, void* stream) {
-    if (!h2 || !gu_ptrs || !dn_ptrs || !ids || !weights || !out || n_embd <= 0 || n_ff <= 0 ||
+                                 float* act_buf, float* part, void* stream) {
+    if (!h2 || !gu_ptrs || !dn_ptrs || !ids || !weights || n_embd <= 0 || n_ff <= 0 ||
         k <= 0 || n_tokens <= 0)
         return;
     // PAIR-INDEXED (task 025): the launch covers n_tokens tokens x k routed slots.  gu_ptrs /
@@ -2006,10 +2245,19 @@ inline void expert_ffn_gelu_ptrs(const float* h2, const uint8_t* const* gu_ptrs,
     k_expert_down_ptrs<<<(unsigned)(n_tokens * k * b), 256, n_ff * (int)sizeof(float),
                          (cudaStream_t)stream>>>(dn_ptrs, dn_type, down_scales, ids, weights, act_buf,
                                                  n_embd, n_ff, b, part);
-    const int64_t total = (int64_t)n_tokens * (int64_t)n_embd;
-    const int64_t want = (total + 255) / 256;
-    k_expert_fold<<<(unsigned)(want < 65535 ? want : 65535), 256, 0, (cudaStream_t)stream>>>(
-        part, n_embd, k, n_tokens, out);
+}
+
+inline void expert_ffn_gelu_ptrs(const float* h2, const uint8_t* const* gu_ptrs, uint32_t gu_type,
+                                 const uint8_t* const* dn_ptrs, uint32_t dn_type,
+                                 const float* down_scales, const int32_t* ids,
+                                 const float* weights, int n_embd, int n_ff, int k, int n_tokens,
+                                 float* act_buf, float* part, float* out, void* stream) {
+    if (!h2 || !gu_ptrs || !dn_ptrs || !ids || !weights || !out || n_embd <= 0 || n_ff <= 0 ||
+        k <= 0 || n_tokens <= 0)
+        return;
+    expert_act_down_ptrs(h2, gu_ptrs, gu_type, dn_ptrs, dn_type, down_scales, ids, weights,
+                         n_embd, n_ff, k, n_tokens, act_buf, part, stream);
+    expert_fold(part, n_embd, k, n_tokens, out, stream);
 }
 
 // --------------------------------------------------------------------------------------------
@@ -2120,17 +2368,6 @@ inline void expert_scatter_scale(const float* y, const int32_t* rows, int base,
     k_expert_scatter_scale<<<(unsigned) (want < 65535 ? want : 65535), 256, 0,
                              (cudaStream_t) stream>>>(y, rows, base, down_scales, ids, weights,
                                                       part, n_embd, total);
-}
-
-/// The routing-order fold on its own (k_expert_fold's launcher): the grouped path's scatter
-/// fills the per-pair part buffer, this finishes the sum exactly as expert_ffn_gelu_ptrs' K3.
-inline void expert_fold(const float* part, int n_embd, int k, int n_tokens, float* out,
-                        void* stream) {
-    if (!part || !out || n_tokens <= 0) return;
-    const int64_t total = (int64_t) n_tokens * (int64_t) n_embd;
-    const int64_t want = (total + 255) / 256;
-    k_expert_fold<<<(unsigned) (want < 65535 ? want : 65535), 256, 0, (cudaStream_t) stream>>>(
-        part, n_embd, k, n_tokens, out);
 }
 
 /// The shared-branch (dense) FFN, decode (ONE token), MULTI-BLOCK (task 024) - the same split as
