@@ -1,7 +1,8 @@
 """serve/test_model_card_sampling.py - a request that sends no sampling gets the model card's, not greedy (mock engine).
 
 Qwen's "Best Practices": thinking mode temperature 1.0 / top_p 0.95 / top_k 20, non-thinking 0.7 / 0.8 / 20 with
-presence_penalty 1.5.  The request's own fields win, then the Chat settings shared with apps, then the config's
+presence_penalty 1.5.  Gemma 4's card: one standardized set across all use cases (temperature 1.0 / top_p 0.95 /
+top_k 64, no min_p).  The request's own fields win, then the Chat settings shared with apps, then the config's
 `sampling` block, then the card; temperature 0 asked for is still greedy.
 
     python -m unittest serve.test_model_card_sampling -v
@@ -66,6 +67,12 @@ class ModelCardSampling(unittest.TestCase):
         self.assertEqual(model_card_sampling(None, True), {})
         self.assertEqual(model_card_sampling("unknown", False), {})
 
+    def test_gemma4_table(self):
+        # Gemma 4's card: one standardized set across all use cases, no min_p
+        card = {"temperature": 1.0, "top_p": 0.95, "top_k": 64}
+        self.assertEqual(model_card_sampling("gemma4", True), card)
+        self.assertEqual(model_card_sampling("gemma4", False), card)
+
     def test_thinking_default(self):
         k = self.keys()
         self.assertIn("temperature=1.0", k)
@@ -78,6 +85,14 @@ class ModelCardSampling(unittest.TestCase):
         self.assertIn("temperature=0.7", k)
         self.assertIn("top_p=0.8", k)
         self.assertIn("penalty_present=1.5", k)
+
+    def test_gemma4_default(self):
+        self.svc.model_arch = "gemma4"
+        k = self.keys()
+        self.assertIn("temperature=1.0", k)
+        self.assertIn("top_p=0.95", k)
+        self.assertIn("top_k=64", k)
+        self.assertNotIn("penalty_present", k)
 
     def test_request_wins_and_zero_is_greedy(self):
         k = self.keys(temperature=0)

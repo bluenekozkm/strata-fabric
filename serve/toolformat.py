@@ -3,11 +3,12 @@
 No imports from the rest of the server: tools/qwen4_intake.py and serve/frontend.py share this one function, so the report
 that says "this model writes XML calls" and the parser the server picks cannot disagree.
 
-    xml   `<tool_call>` around `<function=NAME>` and `<parameter=NAME>` blocks (Qwen3.6, Qwen3.8-Flash-Next: every template Strata ships)
-    json  `<tool_call>` around a JSON object `{"name": ..., "arguments": {...}}` (Qwen3, Hermes)
-    dsml  DeepSeek-V4's `<｜DSML｜...>` blocks
-    none  the template has no tool section
-    other the template documents tools in a form this module does not know
+    xml     `<tool_call>` around `<function=NAME>` and `<parameter=NAME>` blocks (Qwen3.6, Qwen3.8-Flash-Next: every template Strata ships)
+    json    `<tool_call>` around a JSON object `{"name": ..., "arguments": {...}}` (Qwen3, Hermes)
+    dsml    DeepSeek-V4's `<｜DSML｜...>` blocks
+    gemma4  Gemma 4's `<|tool_call>call:NAME{...}<tool_call|>`, strings wrapped in the `<|"|>` quote special token
+    none    the template has no tool section
+    other   the template documents tools in a form this module does not know
 """
 from __future__ import annotations
 
@@ -15,6 +16,10 @@ import re
 
 _DSML = "｜DSML｜"          # the full-width bars DeepSeek's template writes
 _XML_OPEN = re.compile(r"<function=[^>]*>")
+# Gemma 4's call wrapper: "<|tool_call>" opens a call, "<tool_call|>" closes it (the vocabulary holds both as
+# special tokens, as it holds the strings' quote token `<|"|>`).  Neither spelling is any other form's.
+_GEMMA4_OPEN = "<|tool_call>"
+_GEMMA4_CLOSE = "<tool_call|>"
 
 
 def tool_format(source: str) -> str:
@@ -23,6 +28,8 @@ def tool_format(source: str) -> str:
         return "none"
     if _DSML in source:
         return "dsml"
+    if _GEMMA4_OPEN in source and _GEMMA4_CLOSE in source:
+        return "gemma4"
     has_call = "<tool_call>" in source
     if has_call and _XML_OPEN.search(source) and "<parameter=" in source:
         return "xml"

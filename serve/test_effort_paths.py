@@ -190,5 +190,36 @@ class EffortPaths(unittest.TestCase):
         self.assertEqual(self.level("/v1/chat/completions", {"messages": MSG, "chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "none"}), "none")
 
 
+class ChatTemplateKwargsThinking(unittest.TestCase):
+    """The vLLM / llama.cpp convention's enable_thinking switch: false turns thinking off (replaces everything);
+    a truthy one asks for thinking to stay on (Gemma 4's template reads that switch, its default off) without
+    overriding an effort that names the level."""
+
+    MSG = [{"role": "user", "content": "hi"}]
+
+    def kwargs(self, **body):
+        from serve.frontend import openai_to_messages
+        _, _, kwargs = openai_to_messages({"messages": self.MSG, **body})
+        return kwargs
+
+    def test_truthy_alone_asks_for_thinking(self):
+        self.assertEqual(self.kwargs(chat_template_kwargs={"enable_thinking": True}),
+                         {"enable_thinking": True})
+
+    def test_false_replaces_everything(self):
+        self.assertEqual(self.kwargs(reasoning_effort="low", chat_template_kwargs={"enable_thinking": False}),
+                         {"enable_thinking": False})
+
+    def test_an_effort_still_sets_the_level(self):
+        kw = self.kwargs(chat_template_kwargs={"enable_thinking": True, "reasoning_effort": "low"})
+        self.assertEqual(kw.get("reasoning_effort"), "low")
+        self.assertTrue(kw.get("enable_thinking"))      # on, at the effort's level; a Qwen template ignores the switch
+
+    def test_top_level_effort_with_a_truthy_switch(self):
+        kw = self.kwargs(reasoning_effort="high", chat_template_kwargs={"enable_thinking": True})
+        self.assertEqual(kw.get("reasoning_effort"), "xhigh")
+        self.assertTrue(kw.get("enable_thinking"))
+
+
 if __name__ == "__main__":
     unittest.main()

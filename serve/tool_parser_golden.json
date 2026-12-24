@@ -280,5 +280,172 @@
     ]
    ]
   }
+ ],
+ "gemma4": [
+  {
+   "name": "gemma4 one call",
+   "input": "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>,days:3}<tool_call|>",
+   "thinking": false,
+   "events": [
+    [
+     "tool_call",
+     "",
+     "get_weather",
+     {
+      "city": "Paris",
+      "days": 3
+     }
+    ]
+   ]
+  },
+  {
+   "name": "gemma4 text then call",
+   "input": "Sure, I can help!<|tool_call>call:get_weather{city:<|\"|>Hanoi<|\"|>}<tool_call|>",
+   "thinking": false,
+   "events": [
+    [
+     "content",
+     "Sure, I can help!",
+     null,
+     null
+    ],
+    [
+     "tool_call",
+     "",
+     "get_weather",
+     {
+      "city": "Hanoi"
+     }
+    ]
+   ]
+  },
+  {
+   "name": "gemma4 two calls",
+   "input": "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|> and <|tool_call>call:write_file{path:<|\"|>a.txt<|\"|>,content:<|\"|>hi<|\"|>}<tool_call|>",
+   "thinking": false,
+   "events": [
+    [
+     "tool_call",
+     "",
+     "get_weather",
+     {
+      "city": "Paris"
+     }
+    ],
+    [
+     "content",
+     " and ",
+     null,
+     null
+    ],
+    [
+     "tool_call",
+     "",
+     "write_file",
+     {
+      "path": "a.txt",
+      "content": "hi"
+     }
+    ]
+   ]
+  },
+  {
+   "name": "gemma4 thinking then call",
+   "input": "<|channel>thought\nLet me think about this<channel|><|tool_call>call:get_weather{days:1}<tool_call|>",
+   "thinking": true,
+   "events": [
+    [
+     "reasoning",
+     "Let me think about this",
+     null,
+     null
+    ],
+    [
+     "tool_call",
+     "",
+     "get_weather",
+     {
+      "days": 1
+     }
+    ]
+   ]
+  },
+  {
+   "name": "gemma4 dialect values",
+   "input": "<|tool_call>call:write_file{path:<|\"|>a.txt<|\"|>,content:<|\"|>line\nbreak<|\"|>,meta:{tags:[<|\"|>x<|\"|>,1,true,null],n:-2.5}}<tool_call|>",
+   "thinking": false,
+   "events": [
+    [
+     "tool_call",
+     "",
+     "write_file",
+     {
+      "path": "a.txt",
+      "content": "line\nbreak",
+      "meta": {
+       "tags": [
+        "x",
+        1,
+        true,
+        null
+       ],
+       "n": -2.5
+      }
+     }
+    ]
+   ]
+  },
+  {
+   "name": "gemma4 undeclared tool stays text",
+   "input": "<|tool_call>call:launch_missiles{x:1}<tool_call|>",
+   "thinking": false,
+   "events": [
+    [
+     "content",
+     "<|tool_call>call:launch_missiles{x:1}<tool_call|>",
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "name": "gemma4 malformed body stays text",
+   "input": "<|tool_call>call:get_weather{city:<|\"|>Paris}<tool_call|>",
+   "thinking": false,
+   "events": [
+    [
+     "content",
+     "<|tool_call>call:get_weather{city:<|\"|>Paris}<tool_call|>",
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "name": "gemma4 unclosed call is text",
+   "input": "<|tool_call>call:get_weather{city:",
+   "thinking": false,
+   "events": [
+    [
+     "content",
+     "<|tool_call>call:get_weather{city:",
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "name": "gemma4 empty thought",
+   "input": "<|channel>thought\n<channel|>hi there",
+   "thinking": true,
+   "events": [
+    [
+     "content",
+     "hi there",
+     null,
+     null
+    ]
+   ]
+  }
  ]
 }

@@ -952,6 +952,8 @@ def verdict(rep: dict, arch: str | None) -> dict:
         warnings.append("the chat template documents tool calls in a form no parser handles (tool_call_format: other)")
     elif ct["tool_call_format"] == "json":
         notes.append("tool calls are the JSON form: the server's JSON parser is used (serve/frontend.py parser_for_template)")
+    elif ct["tool_call_format"] == "gemma4":
+        notes.append("tool calls are Gemma 4's native form: the server's Gemma4OutputParser reads them (serve/frontend.py parser_for_template)")
     elif ct["tool_call_format"] == "dsml":
         warnings.append("DSML tool calls belong to the DeepSeek engine")
     # ---- split, projector

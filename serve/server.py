@@ -10235,6 +10235,10 @@ MODEL_CARD_SAMPLING = {
     # Qwen3.6-35B-A3B: the general-task sets (the card's precise-coding set is temperature 0.6, presence_penalty 0)
     "qwen35moe": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
                   "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
+    # Gemma 4 (Google DeepMind): one standardized set "across all use cases" (the card and gemma.ai best practices);
+    # the card names no min_p, so min_p stays at the engine's off
+    "gemma4": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+               "instruct": {"temperature": 1.0, "top_p": 0.95, "top_k": 64}},
 }
 
 

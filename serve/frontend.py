@@ -640,11 +640,16 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     # `false` is a level (thinking off, effort_kwargs): an `or` between the two fields dropped it
     kwargs.update(effort_kwargs(given if given is not None and given != "" else reasoning.get("effort")))
     # the vLLM / llama.cpp convention: {"chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low"}}
-    for k, v in (req.get("chat_template_kwargs") or {}).items():
+    # an explicit false turns thinking off and replaces everything; a truthy one only asks for thinking to stay
+    # on (Gemma 4's template reads that switch, its default off) - an effort, wherever it is named, sets the level
+    ctk = req.get("chat_template_kwargs") or {}
+    for k, v in ctk.items():
         if k == "enable_thinking" and not v:
             kwargs = {"enable_thinking": False}
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
             kwargs.update(effort_kwargs(v))
+    if "enable_thinking" not in kwargs and ctk.get("enable_thinking"):
+        kwargs["enable_thinking"] = True
     return _env_to_user(_late_system_to_user(messages)), tools, kwargs
 
 
@@ -2118,9 +2123,321 @@ class JsonOutputParser(OutputParser):
                          declared_only=declared_only, deferred=deferred)
 
 
+# ------------------------------------------------------------------------------------------------ Gemma 4's parser
+# The form serve/toolformat.py names "gemma4": a call is `<|tool_call>call:NAME{args}<tool_call|>`, args in the
+# template's own dialect - bare keys, strings wrapped in the `<|"|>` quote special token, JSON-like values.
+# A thought is `<|channel>thought ... <channel|>`.  Everything else is content.
+GEMMA4_CALL_START = "<|tool_call>"
+GEMMA4_CALL_END = "<tool_call|>"
+GEMMA4_QUOTE = '<|"|>'          # the vocabulary's quote special token: the template wraps strings in it
+GEMMA4_THOUGHT = "<|channel>"   # opens a thought block; "<channel|>" closes it
+GEMMA4_THOUGHT_END = "<channel|>"
+GEMMA4_CHANNEL_NAME = "thought"  # the channel the template opens; its name and newline are metadata
+
+_GEMMA4_NUM = re.compile(r"[-+]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?")
+
+
+class _Gemma4Dialect:
+    """The template's argument dialect, read whole: `{key:value,...}` with bare keys, strings in the `<|"|>`
+    quote token, JSON numbers, true/false/null, nested objects and arrays.  A plain `"` also opens a string and
+    a quoted key is accepted, so a model that drifts to JSON spelling still reads.  ValueError on anything else
+    (a call that does not read is the text it is)."""
+
+    def __init__(self, text: str):
+        self.t = text
+        self.i = 0
+
+    def _ws(self):
+        while self.i < len(self.t) and self.t[self.i] in " \t\r\n":
+            self.i += 1
+
+    def _word(self, word: str):
+        if self.t.startswith(word, self.i):
+            self.i += len(word)
+            return True
+        return False
+
+    def value(self):
+        self._ws()
+        if self.i >= len(self.t):
+            raise ValueError("unexpected end of the arguments")
+        if self.t[self.i] == "{":
+            return self.object()
+        if self.t[self.i] == "[":
+            return self.array()
+        if self.t.startswith(GEMMA4_QUOTE, self.i):
+            return self.string(GEMMA4_QUOTE)
+        if self.t[self.i] == '"':
+            return self.string('"')
+        if self._word("true"):
+            return True
+        if self._word("false"):
+            return False
+        if self._word("null"):
+            return None
+        m = _GEMMA4_NUM.match(self.t, self.i)
+        if m:
+            self.i = m.end()
+            text = m.group()
+            return int(text) if not re.search(r"[.eE]", text) else float(text)
+        raise ValueError("a value that is not the dialect's at %d" % self.i)
+
+    def string(self, delim: str) -> str:
+        j = self.t.find(delim, self.i + len(delim))
+        if j < 0:
+            raise ValueError("an unterminated string")
+        s = self.t[self.i + len(delim):j]
+        self.i = j + len(delim)
+        return s
+
+    def key(self) -> str:
+        j = self.t.find(":", self.i)
+        if j < 0:
+            raise ValueError("an unterminated argument key")
+        raw = self.t[self.i:j].strip()
+        self.i = j
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+            raw = raw[1:-1]
+        return raw
+
+    def object(self) -> dict:
+        self.i += 1                                   # '{'
+        out: dict = {}
+        self._ws()
+        if self.i < len(self.t) and self.t[self.i] == "}":
+            self.i += 1
+            return out
+        while True:
+            self._ws()
+            name = self.key()
+            if self.i >= len(self.t) or self.t[self.i] != ":":
+                raise ValueError("expected ':' after an argument key")
+            self.i += 1
+            out[name] = self.value()
+            self._ws()
+            if self.i >= len(self.t):
+                raise ValueError("an unterminated object")
+            if self.t[self.i] == ",":
+                self.i += 1
+                continue
+            if self.t[self.i] == "}":
+                self.i += 1
+                return out
+            raise ValueError("expected ',' or '}' in an object")
+
+    def array(self) -> list:
+        self.i += 1                                   # '['
+        out: list = []
+        self._ws()
+        if self.i < len(self.t) and self.t[self.i] == "]":
+            self.i += 1
+            return out
+        while True:
+            out.append(self.value())
+            self._ws()
+            if self.i >= len(self.t):
+                raise ValueError("an unterminated array")
+            if self.t[self.i] == ",":
+                self.i += 1
+                continue
+            if self.t[self.i] == "]":
+                self.i += 1
+                return out
+            raise ValueError("expected ',' or ']' in an array")
+
+
+def gemma4_call(body: str) -> ToolCall | None:
+    """A whole call body - `call:NAME{args}`, without the wrappers - as its ToolCall; None when the body is not
+    the dialect (the caller keeps the text as it is)."""
+    body = body.strip()
+    if not body.startswith("call:"):
+        return None
+    rest = body[len("call:"):]
+    brace = rest.find("{")
+    if brace < 0:
+        return None
+    name = rest[:brace].strip()
+    if not name:
+        return None
+    try:
+        args = _Gemma4Dialect(rest[brace:]).object()
+    except ValueError:
+        return None
+    return ToolCall(name=name, arguments=args)
+
+
+class Gemma4OutputParser:
+    """Incremental parser of a Gemma 4's text (the form serve/toolformat.py names "gemma4").  Feed deltas, get
+    events, as OutputParser does - the server reads the same attributes (state, buf, clean, pending, unread,
+    rescued, refused, notes, stray_think) and calls the same methods.
+
+    Three things the Qwen parser does not have: the thought channel (`<|channel>thought ... <channel|>` ->
+    reasoning events; the channel's name is dropped), the call wrapper (`<|tool_call> ... <tool_call|>`), and
+    the argument dialect (`gemma4_call`).  A tag split across deltas is held back, so clients never see
+    `<|tool_`; a call is atomic - emitted whole, with no streamed tool_start/tool_args pieces (the dialect is
+    not JSON, so the server's streamed-argument assembly would have nothing to concatenate).  A call that is
+    not a declared tool's, or that does not read, is the text it is (the #3075 rule, counted in `unread`).
+    Calls read in the answer: a wrapper written inside a thought block is thought text (the channel closes
+    before the answer in this form).  `thinking` is accepted for the interface and not needed: the state
+    follows the output's own tags, so a model that answers directly never has its answer held as reasoning."""
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+        self.state = "content"
+        self.buf = ""
+        self._held = ""
+        self._name_pending = False     # a thought block opened: its channel's name has not been read yet
+        self.schemas = {t.get("name"): t for t in tools or []}
+        self.deferred = deferred
+        self.declared_only = declared_only
+        self.pending: list = []          # no reasoning-held calls in this form: a call reads where it is written
+        self.rescued = 0
+        self.refused = 0
+        self.notes: list = []
+        self.unread = 0
+        self.stray_think = 0
+        self.stream_tools = stream_tools
+        self.recover = recover
+
+    @property
+    def clean(self) -> bool:
+        """Nothing is held back: a clean point to stop the thinking at."""
+        return not self.buf and not self._held
+
+    def _callable(self, name: str) -> bool:
+        """#3075: may a call for `name` be a call?  A tool the request declared; with none declared, only where
+        `declared_only` is off."""
+        if not self.schemas:
+            return not self.declared_only
+        return name in self.schemas or self.deferred
+
+    def feed(self, delta: str) -> list[Event]:
+        if self._held:
+            delta, self._held = self._held + delta, ""
+        self.buf += delta
+        return self._feed()
+
+    def _feed(self) -> list[Event]:
+        out: list[Event] = []
+        while True:
+            if self.state == "call":
+                j = self.buf.find(GEMMA4_CALL_END)
+                if j < 0:
+                    return out            # the call is open: its text is held until the wrapper closes
+                body = self.buf[len(GEMMA4_CALL_START):j]
+                self.buf = self.buf[j + len(GEMMA4_CALL_END):]
+                out += self._finish_call(body)
+                continue
+            if self.state == "reasoning":
+                if self._name_pending:
+                    # the channel's name arrives after the opener (`<|channel>` + `thought\n`): it is metadata,
+                    # dropped; a name still arriving is held, and any other spelling is the thought's own text
+                    if not self.buf:
+                        return out
+                    if self.buf.startswith(GEMMA4_CHANNEL_NAME + "\n"):
+                        self.buf = self.buf[len(GEMMA4_CHANNEL_NAME) + 1:]
+                        self._name_pending = False
+                    elif GEMMA4_CHANNEL_NAME.startswith(self.buf):
+                        return out
+                    else:
+                        self._name_pending = False
+                j = self.buf.find(GEMMA4_THOUGHT_END)
+                if j < 0:
+                    keep = self._hold(self.buf, (GEMMA4_THOUGHT_END,))
+                    if len(self.buf) > keep:
+                        out.append(Event("reasoning", self.buf[:len(self.buf) - keep]))
+                        self.buf = self.buf[len(self.buf) - keep:]
+                    return out
+                if j:
+                    out.append(Event("reasoning", self.buf[:j]))
+                self.buf = self.buf[j + len(GEMMA4_THOUGHT_END):]
+                self.state, self._name_pending = "content", False
+                continue
+            # content: a call or a thought block opens; a partial opener is held back
+            i, opener = -1, ""
+            for tag in (GEMMA4_CALL_START, GEMMA4_THOUGHT):
+                k = self.buf.find(tag)
+                if k >= 0 and (i < 0 or k < i):
+                    i, opener = k, tag
+            if i < 0:
+                keep = self._hold(self.buf, (GEMMA4_CALL_START, GEMMA4_THOUGHT))
+                if len(self.buf) > keep:
+                    out.append(Event("content", self.buf[:len(self.buf) - keep]))
+                    self.buf = self.buf[len(self.buf) - keep:]
+                elif self.buf and not keep:
+                    out.append(Event("content", self.buf))
+                    self.buf = ""
+                return out
+            if i:
+                out.append(Event("content", self.buf[:i]))
+            self.buf = self.buf[i:]
+            if opener == GEMMA4_CALL_START:
+                self.state = "call"       # the wrapper stays in the buf: an unclosed call is its text at the end
+            else:
+                self.state = "reasoning"
+                # what follows the opener stays in the buf: the channel's name is read there (it may still be arriving)
+                self.buf = self.buf[len(GEMMA4_THOUGHT):]
+                self._name_pending = True
+            continue
+
+    def _finish_call(self, body: str) -> list[Event]:
+        """A whole call body -> its tool_call event, or the raw text when it is not a declared tool's call."""
+        raw = GEMMA4_CALL_START + body + GEMMA4_CALL_END
+        self.state = "content"
+        call = gemma4_call(body)
+        if call is None or not self._callable(call.name):
+            self.unread += 1
+            return [Event("content", raw)]
+        return [Event("tool_call", call=call)]
+
+    def _hold(self, text: str, tags: tuple) -> int:
+        """Length of the longest suffix of `text` that is a proper prefix of one of `tags` (OutputParser's rule)."""
+        best = 0
+        size = len(text)
+        for tag in tags:
+            if len(tag) <= 1:
+                continue
+            start = text.find(tag[0], max(0, size - len(tag) + 1))
+            while start >= 0 and size - start > best:
+                if tag.startswith(text[start:]):
+                    best = size - start
+                    break
+                start = text.find(tag[0], start + 1)
+        return best
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        """End of generation: flush what is held.  An unclosed call is the text it is (an unfinished call is not
+        a call, #211's rule); an open thought block ends as reasoning.  `reason` is not needed: nothing here
+        waits for the turn's end."""
+        out: list[Event] = []
+        if self._held:
+            self.buf, self._held = self.buf + self._held, ""
+        if self.state == "call":
+            if self.buf:
+                self.unread += 1
+                out.append(Event("content", self.buf))
+            self.buf, self.state = "", "content"
+        elif self.state == "reasoning":
+            if self._name_pending and GEMMA4_CHANNEL_NAME.startswith(self.buf):
+                self.buf = ""             # the output ended inside the channel's name: it was never text
+            if self.buf:
+                out.append(Event("reasoning", self.buf))
+            self.buf, self.state, self._name_pending = "", "content", False
+        elif self.buf:
+            out.append(Event("content", self.buf))
+            self.buf = ""
+        return out
+
+
 def parser_for_template(source: str | None):
     """The OutputParser class for a chat template's text, by the tool-call form the template documents (serve/toolformat.py):
-    the JSON form gets JsonOutputParser; the XML form every Strata model ships with, templates without tools, and forms nothing
-    here reads keep OutputParser (the same class as before this existed)."""
+    the JSON form gets JsonOutputParser, Gemma 4's gets Gemma4OutputParser; the XML form every Strata model
+    ships with, templates without tools, and forms nothing here reads keep OutputParser (the same class as
+    before this existed)."""
     from serve import toolformat
-    return JsonOutputParser if toolformat.tool_format(source or "") == "json" else OutputParser
+    fmt = toolformat.tool_format(source or "")
+    if fmt == "json":
+        return JsonOutputParser
+    if fmt == "gemma4":
+        return Gemma4OutputParser
+    return OutputParser

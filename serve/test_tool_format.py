@@ -1,9 +1,9 @@
 """serve/test_tool_format.py - the tool-call parser is chosen from the chat template (Qwen4 prep, P4).
 
   * serve/toolformat.py names the form a template documents: xml (every template Strata ships), json (Qwen3 / Hermes), dsml,
-    none, other;
-  * serve/frontend.py parser_for_template() maps that to a parser class: JSON templates get JsonOutputParser, everything else
-    keeps OutputParser, so every model that runs today gets the class it always had;
+    gemma4 (Gemma 4's `<|tool_call>call:NAME{...}<tool_call|>`), none, other;
+  * serve/frontend.py parser_for_template() maps that to a parser class: JSON templates get JsonOutputParser, Gemma 4's get
+    Gemma4OutputParser, everything else keeps OutputParser, so every model that runs today gets the class it always had;
   * serve/tool_parser_golden.json holds the events each parser gives for fixed model outputs, fed whole, in 5-character pieces and
     one character at a time, with and without streamed arguments.
 
@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 
 from serve import toolformat
-from serve.frontend import ChatTemplate, JsonOutputParser, OutputParser, parser_for_template
+from serve.frontend import ChatTemplate, Gemma4OutputParser, JsonOutputParser, OutputParser, parser_for_template
 
 ROOT = Path(__file__).resolve().parents[1]
 GOLDEN = json.loads((ROOT / "serve" / "tool_parser_golden.json").read_text(encoding="utf-8"))
@@ -50,6 +50,25 @@ For each function call, return a json object with function name and arguments wi
 
 NO_TOOLS = "{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor %}"
 ODD = "{%- if tools %}Call a tool by writing [TOOL name(args)] and nothing else.{%- endif %}{{ messages }}"
+
+# Gemma 4's tool section, condensed from the template the gemma4 pack ships: the call
+# wrapper `<|tool_call> ... <tool_call|>` around `call:NAME{...}`, the declarations between `<|tool>`/`<tool|>`,
+# and the `<|"|>` quote token the template wraps strings in.
+GEMMA4 = """{%- if tools %}
+{%- for tool in tools %}
+<|tool>
+{%- set fn = tool['function'] | default(tool, true) %}
+declaration:{{ fn['name'] }}{description:<|"|>{{ fn['description'] }}<|"|>}
+<tool|>
+{%- endfor %}
+{%- endif %}
+{%- for message in messages %}
+{%- if message['role'] == 'assistant' and message.get('tool_calls') %}
+{%- for tool_call in message['tool_calls'] %}
+<|tool_call>call:{{ tool_call['function']['name'] }}{<|"|>{{ tool_call['function']['arguments'] }}<|"|>}<tool_call|>
+{%- endfor %}
+{%- endif %}
+{%- endfor %}"""
 
 
 def fixture_template(name: str) -> str:
@@ -85,6 +104,7 @@ class Detection(unittest.TestCase):
     def test_other_forms(self):
         self.assertEqual(toolformat.tool_format(fixture_template("ds41_ud_q8_k_xl")), "dsml")
         self.assertEqual(toolformat.tool_format(HERMES), "json")
+        self.assertEqual(toolformat.tool_format(GEMMA4), "gemma4")
         self.assertEqual(toolformat.tool_format(NO_TOOLS), "none")
         self.assertEqual(toolformat.tool_format(ODD), "other")
         self.assertEqual(toolformat.tool_format(""), "none")
@@ -114,13 +134,19 @@ class Selection(unittest.TestCase):
         self.assertIs(parser_for_template(HERMES), JsonOutputParser)
         self.assertTrue(issubclass(JsonOutputParser, OutputParser))
 
+    def test_gemma4_template_gets_the_gemma4_parser(self):
+        self.assertIs(parser_for_template(GEMMA4), Gemma4OutputParser)
+
     def test_service_picks_by_template(self):
         from serve.server import ByteTokenizer, MockEngine, Service
         with tempfile.TemporaryDirectory() as d:
             h = Path(d) / "hermes.jinja"
             h.write_text(HERMES, encoding="utf-8")
+            g = Path(d) / "gemma4.jinja"
+            g.write_text(GEMMA4, encoding="utf-8")
             tok = ByteTokenizer()
             self.assertIs(Service(MockEngine(tok, "ok"), tok, ChatTemplate(h)).parser_cls, JsonOutputParser)
+            self.assertIs(Service(MockEngine(tok, "ok"), tok, ChatTemplate(g)).parser_cls, Gemma4OutputParser)
             shipped = ChatTemplate(ROOT / "serve" / "chat_template.jinja")
             self.assertIs(Service(MockEngine(tok, "ok"), tok, shipped).parser_cls, OutputParser)
 
@@ -171,6 +197,9 @@ class Golden(unittest.TestCase):
 
     def test_json_form_through_the_class_a_json_template_selects(self):
         self.check(parser_for_template(HERMES), GOLDEN["json"])
+
+    def test_gemma4_form_through_the_class_a_gemma4_template_selects(self):
+        self.check(parser_for_template(GEMMA4), GOLDEN["gemma4"])
 
     def test_json_parser_reads_json_without_the_recovery_switch(self):
         raw = GOLDEN["json"][0]["input"]
