@@ -258,6 +258,7 @@ struct ExpertTier {
     // phase per 2048-token prefill and bought that launch nothing.
     uint8_t* ram = nullptr;
     int64_t ram_size = 0;
+    bool ram_pinned = false;              // the complement is cudaHostAlloc'd: staging copies are true DMA
     std::vector<int64_t> ram_at;           // [n_layers * n_expert]: -1 absent, -2 queued/filling,
                                            // >=0 offset in ram (written by the filler, read under ram_mu)
     int64_t ram_used = 0;
@@ -296,7 +297,7 @@ struct ExpertTier {
         if (dn_ptrs) (void) cudaFree((void*) dn_ptrs);
         if (stage_gu) (void) cudaFree(stage_gu);
         if (stage_dn) (void) cudaFree(stage_dn);
-        if (ram) std::free(ram);
+        if (ram) { if (ram_pinned) (void) cudaFreeHost(ram); else std::free(ram); }
         cache.close();
     }
 
@@ -366,7 +367,19 @@ struct ExpertTier {
                 want = hm.available > headroom ? std::min(want, hm.available - headroom) : 0;
             }
             if (want > 0) {
-                ram = (uint8_t*) std::malloc((size_t) want);   // not zeroed: written before read
+                // Pin the complement (cudaHostAlloc): a miss's staging copy then runs as true DMA
+                // instead of the driver's bounce copy through a temporary pinned buffer - the pinning
+                // the engine's own expert staging already uses (expert_cache.cpp's blocking staging)
+                // and what --resident-budget-gib promises.  A host whose pin limit refuses falls back
+                // to plain RAM: the complement still dodges the file's page faults, only the copy
+                // bounces.  Not zeroed: written before read.
+                cudaError_t he = cudaHostAlloc((void**) &ram, (size_t) want, cudaHostAllocDefault);
+                if (he != cudaSuccess) {
+                    (void) cudaGetLastError();               // clear: the fallback below decides
+                    ram = (uint8_t*) std::malloc((size_t) want);
+                } else {
+                    ram_pinned = true;
+                }
                 if (!ram) want = 0;
                 else {
                     ram_size = (int64_t) want;
@@ -1248,8 +1261,20 @@ void block_forward(const Model& m, Session& s, int64_t l, int pos) {
     gemma4k::kv_write(s.k, s.v, s.kv.write_view(l), s.pos, nkv * hd, nkv * hd, 1, nullptr);
     int kv_start = 0, n_kv = 0, ring = 0;
     s.kv.attn_args(l, pos, &kv_start, &n_kv, &ring);
-    gemma4k::attn_fwd_f32(s.q, s.kv.view(l, pos), s.attn_buf, s.pos, nh, n_kv, nh, nkv, hd,
-                          L.is_swa ? (int) g.sliding_window : 0, kv_start, ring, nullptr);
+#if defined(STRATA_GEMMA4_TENSOR_CORE)
+    // Decode's attention, routed exactly like the batched prefill's (block_forward): with
+    // STRATA_GEMMA4_TC=1 the warp-per-row kernel replaces the pair path - no two-syncthreads-double-tree
+    // per score, an online (flash) softmax, and a block's consecutive rows are the heads of this one
+    // token sharing each kv head's slice, so L2 serves the group from a single read.  That per-score
+    // barrier is what made a long-context decode crawl (the pair path reads every kv row once per query
+    // head).  Off - the default, and the parity dumps - the pair path runs, bit-identical.
+    if (s.tc_on)
+        gemma4k::attn_fwd_tc(s.q, s.kv.view(l, pos), s.attn_buf, s.pos, nh, n_kv, nh, nkv, hd,
+                             L.is_swa ? (int) g.sliding_window : 0, kv_start, ring, nullptr);
+    else
+#endif
+        gemma4k::attn_fwd_f32(s.q, s.kv.view(l, pos), s.attn_buf, s.pos, nh, n_kv, nh, nkv, hd,
+                              L.is_swa ? (int) g.sliding_window : 0, kv_start, ring, nullptr);
 
     // ---- wo -> post_attention_norm + residual ----
     matvec_dequant(s.attn_buf, L.attn_o, L.attn_o_type, s.wo, ne, nh * hd, nullptr);
