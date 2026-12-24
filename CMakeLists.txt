@@ -379,6 +379,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(gemma4_host_reference_test tests/gemma4/host_reference_test.cpp)
   target_link_libraries(gemma4_host_reference_test PRIVATE strata_artifact)
   add_test(NAME gemma4_host_reference_test COMMAND gemma4_host_reference_test)
+  # gemma4: the pictures' strata-vision parsing (include/strata/gemma4/images.hpp): hand-made SVE1
+  # files, no GPU, no model load
+  add_executable(gemma4_images_test tests/gemma4/images_test.cpp)
+  target_include_directories(gemma4_images_test PRIVATE include)
+  add_test(NAME gemma4_images_test COMMAND gemma4_images_test)
   # RingWait's table: a quiet wait fires at the limit, a busy file tier holds (the slow-storage allowance)
   add_executable(ring_wait_test tests/core/ring_wait_test.cpp)
   target_include_directories(ring_wait_test PRIVATE include)

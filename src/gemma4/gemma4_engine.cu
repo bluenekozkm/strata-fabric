@@ -33,6 +33,7 @@
 #include "strata/core/expert_source.hpp"   // host_available_memory: the RAM guard for the complement
 #include "strata/gemma4/engine.hpp"
 #include "strata/gemma4/geometry.hpp"
+#include "strata/gemma4/images.hpp"
 #include "strata/gemma4/layout.hpp"
 #if defined(STRATA_GEMMA4_TENSOR_CORE)
 #include "strata/prefill/gemm.hpp"   // step 1: the prefill subsystem's tensor-core GEMM (hipBLASLt / WMMA)
@@ -1008,6 +1009,31 @@ struct Session {
     std::vector<int32_t> pos_h;                 // the chunk's positions, host side [batch]
     std::vector<int32_t> tok_h;                 // the chunk's token ids, host side [batch]
 
+    // ---- pictures (GENI / --emb, with --vision): the encoder's rows on the device and the prompt's
+    // cell -> row map (images.hpp).  A request sets them (set_images), the prefill overlays the rows
+    // over the cells' embeddings, and the next request clears them (clear_images): a text-only
+    // request must never see a previous request's pictures.
+    float* d_img = nullptr;
+    size_t img_cap = 0;
+    std::vector<int32_t> img_map;
+    bool img_on = false;
+
+    void set_images(const std::vector<float>& rows, const std::vector<int32_t>& cell_row) {
+        const size_t need = rows.size();
+        if (need > img_cap) {
+            if (d_img) CK(cudaFree(d_img));
+            CK(cudaMalloc((void**) &d_img, need * 4));
+            img_cap = need;
+        }
+        if (need) CK(cudaMemcpy(d_img, rows.data(), need * 4, cudaMemcpyHostToDevice));
+        img_map = cell_row;
+        img_on = true;
+    }
+    void clear_images() {
+        img_map.clear();
+        img_on = false;
+    }
+
 #if defined(STRATA_GEMMA4_TENSOR_CORE)
     // ---- step 1 (prefill rebuild): the tensor-core route for the dense projections.  The plain
     // matmul_dequant runs on the CUDA cores; STRATA_GEMMA4_TC=1 moves the batched prefill's Q/K/V/O
@@ -1039,7 +1065,8 @@ struct Session {
                         (void**) &moe_inb, (void**) &moe_outb, (void**) &dgb, (void**) &dub,
                         (void**) &dab, (void**) &mab, (void**) &mpb, (void**) &idsb, (void**) &posb,
                         (void**) &tokb, (void**) &wtsb, (void**) &bgu, (void**) &bgd,
-                        (void**) &bst_gu, (void**) &bst_dn, (void**) &e_act1, (void**) &e_part1};
+                        (void**) &bst_gu, (void**) &bst_dn, (void**) &e_act1, (void**) &e_part1,
+                        (void**) &d_img};
         // (void): a destructor cannot report a failed free (the house CK would exit(1) mid-unload)
         for (void** p : all)
             if (*p) (void) cudaFree(*p);
@@ -1599,6 +1626,31 @@ void report_tier(const Session& s) {
 // the prompt (serve's PP line); on_token fires per generated token (serve's "T <id>" line).  ff / fl
 // are the --dump-full-logits / --dump-layers files (--tokens only; serve passes nullptr).
 // --------------------------------------------------------------------------------------------
+// --------------------------------------------------------------------------------------------
+/// Overwrites a prompt chunk's picture cells' embeddings with the encoder's rows (the cell -> row
+/// map is the request's, images.hpp): a run of consecutive cells is a run of consecutive rows, so
+/// the run is one copy.  The rows are raw (the vision tower's pooler already scaled them by
+/// sqrt(n_embd)); the token embeddings around them carry k_embed_scale's sqrt(n_embd) - gemma4's
+/// own contract (gemma4.cpp:164), the two must not be mixed up.
+void overlay_image_rows(const Session& s, int64_t p0, int n_tok, int n_embd) {
+    if (!s.img_on) return;
+    for (int t = 0; t < n_tok; ) {
+        const int64_t c = p0 + t;
+        const int32_t r = c < (int64_t) s.img_map.size() ? s.img_map[(size_t) c] : -1;
+        if (r < 0) { ++t; continue; }
+        int t2 = t + 1;
+        while (t2 < n_tok) {
+            const int64_t c2 = p0 + t2;
+            const int32_t r2 = c2 < (int64_t) s.img_map.size() ? s.img_map[(size_t) c2] : -1;
+            if (r2 != r + (t2 - t)) break;
+            ++t2;
+        }
+        CK(cudaMemcpyAsync(s.xb + (int64_t) t * n_embd, s.d_img + (int64_t) r * n_embd,
+                           (size_t) (t2 - t) * (size_t) n_embd * 4, cudaMemcpyDeviceToDevice));
+        t = t2;
+    }
+}
+
 struct GenResult {
     std::vector<int32_t> gen;      // the generated tokens (produced = gen.size())
     double prompt_ms = 0.0, decode_ms = 0.0;
@@ -1625,6 +1677,12 @@ GenResult generate(const Model& m, Session& s, const std::vector<int32_t>& ids, 
     // one position: the embedding, then every block; the per-layer outputs land in dump_buf
     auto run_position = [&](int32_t tok, int pos) {
         embed_scale(s.x, m.token_embd, m.token_embd_type, (int) tok, (int) g.n_embd, emb_scale, nullptr);
+        if (s.img_on) {   // a picture cell: the encoder's row replaces the token's embedding
+            const int32_t r = pos < (int64_t) s.img_map.size() ? s.img_map[(size_t) pos] : -1;
+            if (r >= 0)
+                CK(cudaMemcpyAsync(s.x, s.d_img + (int64_t) r * g.n_embd, (size_t) g.n_embd * 4,
+                                   cudaMemcpyDeviceToDevice));
+        }
         pos_host = pos;
         CK(cudaMemcpy(s.pos, &pos_host, sizeof(int32_t), cudaMemcpyHostToDevice));
         for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -1671,6 +1729,7 @@ GenResult generate(const Model& m, Session& s, const std::vector<int32_t>& ids, 
                           cudaMemcpyHostToDevice));
             embed_scale_batch(s.xb, m.token_embd, m.token_embd_type, s.tokb, n_tok, (int) g.n_embd,
                               emb_scale, nullptr);
+            overlay_image_rows(s, p_done, n_tok, (int) g.n_embd);
             for (int64_t l = 0; l < g.n_layers; ++l) block_forward_batch(m, s, l, n_tok, p_done);
             last_chunk = n_tok;
             p_done += n_tok;
@@ -1735,7 +1794,9 @@ GenResult generate(const Model& m, Session& s, const std::vector<int32_t>& ids, 
 // [key=value ...] <id,id,...> (the server's per-request keys - sampling, budget, penalties - ride
 // between max_new and the ids and are skipped; the ids start at the first token without '='), STOP
 // (cancel the running request at its next step; the engine stays resident), BGEN (refused: BADM 0 0,
-// single session), QUIT / EOF (exit 0).  A reader thread owns stdin - raw read(2), qwen4's pattern:
+// single session), QUIT / EOF (exit 0).  GENI <max_new> [key=value ...] <embeddings file> <ids> is
+// GEN plus the pictures (--vision): the file is the encoder's strata-vision records (images.hpp),
+// laid over the prompt's <|image|> runs before the prompt is read.  A reader thread owns stdin - raw read(2), qwen4's pattern:
 // glibc's exit() flushes every stream and waits on stdin's lock, which a std::getline blocked in
 // input holds, so an engine ending on an error through std::getline's stdin would hang in exit() -
 // so a STOP can interrupt a decode in flight.  The stop flag is reset per request (a STOP that
@@ -1749,8 +1810,15 @@ struct ServeInput {
     bool eof = false;                // stdin closed: exit 0
 };
 
+// The gemma4 picture cell: <|image|>, the token the canonical template writes per picture.  The
+// server expands it into <|image> + this token x N + <image|> (the HF processor's layout:
+// boi_token_id 255999, image_token_id 258880, eoi_token_id 258882 in gemma4's config); the engine
+// lays the encoder's rows over the runs of this token (images.hpp) and the markers around them
+// keep their own token embeddings.
+constexpr int32_t kImageCell = 258880;
+
 int serve(const Model& m, int ctx, int64_t expert_cache_slots, double resident_gib, int64_t vram_reserve_mib,
-          gemma4k::KvFormat kv_fmt, int64_t kv_resident) {
+          gemma4k::KvFormat kv_fmt, int64_t kv_resident, bool vision) {
     std::printf("READY %d stop\n", ctx);   // "stop": this engine honours STOP (server.py:1270); no hold/holdb
     std::fflush(stdout);
     std::string err;
@@ -1830,21 +1898,20 @@ int serve(const Model& m, int ctx, int64_t expert_cache_slots, double resident_g
             std::fflush(stdout);
             continue;
         }
-        if (line.rfind("GENI ", 0) == 0) {
-            std::printf("ERR GENI: vision is not implemented yet for gemma4\n");
+        // GEN / GENI, one parse (q36's shape): GEN <max_new> [key=value ...] <id,id,...>, GENI adds
+        // the embeddings file between the keys and the ids.  qwen4's field-splitting shape
+        // (generate.cpp:17971) - skip the tokens with '=', the next token without one starts the
+        // payload (GEN: the ids; GENI: the file path, then the ids).  v1 is greedy: the server's
+        // sampling / budget / penalty keys are ignored (the engine's contract is argmax).
+        const bool geni = line.rfind("GENI ", 0) == 0;
+        if (!geni && line.rfind("GEN ", 0) != 0) {
+            std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...> or "
+                        "GENI <max_new> [key=value ...] <file> <id,id,...>\n");
             std::fflush(stdout);
             continue;
         }
-        if (line.rfind("GEN ", 0) != 0) {
-            std::printf("ERR expected: GEN <max_new> <id,id,...>\n");
-            std::fflush(stdout);
-            continue;
-        }
-        // GEN <max_new> [key=value ...] <id,id,...>: qwen4's field-splitting shape (generate.cpp:17971) -
-        // skip the tokens with '=', the ids start at the first token without one.  v1 is greedy: the
-        // server's sampling / budget / penalty keys are ignored (the engine's contract is argmax).
         char* endp = nullptr;
-        const long long max_new = std::strtoll(line.c_str() + 4, &endp, 10);
+        const long long max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
         for (;;) {
             while (*endp == ' ') ++endp;
             const char* start = endp;
@@ -1853,12 +1920,36 @@ int serve(const Model& m, int ctx, int64_t expert_cache_slots, double resident_g
             const std::string tok(start, (size_t) (endp - start));
             if (tok.find('=') == std::string::npos) { endp = const_cast<char*>(start); break; }
         }
+        std::string emb;
+        if (geni) {   // the token without '=' at endp is the embeddings file's path (no spaces)
+            char* e = endp;
+            while (*e != '\0' && *e != ' ') ++e;
+            emb.assign(endp, (size_t) (e - endp));
+            endp = const_cast<char*>(e);
+        }
         std::vector<int32_t> ids;
         if (endp != nullptr) ids = parse_ids(endp);
-        if (max_new < 1 || ids.empty()) {
-            std::printf("ERR bad request: %s\n", max_new < 1 ? "max_new" : "no ids");
+        if (max_new < 1 || ids.empty() || (geni && emb.empty())) {
+            std::printf("ERR bad request: %s\n", max_new < 1 ? "max_new" : (geni && emb.empty()) ? "no embeddings file" : "no ids");
             std::fflush(stdout);
             continue;
+        }
+        if (geni) {
+            if (!vision) {
+                std::printf("ERR this engine was started without --vision\n");
+                std::fflush(stdout);
+                continue;
+            }
+            strata::gemma4::Images imgs;
+            const std::string ve = read_images(emb, ids, kImageCell, m.g.n_embd, imgs);
+            if (!ve.empty()) {
+                std::printf("ERR %s\n", ve.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            sess.set_images(imgs.rows, imgs.cell_row);
+        } else {
+            sess.clear_images();   // a text request never sees a previous request's pictures
         }
         // task 013's guard, serve's shape: the run's positions are 0..P+max_new-2 (the last generated
         // token is never fed back) and the full layers are linear over ctx - the server respects
@@ -1907,9 +1998,10 @@ int serve(const Model& m, int ctx, int64_t expert_cache_slots, double resident_g
 }  // namespace
 
 int strata::gemma4::run(int argc, char** argv) {
-    std::string model, tokens, force, dump_full, dump_layers;
+    std::string model, tokens, force, dump_full, dump_layers, emb_file;
     int ctx = 32768, n_gen = 64;
     bool serve_mode = false;
+    bool vision = false;
     // STEP-1a: the VRAM expert tier (qwen4's management logic).  Names and defaults match the
     // qwen4.json config the family switch passes on, so one config drives both engines.
     int64_t expert_cache_slots = -1;   // --expert-cache: auto (-1), 0 (off), or N slots
@@ -1942,7 +2034,8 @@ int strata::gemma4::run(int argc, char** argv) {
         else if (a == "--dump-full-logits") dump_full = next();
         else if (a == "--dump-layers") dump_layers = next();
         else if (a == "--serve") serve_mode = true;
-        else if (a == "--vision") {}   // pictures: the encoder comes with it; accepted, unused until then
+        else if (a == "--vision") vision = true;   // pictures: GENI / --emb take the encoder's rows
+        else if (a == "--emb") emb_file = next();  // --tokens with pictures: a strata-vision file (the ids carry the <|image|> runs)
         else if (a == "--sfarbic") (void) next();   // the whole model in one file: accepted, unused until then
         // STEP-1a: the expert tier's knobs (qwen4's names).  --mmap-experts is the GGUF's own mapping
         // (always on here), accepted so a qwen4-style config passes through untouched.
@@ -1994,9 +2087,9 @@ int strata::gemma4::run(int argc, char** argv) {
             }
         } else {
             std::fprintf(stderr,
-                         "usage: strata-gemma4 --model GGUF [--max-context N]\n"
+                         "usage: strata-gemma4 --model GGUF [--max-context N] [--vision]\n"
                          "       (--serve | --tokens IDS [--n N] [--force IDS] [--dump-full-logits F] "
-                         "[--dump-layers F])\n");
+                         "[--dump-layers F] [--emb FILE])\n");
             return 2;
         }
     }
@@ -2016,7 +2109,7 @@ int strata::gemma4::run(int argc, char** argv) {
                  model.c_str(), m.file->meta().tensors().size(), (double) m.uploaded / (1024.0 * 1024.0));
     print_geometry(m.g);
     if (serve_mode)
-        return serve(m, ctx, expert_cache_slots, resident_gib, vram_reserve_mib, kv_fmt, kv_resident);
+        return serve(m, ctx, expert_cache_slots, resident_gib, vram_reserve_mib, kv_fmt, kv_resident, vision);
     // q36's contract (q36_engine.cu:4084): with neither --tokens nor --serve there is nothing to run -
     // an error, not a silent success (the family switch returns this rc, generate.cpp:3984)
     if (tokens.empty()) {
@@ -2067,6 +2160,23 @@ int strata::gemma4::run(int argc, char** argv) {
     report_tier(sess);
     if (sess.batch_on)
         std::fprintf(stderr, "strata-gemma4: prefill batch: %d tokens/chunk\n", sess.batch);
+    // --emb: the offline picture path (q36's rule: it needs --vision) - the ids carry the <|image|>
+    // runs, the file the encoder's rows; the prefill lays them over the cells like a GENI request
+    if (!emb_file.empty()) {
+        if (!vision) {
+            std::fprintf(stderr, "strata-gemma4: --emb needs --vision\n");
+            return 2;
+        }
+        strata::gemma4::Images imgs;
+        const std::string ve = read_images(emb_file, ids, kImageCell, m.g.n_embd, imgs);
+        if (!ve.empty()) {
+            std::fprintf(stderr, "strata-gemma4: %s\n", ve.c_str());
+            return 1;
+        }
+        sess.set_images(imgs.rows, imgs.cell_row);
+        std::fprintf(stderr, "strata-gemma4: %lld picture rows over %zu prompt cells\n",
+                     (long long) imgs.n_rows, ids.size());
+    }
     // task 014: the prompt + greedy loop is generate()'s - the same code --serve runs per request,
     // the refactor value-preserving (the dumps and --force's rule ride with it)
     const GenResult r = generate(m, sess, ids, n_gen, forced, ff, fl, nullptr, {}, {});

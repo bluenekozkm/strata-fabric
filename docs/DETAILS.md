@@ -1081,6 +1081,7 @@ every turn, is encoded once.
 | `"mmproj"` | Points to another mmproj file of this model, for example a Q8_0 one (`llama-quantize mmproj-Qwen3.8-Flash-Next-BF16.gguf mmproj-Qwen3.8-Flash-Next-Q8_0.gguf Q8_0`): 590 MiB against 865 MiB, about 280 MiB less encoder RAM, and it can encode faster on the CPU. **Recommended for `--vision cpu`.** Embedding cosine against BF16 is 0.997-0.999. Setup downloads the BF16 file and keeps a file of your own that still exists. |
 | `"cuda_device": N` | Runs the encoder on a spare card (numbered like `nvidia-smi`). Lower `--vram-reserve-mib` in `"args"` to 700 as well. The card needs code in the ready-made encoder (RTX 20/30/40/50). |
 | `"elastic": false` | Keeps the GPU encoder on the card from the start (the NVIDIA one-GPU default is to start it with the first picture and stop it after `"elastic_idle_s"`, default 120, without one). `"elastic": true` asks for the on-demand start on any card; with `"vram_elastic": true` too the expert cache gives the room (`"elastic_mib"`; when it is not set: 2,048 MiB, or what the reader needs when the picture limit `"max_tokens"` is higher, for example 3,674 MiB at a limit of 16,384 or with no limit (0); the room is given back when the encoder stops), which turns `--kv-grow` off ([VRAM_ELASTIC.md](VRAM_ELASTIC.md#the-image-encoder-on-demand)). |
+| `"markers"` | The picture's layout, for a model whose template does not write `<|vision_start|>` / `<|image_pad|>` / `<|vision_end|>` around the picture. Gemma 4: `{"cell": "<|image|>", "begin": "<|image>", "end": "<image|>"}` - its template writes one marker per picture and the server expands it into begin + one cell per encoder row + end (the layout the model's processor writes). `begin` and `end` are optional; `cell` is not. |
 | `--flash-attn on\|off\|auto` (`strata-vision`) | Flash attention is turned off on the CPU when ggml has AVX-512 (a build from source), because ggml's fallback kernel is several times slower and accumulates in FP16. Release builds use AVX2 and leave it on. |
 
 On an NVIDIA card under 24 GB the CPU encoder is the default, because the GPU encoder takes ~850 expert slots of a 16 GB card's ~4,500
@@ -1107,7 +1108,10 @@ ones are converted to PNG first). Chat apps with image upload work the same way.
 
 **How it works inside.** The encoder turns the picture into rows of the width of the model's word embeddings. Strata puts them
 where the prompt has `<|image_pad|>` tokens and gives each its 2-D position (row and column; interleaved M-RoPE). Answers
-match llama.cpp's multimodal implementation token for token on our test images.
+match llama.cpp's multimodal implementation token for token on our test images. Gemma 4 differs in two ways: its rope is 1-D,
+so its picture cells take the prompt's own positions (no M-RoPE table), and its template marks a picture with one `<|image|>`
+token that the server expands (the `"markers"` setting above). The encoder's rows replace the cells' embeddings as they are -
+the vision tower has already scaled them.
 
 ---
 

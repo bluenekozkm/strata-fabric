@@ -552,6 +552,78 @@ class ImageMarkers(unittest.TestCase):
                     self.assertEqual(svc.encode_prompt(msgs, tools, {}), old(msgs, tools))
 
 
+class GemmaMarkerExpansion(unittest.TestCase):
+    """Gemma 4's picture shape: the canonical template writes one bare marker per image (<|image|>)
+    and the server expands each into begin + the cells + end - the layout gemma4's processor writes
+    (boi_token_id / image_token_id / eoi_token_id in its config).  Without the vision config's
+    "markers" the default shape (the qwen markers around the <|image_pad|> cell) stays as it was."""
+
+    class MarkedVision:
+        markers = {"cell": "<|image|>", "begin": "<|image>", "end": "<image|>"}
+
+        def encode(self, source):
+            return Path("img.sve"), 3
+
+    def setUp(self):
+        class GemmaTok(ByteTokenizer):
+            SPECIALS = ByteTokenizer.SPECIALS + ["<|image|>", "<|image>", "<image|>"]   # the longer one first
+
+        self.tok = GemmaTok()
+        self.svc = Service(MockEngine(self.tok, "ok", max_context=CTX), self.tok,
+                           ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=self.MarkedVision())
+        self.cell = self.tok.encode("<|image|>", parse_special=True)[0]
+        self.begin = self.tok.encode("<|image>", parse_special=True)[0]
+        self.end = self.tok.encode("<image|>", parse_special=True)[0]
+
+    def test_marker_expands_into_begin_cells_end(self):
+        out = self.svc.expand_image_ids([7, self.cell, 9], [(Path("a.sve"), 3)])
+        self.assertEqual(out, [7, self.begin, self.cell, self.cell, self.cell, self.end, 9])
+
+    def test_two_images_keep_their_order(self):
+        out = self.svc.expand_image_ids([self.cell, 5, self.cell],
+                                        [(Path("a.sve"), 2), (Path("b.sve"), 3)])
+        self.assertEqual(out, [self.begin, self.cell, self.cell, self.end,
+                               5,
+                               self.begin, self.cell, self.cell, self.cell, self.end])
+
+    def test_a_count_mismatch_is_refused(self):
+        for ids, enc in (([self.cell], [(Path("a.sve"), 3), (Path("b.sve"), 3)]),      # fewer markers
+                         ([self.cell, self.cell], [(Path("a.sve"), 3)])):              # more markers
+            with self.subTest(n=len(ids)):
+                with self.assertRaisesRegex(ValueError, "do not match"):
+                    self.svc.expand_image_ids(ids, enc)
+
+    def test_begin_and_end_are_optional(self):
+        self.svc.vision = type("V", (), {"markers": {"cell": "<|image|>"}})()
+        out = self.svc.expand_image_ids([self.cell], [(Path("a.sve"), 3)])
+        self.assertEqual(out, [self.cell, self.cell, self.cell])
+
+    def test_a_marker_that_is_not_one_token_is_refused(self):
+        for key in ("cell", "begin", "end"):
+            markers = {"cell": "<|image|>", "begin": "<|image>", "end": "<image|>"}
+            markers[key] = "<|imag e|>" if key == "cell" else "not a special"   # not specials: several ids
+            with self.subTest(key=key):
+                self.svc.vision = type("V", (), {"markers": markers})()
+                with self.assertRaisesRegex(ValueError, "not a single token"):
+                    self.svc.expand_image_ids([7], [(Path("a.sve"), 3)])
+
+
+class VisionMarkersConfig(unittest.TestCase):
+    """The vision config's "markers", checked at start: "cell" is required, begin/end optional."""
+
+    def test_markers_of(self):
+        from serve.server import Vision
+        self.assertIsNone(Vision.markers_of({}))
+        self.assertEqual(Vision.markers_of({"markers": {"cell": "<|image|>"}}), {"cell": "<|image|>"})
+        self.assertEqual(Vision.markers_of({"markers": {"cell": "c", "begin": "b", "end": "e"}}),
+                         {"cell": "c", "begin": "b", "end": "e"})
+        for bad in ({"markers": []}, {"markers": {"begin": "b"}}, {"markers": {"cell": ""}},
+                    {"markers": {"cell": "  "}}, {"markers": {"cell": 5}}, {"markers": {"cell": "c", "end": 3}}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    Vision.markers_of(bad)
+
+
 class VisionTempFiles(unittest.TestCase):
     """#480 (a TEMP path with a space), #874 (the per-request embeddings file), #735 (Smart App Control)."""
 

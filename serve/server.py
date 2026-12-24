@@ -3311,8 +3311,37 @@ class Vision:
         self.elastic = cfg.get("elastic") is True
         self.elastic_mib = self.elastic_ask_mib(cfg, self.max_tokens)
         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
+        # how the template marks a picture (the vision section's "markers"): the model's canonical
+        # template writes one marker token per image and the server expands it into the encoder's
+        # run (Service.expand_image_ids).  Absent: the default shape (the template writes the
+        # markers around the <|image_pad|> cell).  Gemma 4: {"cell": "<|image|>",
+        # "begin": "<|image>", "end": "<image|>"}.
+        self.markers = self.markers_of(cfg)
         if not lazy and not self.elastic:
             self._start()
+
+    @staticmethod
+    def markers_of(cfg: dict) -> dict | None:
+        """The vision config's "markers", checked: "cell" (the token the template writes per image)
+        is required, "begin" and "end" (the tokens wrapping the encoder's cells) are optional, each
+        a non-empty string.  Absent: None - the default <|vision_start|> / <|image_pad|> /
+        <|vision_end|> shape.  A key that is there is the person's: it is validated, never guessed."""
+        m = cfg.get("markers")
+        if m is None:
+            return None
+        if not isinstance(m, dict):
+            raise ValueError('vision "markers" must be an object like {"cell": "<|image|>"}')
+        out: dict = {}
+        for k in ("cell", "begin", "end"):
+            v = m.get(k)
+            if v is None:
+                continue
+            if not isinstance(v, str) or not v.strip():
+                raise ValueError(f'vision "markers"."{k}" must be a non-empty token string')
+            out[k] = v
+        if "cell" not in out:
+            raise ValueError('vision "markers" needs a "cell": the token the template writes per image')
+        return out
 
     # What a picture may become when the config does not say (setup writes the same numbers, setup.VISION): an old, hand-edited or migrated
     # config without vision.max_tokens left the reader unclamped, and #3690 saw one picture become 93,700 image tokens (I7).  A key that is
@@ -6308,6 +6337,68 @@ class Service:
             self.prompts.forget(ids)
 
 
+    def expand_image_ids(self, ids, encoded):
+        """The template's per-image marker -> the encoder's run: the ids with each image's marker
+        replaced by the picture's cells, one per encoder row.  Two shapes, one per model family:
+
+        - the default (no "markers" in the vision config): the template writes the markers around
+          the cell (<|vision_start|><|image_pad|><|vision_end|>); only the cell run right after a
+          start marker expands, so the same text inside a message (an agent reading these docs,
+          #150) stays literal;
+        - "markers" (Gemma 4): the template writes a bare marker token; each expands into begin +
+          the cells + end - the layout the model's processor writes (boi_token_id / image_token_id
+          / eoi_token_id in gemma4's config).  A marker the template did not write for a picture is
+          indistinguishable from one it did: the counts have to match the pictures, and a mismatch
+          is refused."""
+        markers = getattr(self.vision, "markers", None)
+        if markers:
+            def one(kind, text):
+                got = self.tok.encode(text, parse_special=True)
+                if len(got) != 1:
+                    raise ValueError(f'vision "markers"."{kind}" ({text}) is not a single token '
+                                     "in this tokenizer")
+                return got[0]
+            cell = one("cell", markers["cell"])
+            begin = one("begin", markers["begin"]) if markers.get("begin") else None
+            end = one("end", markers["end"]) if markers.get("end") else None
+            out, k = [], 0
+            for t in ids:
+                if t != cell:
+                    out.append(t)
+                    continue
+                if k == len(encoded):
+                    raise ValueError("the prompt and its images do not match")
+                if begin is not None:
+                    out.append(begin)
+                out += [cell] * encoded[k][1]
+                if end is not None:
+                    out.append(end)
+                k += 1
+            if k != len(encoded):
+                raise ValueError("the prompt and its images do not match")
+            return out
+        pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
+        start = self.tok.encode(VISION_START, parse_special=True)[0]
+        # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
+        # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
+        # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
+        literal = self.tok.encode(IMAGE_PAD, parse_special=False)
+        out, k = [], 0
+        for j, t in enumerate(ids):
+            if t == pad and j > 0 and ids[j - 1] == start:
+                # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
+                if k == len(encoded):
+                    raise ValueError("the prompt and its images do not match")
+                out += [pad] * encoded[k][1]
+                k += 1
+            elif t == pad:
+                out += literal
+            else:
+                out.append(t)
+        if k != len(encoded):
+            raise ValueError("the prompt and its images do not match")
+        return out
+
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
@@ -6387,8 +6478,6 @@ class Service:
                     if src.startswith(("http://", "https://")) else src
             images = [fetch(src) for src in images]
         if images:
-            pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
-            start = self.tok.encode(VISION_START, parse_special=True)[0]
             # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
             # run on the GPU at the same time - an encode during a running request left that request stuck at
             # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
@@ -6401,25 +6490,7 @@ class Service:
                                else [self.vision.encode(src) for src in images])
                 finally:
                     self.last_image_at = time.time()
-            # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
-            # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
-            # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
-            literal = self.tok.encode(IMAGE_PAD, parse_special=False)
-            out, k = [], 0
-            for j, t in enumerate(ids):
-                if t == pad and j > 0 and ids[j - 1] == start:
-                    # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
-                    if k == len(encoded):
-                        raise ValueError("the prompt and its images do not match")
-                    out += [pad] * encoded[k][1]
-                    k += 1
-                elif t == pad:
-                    out += literal
-                else:
-                    out.append(t)
-            if k != len(encoded):
-                raise ValueError("the prompt and its images do not match")
-            ids = out
+            ids = self.expand_image_ids(ids, encoded)
         ctx = self.engine.max_context
         if ctx <= 0:
             if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
