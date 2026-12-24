@@ -1303,6 +1303,8 @@ struct Session {
     float* attn_part = nullptr;  // the split-KV workspace decode's attention shares (attn_fwd_tc's
                                  // split path): kSplitMaxNq rows x kSplitMaxChunks chunks x the
                                  // widest partial (512 + 4 floats) - 8.4 MiB, sized for the gate
+    cudaEvent_t ev_a0 = nullptr, ev_a1 = nullptr;   // STRATA_PHASE_STATS: the attn kernels' GPU time
+    cudaEvent_t ev_w0 = nullptr, ev_w1 = nullptr;   // the whole attn group's GPU time (projections in)
     ExpertTier tier;             // the VRAM expert tier (STEP-1a): slots + RAM complement + staging
     std::vector<int32_t> ids_h;  // the router's top-k ids, host side (the tier resolves them)
     // CPU experts (decode): moe_in's pinned host copy (the ids D2H window carries it) and
@@ -1430,6 +1432,10 @@ struct Session {
         if (tc_offs) (void) cudaFree(tc_offs);
 #endif
         if (moe_in_h) (void) cudaFreeHost(moe_in_h);
+        if (ev_a0) (void) cudaEventDestroy(ev_a0);
+        if (ev_a1) (void) cudaEventDestroy(ev_a1);
+        if (ev_w0) (void) cudaEventDestroy(ev_w0);
+        if (ev_w1) (void) cudaEventDestroy(ev_w1);
         kv.close();
     }
 
@@ -1457,6 +1463,12 @@ struct Session {
         // gated row x chunk pair x the widest partial (head_dim 512 + the 4-float header)
         CK(cudaMalloc((void**) &attn_part,
                       (size_t) gemma4k::kSplitMaxNq * gemma4k::kSplitMaxChunks * (512 + 4) * 4));
+        // STRATA_PHASE_STATS: the attn kernels' GPU-time pair (the diagnostic separates the GPU's
+        // attn work from the phase wall's CPU/sync share)
+        CK(cudaEventCreate(&ev_a0));
+        CK(cudaEventCreate(&ev_a1));
+        CK(cudaEventCreate(&ev_w0));
+        CK(cudaEventCreate(&ev_w1));
         CK(cudaMalloc(&ids, (size_t) g.n_expert_used * sizeof(int32_t)));
         CK(cudaMalloc(&wts, (size_t) g.n_expert_used * sizeof(float)));
         CK(cudaMalloc(&pos, sizeof(int32_t)));
@@ -1546,6 +1558,15 @@ struct Session {
 struct PhaseStats {
     bool on = false;
     double attn = 0, dense = 0, host = 0, expert = 0, tail = 0, head = 0, sample = 0;
+    // the attn kernels' GPU time (hipEvent pair, STRATA_PHASE_STATS only): attn minus this is the
+    // phase's CPU/sync share - the split tells a GPU slowdown from a stalled serving thread
+    double attn_gpu = 0;
+    // the whole attn group's GPU time (the projections + kv_write in, too): against the sync's
+    // wait it separates "the GPU's work grew" from "the sync's completion took longer to see"
+    double attn_gw = 0;
+    // the phase's two CPU shares, split: the launch group's own time and the closing sync's wait
+    // (total / worst single layer - a few big outliers read differently from a uniform slowdown)
+    double attn_launch = 0, attn_launch_max = 0, attn_sync = 0, attn_sync_max = 0;
     // the host phase's three parts (decode's MoE branch only, diagnostic): the ids D2H's wait,
     // the resolve loop, the pointer tables' H2D - their sum against host is the sync's own cost
     double d2h = 0, resolve = 0, ptr = 0;
@@ -1557,7 +1578,10 @@ struct PhaseStats {
 PhaseStats g_ph;
 
 inline void ph_mark(double& acc) {
-    CK(cudaDeviceSynchronize());
+    // The default stream carries every decode kernel (the side stream is the prefill's parity
+    // copies); the stream sync is the phase boundary's cheaper half - the device-wide sync's
+    // extra bookkeeping was measured to stall up to a few ms on loaded machines.
+    CK(cudaStreamSynchronize(nullptr));
     acc += std::chrono::duration<double, std::milli>(Clock::now() - g_ph.t).count();
     g_ph.t = Clock::now();
 }
@@ -1574,7 +1598,10 @@ void block_forward(const Model& m, Session& s, int64_t l, int pos) {
     // RoPE factors: FULL-ATTENTION layers ONLY, the global rope_freqs.weight (gemma4.cpp:201-205;
     // host_reference.hpp:288-294)
     const float* factors = (!L.is_swa && m.rope_freqs) ? m.rope_freqs : nullptr;
-    if (g_ph.on) g_ph.t = Clock::now();
+    if (g_ph.on) {
+        g_ph.t = Clock::now();
+        CK(cudaEventRecord(s.ev_w0, nullptr));   // the whole attn group's GPU time starts here
+    }
 
     // ---- attention: norm -> Q -> per-head norm + RoPE ----
     gemma4k::rms_norm_f32(s.x, s.hn, L.attn_norm, 1, ne, eps, nullptr);
@@ -1605,6 +1632,9 @@ void block_forward(const Model& m, Session& s, int64_t l, int pos) {
     gemma4k::kv_write(s.k, s.v, s.kv.write_view(l), s.pos, nkv * hd, nkv * hd, 1, nullptr);
     int kv_start = 0, n_kv = 0, ring = 0;
     s.kv.attn_args(l, pos, &kv_start, &n_kv, &ring);
+    // STRATA_PHASE_STATS: bracket the attention kernels' GPU time (the projections' and wo's
+    // launches stay outside - the pair answers "did the GPU's attn work change?")
+    if (g_ph.on) CK(cudaEventRecord(s.ev_a0, nullptr));
 #if defined(STRATA_GEMMA4_TENSOR_CORE)
     // Decode's attention, routed exactly like the batched prefill's (block_forward): with
     // STRATA_GEMMA4_TC=1 the warp-per-row kernel replaces the pair path - no two-syncthreads-double-tree
@@ -1624,11 +1654,28 @@ void block_forward(const Model& m, Session& s, int64_t l, int pos) {
 #endif
         gemma4k::attn_fwd_f32(s.q, s.kv.view(l, pos), s.attn_buf, s.pos, nh, n_kv, nh, nkv, hd,
                               L.is_swa ? (int) g.sliding_window : 0, kv_start, ring, nullptr);
+    if (g_ph.on) CK(cudaEventRecord(s.ev_a1, nullptr));
 
     // ---- wo -> post_attention_norm + residual ----
     matvec_dequant(s.attn_buf, L.attn_o, L.attn_o_type, s.wo, ne, nh * hd, nullptr);
     rms_add(s.x, s.wo, L.post_attention_norm, ne, eps, 1, nullptr);   // s.x = attn_out from here on
-    if (g_ph.on) ph_mark(g_ph.attn);
+    if (g_ph.on) {
+        CK(cudaEventRecord(s.ev_w1, nullptr));
+        double lms = ms_since(g_ph.t);
+        g_ph.attn_launch += lms;
+        if (lms > g_ph.attn_launch_max) g_ph.attn_launch_max = lms;
+        auto tw = Clock::now();
+        ph_mark(g_ph.attn);   // the sync completes both event pairs
+        double sm = ms_since(tw);
+        g_ph.attn_sync += sm;
+        if (sm > g_ph.attn_sync_max) g_ph.attn_sync_max = sm;
+        float ams = 0;
+        CK(cudaEventElapsedTime(&ams, s.ev_a0, s.ev_a1));
+        g_ph.attn_gpu += ams;
+        float wms = 0;
+        CK(cudaEventElapsedTime(&wms, s.ev_w0, s.ev_w1));
+        g_ph.attn_gw += wms;
+    }
 
     // ---- the shared (dense) FFN ----
     gemma4k::rms_norm_f32(s.x, s.h1, L.ffn_norm, 1, ne, eps, nullptr);
@@ -2221,7 +2268,8 @@ GenResult generate(const Model& m, Session& s, const std::vector<int32_t>& ids, 
                      g_ph.attn, g_ph.dense, g_ph.host, g_ph.expert, g_ph.tail,
                      (long long) p_done, (long long) g_ph.n_moe);
         g_ph.attn = g_ph.dense = g_ph.host = g_ph.expert = g_ph.tail = g_ph.head = g_ph.sample = 0;
-        g_ph.d2h = g_ph.resolve = g_ph.ptr = g_ph.cpu = 0;
+        g_ph.d2h = g_ph.resolve = g_ph.ptr = g_ph.cpu = g_ph.attn_gpu = g_ph.attn_gw = 0;
+        g_ph.attn_launch = g_ph.attn_launch_max = g_ph.attn_sync = g_ph.attn_sync_max = 0;
         g_ph.n_moe = g_ph.n_pos = 0;
         std::fflush(stderr);
     }
@@ -2287,10 +2335,13 @@ GenResult generate(const Model& m, Session& s, const std::vector<int32_t>& ids, 
     if (pen_dev) CK(cudaFree(pen_dev));
     if (g_ph.on) {
         std::fprintf(stderr,
-                     "strata-gemma4: phase stats ms DECODE: attn=%.1f dense=%.1f host=%.1f "
+                     "strata-gemma4: phase stats ms DECODE: attn=%.1f (gpu=%.1f gpuw=%.1f "
+                     "launch=%.1f/%.1f sync=%.1f/%.1f) dense=%.1f host=%.1f "
                      "(d2h=%.1f resolve=%.1f ptr=%.1f cpu=%.1f) expert=%.1f "
                      "tail=%.1f head=%.1f sample=%.1f | tokens=%zu layer-calls=%lld moe-calls=%lld\n",
-                     g_ph.attn, g_ph.dense, g_ph.host, g_ph.d2h, g_ph.resolve, g_ph.ptr, g_ph.cpu,
+                     g_ph.attn, g_ph.attn_gpu, g_ph.attn_gw, g_ph.attn_launch, g_ph.attn_launch_max,
+                     g_ph.attn_sync, g_ph.attn_sync_max,
+                     g_ph.dense, g_ph.host, g_ph.d2h, g_ph.resolve, g_ph.ptr, g_ph.cpu,
                      g_ph.expert, g_ph.tail, g_ph.head, g_ph.sample,
                      r.gen.size(), g_ph.n_pos, g_ph.n_moe);
         std::fflush(stderr);
