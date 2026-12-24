@@ -50,6 +50,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
@@ -128,6 +129,25 @@ std::vector<float> ddown(const float* d, size_t n) {
     std::vector<float> h(n);
     ck(cudaMemcpy(h.data(), d, n * sizeof(float), cudaMemcpyDeviceToHost), "cudaMemcpy D2H");
     return h;
+}
+
+/// g4_f2b's rounding on the host: the cache stores bf16 rows, so every reference below computes
+/// on the SAME rounded values - the comparison stays the kernel's math, not the storage's.
+uint16_t f2b_host(float x) {
+    uint32_t u;
+    std::memcpy(&u, &x, 4);
+    return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+/// Round a host K/V array to bf16 in place (the cache's storage rounding).
+void round_b16(std::vector<float>& h) {
+    for (float& x : h) {
+        uint32_t u;
+        std::memcpy(&u, &x, 4);
+        u = (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+        u <<= 16;
+        std::memcpy(&x, &u, 4);
+    }
 }
 
 // --------------------------------------------------------------------------------------------
@@ -234,18 +254,35 @@ void fill_cache(gk::Gemma4KvCache& kv, int64_t l, int64_t q_lo, int64_t q_hi, co
     const int64_t n_pos = q_hi - q_lo + 1;
     float* dk = nullptr;
     float* dv = nullptr;
+    int32_t* dpos = nullptr;
     ck(cudaMalloc(&dk, (size_t) n_pos * row * sizeof(float)), "cudaMalloc K scratch");
     ck(cudaMalloc(&dv, (size_t) n_pos * row * sizeof(float)), "cudaMalloc V scratch");
+    ck(cudaMalloc(&dpos, (size_t) n_pos * sizeof(int32_t)), "cudaMalloc pos");
     ck(cudaMemcpy(dk, k_all + (size_t) q_lo * row, (size_t) n_pos * row * sizeof(float),
                   cudaMemcpyHostToDevice), "H2D K");
     ck(cudaMemcpy(dv, v_all + (size_t) q_lo * row, (size_t) n_pos * row * sizeof(float),
                   cudaMemcpyHostToDevice), "H2D V");
-    for (int64_t q = q_lo; q <= q_hi; ++q)
-        ck(kv.write(l, q, dk + (size_t) (q - q_lo) * row, dv + (size_t) (q - q_lo) * row, nkv, hd),
-           "kv.write");
-    ck(cudaDeviceSynchronize(), "cache writes settled");
+    std::vector<int32_t> pos((size_t) n_pos);
+    for (int64_t i = 0; i < n_pos; ++i) pos[(size_t) i] = (int32_t) (q_lo + i);
+    ck(cudaMemcpy(dpos, pos.data(), (size_t) n_pos * sizeof(int32_t), cudaMemcpyHostToDevice),
+       "H2D pos");
+    // the engine's write: the cache's own view (the device ring + the host cold copy when the
+    // layer streams), the f32 rows landing as the cache's storage format.  ONE launch per chunk
+    // of at most `ring` positions: two positions of one launch sharing a ring slot would race
+    // (the blocks run concurrently, no order between them - the engine's chunks never do, a
+    // chunk is at most the ring), so the fill chunks at the ring size and syncs between chunks -
+    // the last chunk's write to a shared slot is the one that settles, as the engine's order does.
+    const int64_t ring = kv.dev_ring[(size_t) l];
+    const int64_t chunk = ring > 0 ? ring : n_pos;
+    for (int64_t c0 = 0; c0 < n_pos; c0 += chunk) {
+        const int64_t n_c = std::min<int64_t>(chunk, n_pos - c0);
+        gk::kv_write(dk + (size_t) c0 * row, dv + (size_t) c0 * row, kv.write_view(l),
+                     dpos + c0, (int) row, (int) row, (int) n_c, nullptr);
+        ck(cudaDeviceSynchronize(), "cache writes settled");
+    }
     ck(cudaFree(dk), "free K scratch");
     ck(cudaFree(dv), "free V scratch");
+    ck(cudaFree(dpos), "free pos scratch");
 }
 
 /// The host K/V for a cache index range [q_lo, q_hi] gathered LINEARLY (the reference's layout):
@@ -277,8 +314,8 @@ void test_slot_mapping() {
     }
     check(wrap, "slot(0, p) == p % 8 (p = 0..25: 0,1,7,0,1,7,0,3,1)");
     check(linear, "slot(1, p) == p (linear)");
-    // bytes: layer 0 = 8 rows * 16 floats * 4 B * 2 (K+V) = 1024; layer 1 = 20 * 16 * 4 * 2 = 2560
-    check(kv.bytes() == 1024 + 2560, "bytes() == 3584 (exact)");
+    // bytes: bf16 rows - layer 0 = 8 rows * 16 * 2 B * 2 (K+V) = 512; layer 1 = 20 * 16 * 2 * 2 = 1280
+    check(kv.bytes() == 512 + 1280, "bytes() == 1792 (bf16 rows, exact)");
     // attn_args edges: the derivation in kv_cache.hpp - (kv_start, n_kv, ring)
     struct Edge { int64_t p; int kv_start, n_kv, ring; };
     const Edge edges[] = {
@@ -318,6 +355,8 @@ void test_ring_eviction() {
     std::vector<float> k_all((size_t) n_pos * row), v_all(k_all.size());
     for (auto& x : k_all) x = nd(rng) * kQkScale;
     for (auto& x : v_all) x = nd(rng);
+    round_b16(k_all);   // the cache stores bf16: the reference sees the rounded rows
+    round_b16(v_all);
     // the marker at the EVICTED position 5: K 1e3 (a huge score), V +-1e6 alternating (a leak is
     // sign-visible) - attention_test's eviction guard's magnitudes.
     for (int g = 0; g < n_head_kv; ++g)
@@ -351,7 +390,7 @@ void test_ring_eviction() {
     float* dq = dup(q);
     int32_t* dpos = dup(pos);
     float* dout = dzero(q.size());
-    gk::attn_fwd_f32(dq, kv.k[0], kv.v[0], dout, dpos, n_head, n_kv, n_head, n_head_kv, head_dim,
+    gk::attn_fwd_f32(dq, (const uint16_t*) kv.k[0], (const uint16_t*) kv.v[0], dout, dpos, n_head, n_kv, n_head, n_head_kv, head_dim,
                      window, kv_start, ring, nullptr);
     lck("ring eviction");
     const std::vector<float> got = ddown(dout, q.size());
@@ -369,12 +408,16 @@ void test_ring_eviction() {
     // MUST dominate (a leaked marker is not a hypothetical): max |out| ~ 1e6.  (dq/dpos stay
     // alive here: the control reuses them.)
     {
-        float* dk = nullptr;
-        float* dv = nullptr;
-        ck(cudaMalloc(&dk, (size_t) n_pos * row * sizeof(float)), "cudaMalloc control K");
-        ck(cudaMalloc(&dv, (size_t) n_pos * row * sizeof(float)), "cudaMalloc control V");
-        ck(cudaMemcpy(dk, k_all.data(), (size_t) n_pos * row * sizeof(float), cudaMemcpyHostToDevice), "H2D");
-        ck(cudaMemcpy(dv, v_all.data(), (size_t) n_pos * row * sizeof(float), cudaMemcpyHostToDevice), "H2D");
+        // the control's cache is bf16 too (k_all / v_all already hold the rounded values)
+        std::vector<uint16_t> kcb(k_all.size()), vcb(v_all.size());
+        for (size_t i = 0; i < k_all.size(); ++i) kcb[i] = f2b_host(k_all[i]);
+        for (size_t i = 0; i < v_all.size(); ++i) vcb[i] = f2b_host(v_all[i]);
+        uint16_t* dk = nullptr;
+        uint16_t* dv = nullptr;
+        ck(cudaMalloc(&dk, kcb.size() * 2), "cudaMalloc control K");
+        ck(cudaMalloc(&dv, vcb.size() * 2), "cudaMalloc control V");
+        ck(cudaMemcpy(dk, kcb.data(), kcb.size() * 2, cudaMemcpyHostToDevice), "H2D");
+        ck(cudaMemcpy(dv, vcb.data(), vcb.size() * 2, cudaMemcpyHostToDevice), "H2D");
         float* dout2 = dzero(q.size());
         gk::attn_fwd_f32(dq, dk, dv, dout2, dpos, n_head, (int) n_pos, n_head, n_head_kv, head_dim,
                          0, 0, 0, nullptr);   // window 0: full history, linear, ring 0
@@ -425,7 +468,7 @@ void test_ring_exact() {
         float* dout = dzero(q.size());
         int kv_start = -1, n_kv = -1, ring = -1;
         kv.attn_args(0, p, &kv_start, &n_kv, &ring);
-        gk::attn_fwd_f32(dq, kv.k[0], kv.v[0], dout, dpos, n_head, n_kv, n_head, n_head_kv, head_dim,
+        gk::attn_fwd_f32(dq, (const uint16_t*) kv.k[0], (const uint16_t*) kv.v[0], dout, dpos, n_head, n_kv, n_head, n_head_kv, head_dim,
                          window, kv_start, ring, nullptr);
         lck("ring exact");
         const std::vector<float> got = ddown(dout, q.size());
@@ -463,6 +506,8 @@ void test_full_history() {
     std::vector<float> k_all((size_t) n_pos * row), v_all(k_all.size());
     for (auto& x : k_all) x = nd(rng) * kQkScale;
     for (auto& x : v_all) x = nd(rng);
+    round_b16(k_all);   // the cache stores bf16: the reference sees the rounded rows
+    round_b16(v_all);
 
     const strata::gemma4::Gemma4Geometry g = small_geom(8, 20);
     gk::Gemma4KvCache kv;
@@ -485,7 +530,7 @@ void test_full_history() {
     float* dq = dup(q);
     int32_t* dpos = dup(pos);
     float* dout = dzero(q.size());
-    gk::attn_fwd_f32(dq, kv.k[1], kv.v[1], dout, dpos, n_head, n_kv, n_head, n_head_kv, head_dim,
+    gk::attn_fwd_f32(dq, (const uint16_t*) kv.k[1], (const uint16_t*) kv.v[1], dout, dpos, n_head, n_kv, n_head, n_head_kv, head_dim,
                      0, kv_start, ring, nullptr);
     lck("full history");
     const std::vector<float> got = ddown(dout, q.size());
@@ -501,12 +546,15 @@ void test_full_history() {
         std::vector<float> vm((size_t) n_pos * row);
         for (int64_t q = 0; q < n_pos; ++q)
             for (size_t i = 0; i < row; ++i) vm[(size_t) q * row + i] = (float) q;
-        float* dk = nullptr;
-        float* dv = nullptr;
-        ck(cudaMalloc(&dk, (size_t) n_pos * row * sizeof(float)), "cudaMalloc exact K");
-        ck(cudaMalloc(&dv, (size_t) n_pos * row * sizeof(float)), "cudaMalloc exact V");
-        ck(cudaMemset(dk, 0, (size_t) n_pos * row * sizeof(float)), "memset K");
-        ck(cudaMemcpy(dv, vm.data(), (size_t) n_pos * row * sizeof(float), cudaMemcpyHostToDevice), "H2D V");
+        // bf16 rows: K stays zero; V's integer markers are exact in bf16
+        std::vector<uint16_t> vmb(vm.size());
+        for (size_t i = 0; i < vm.size(); ++i) vmb[i] = f2b_host(vm[i]);
+        uint16_t* dk = nullptr;
+        uint16_t* dv = nullptr;
+        ck(cudaMalloc(&dk, (size_t) n_pos * row * 2), "cudaMalloc exact K");
+        ck(cudaMalloc(&dv, vmb.size() * 2), "cudaMalloc exact V");
+        ck(cudaMemset(dk, 0, (size_t) n_pos * row * 2), "memset K");
+        ck(cudaMemcpy(dv, vmb.data(), vmb.size() * 2, cudaMemcpyHostToDevice), "H2D V");
         float* dq0 = dup(q0);
         float* dout0 = dzero(q0.size());
         gk::attn_fwd_f32(dq0, dk, dv, dout0, dpos, n_head, 20, n_head, n_head_kv, head_dim, 0, 0, 0,
@@ -542,6 +590,8 @@ void test_sweep_positions() {
     std::vector<float> k_all((size_t) n_pos * row), v_all(k_all.size());
     for (auto& x : k_all) x = nd(rng) * kQkScale;
     for (auto& x : v_all) x = nd(rng);
+    round_b16(k_all);   // the cache stores bf16: the reference sees the rounded rows
+    round_b16(v_all);
 
     const strata::gemma4::Gemma4Geometry g = small_geom(window, 20);
     gk::Gemma4KvCache kv;
@@ -569,7 +619,7 @@ void test_sweep_positions() {
         float* dq = dup(q);
         int32_t* dpos = dup(pos);
         float* dout = dzero(q.size());
-        gk::attn_fwd_f32(dq, kv.k[0], kv.v[0], dout, dpos, n_head, n_kv, n_head, n_head_kv, head_dim,
+        gk::attn_fwd_f32(dq, (const uint16_t*) kv.k[0], (const uint16_t*) kv.v[0], dout, dpos, n_head, n_kv, n_head, n_head_kv, head_dim,
                          window, kv_start, ring, nullptr);
         lck("sweep");
         const std::vector<float> got = ddown(dout, q.size());
@@ -605,6 +655,10 @@ void test_real_shapes() {
     for (auto& x : v_swa) x = nd(rng);
     for (auto& x : k_full) x = nd(rng) * kQkScale;
     for (auto& x : v_full) x = nd(rng);
+    round_b16(k_swa);   // the cache stores bf16: every reference below sees the rounded rows
+    round_b16(v_swa);
+    round_b16(k_full);
+    round_b16(v_full);
 
     const strata::gemma4::Gemma4Geometry g = real_geom(ctx);
     gk::Gemma4KvCache kv;
@@ -625,7 +679,7 @@ void test_real_shapes() {
         int kv_start = -1, n_kv = -1, ring = -1;
         kv.attn_args(0, 23, &kv_start, &n_kv, &ring);
         check(kv_start == 0 && n_kv == 24 && ring == 1024, "SWA prefill args at pos 23: (0, 24, 1024)");
-        gk::attn_fwd_f32(dq, kv.k[0], kv.v[0], dout, dpos, n_q, n_kv, n_head, 8, 256, 1024, kv_start,
+        gk::attn_fwd_f32(dq, (const uint16_t*) kv.k[0], (const uint16_t*) kv.v[0], dout, dpos, n_q, n_kv, n_head, 8, 256, 1024, kv_start,
                          ring, nullptr);
         lck("real prefill SWA");
         std::vector<float> want((size_t) n_q * 256);
@@ -647,8 +701,8 @@ void test_real_shapes() {
         float* doutf = dzero(qf.size());
         kv.attn_args(1, 23, &kv_start, &n_kv, &ring);
         check(kv_start == 0 && n_kv == 24 && ring == 0, "full prefill args at pos 23: (0, 24, 0)");
-        gk::attn_fwd_f32(dqf, kv.k[1], kv.v[1], doutf, dposf, n_q, n_kv, n_head, 2, 512, 0, kv_start,
-                         ring, nullptr);
+        gk::attn_fwd_f32(dqf, (const uint16_t*) kv.k[1], (const uint16_t*) kv.v[1], doutf, dposf,
+                         n_q, n_kv, n_head, 2, 512, 0, kv_start, ring, nullptr);
         lck("real prefill full");
         std::vector<float> wantf((size_t) n_q * 512);
         ref_attention(qf.data(), k_full.data(), v_full.data(), wantf.data(), pos.data(), n_q, n_head,
@@ -678,16 +732,18 @@ void test_real_shapes() {
     fill_cache(kv, 0, 0, n_pos - 1, k_swa.data(), v_swa.data(), 8, 256);
     fill_cache(kv, 1, 0, n_pos - 1, k_full.data(), v_full.data(), 2, 512);
     {   // read-back: the ring's row 5 holds position 1029 (1029 % 1024 = 5), row 3 -> 1027
-        const size_t rb = row_swa * sizeof(float);
-        std::vector<float> row5(rb), row3(rb);
-        ck(cudaMemcpy(row5.data(), kv.k[0] + 5 * row_swa, rb, cudaMemcpyDeviceToHost), "read-back row 5");
-        ck(cudaMemcpy(row3.data(), kv.k[0] + 3 * row_swa, rb, cudaMemcpyDeviceToHost), "read-back row 3");
+        const size_t rb = row_swa * sizeof(uint16_t);
+        std::vector<uint16_t> row5(row_swa), row3(row_swa);
+        ck(cudaMemcpy(row5.data(), (const uint8_t*) kv.k[0] + 5 * rb, rb, cudaMemcpyDeviceToHost),
+           "read-back row 5");
+        ck(cudaMemcpy(row3.data(), (const uint8_t*) kv.k[0] + 3 * rb, rb, cudaMemcpyDeviceToHost),
+           "read-back row 3");
         bool ok5 = true, ok3 = true;
-        for (size_t i = 0; i < rb / 4; ++i) {
-            ok5 &= row5[i] == k_swa[(size_t) 1029 * row_swa + i];
-            ok3 &= row3[i] == k_swa[(size_t) 1027 * row_swa + i];
+        for (size_t i = 0; i < row5.size(); ++i) {
+            ok5 &= row5[i] == f2b_host(k_swa[(size_t) 1029 * row_swa + i]);
+            ok3 &= row3[i] == f2b_host(k_swa[(size_t) 1027 * row_swa + i]);
         }
-        check(ok5 && ok3, "write() slot mapping: row 5 = position 1029, row 3 = position 1027 (bitwise)");
+        check(ok5 && ok3, "write slot mapping: row 5 = position 1029, row 3 = position 1027 (bf16 bitwise)");
     }
     {   // SWA decode at 1099: the attended set is [76, 1099] (kv_start 76, n_kv 1024, ring 1024)
         const std::vector<int32_t> pos = {1099};
@@ -705,7 +761,7 @@ void test_real_shapes() {
         int kv_start = -1, n_kv = -1, ring = -1;
         kv.attn_args(0, 1099, &kv_start, &n_kv, &ring);
         check(kv_start == 76 && n_kv == 1024 && ring == 1024, "SWA decode args at pos 1099: (76, 1024, 1024)");
-        gk::attn_fwd_f32(dq, kv.k[0], kv.v[0], dout, dpos, n_head, n_kv, n_head, 8, 256, 1024,
+        gk::attn_fwd_f32(dq, (const uint16_t*) kv.k[0], (const uint16_t*) kv.v[0], dout, dpos, n_head, n_kv, n_head, 8, 256, 1024,
                          kv_start, ring, nullptr);
         lck("real decode SWA");
         const std::vector<float> got = ddown(dout, q.size());
@@ -734,7 +790,7 @@ void test_real_shapes() {
         int kv_start = -1, n_kv = -1, ring = -1;
         kv.attn_args(1, 1099, &kv_start, &n_kv, &ring);
         check(kv_start == 0 && n_kv == 1100 && ring == 0, "full decode args at pos 1099: (0, 1100, 0)");
-        gk::attn_fwd_f32(dq, kv.k[1], kv.v[1], dout, dpos, n_head, n_kv, n_head, 2, 512, 0, kv_start,
+        gk::attn_fwd_f32(dq, (const uint16_t*) kv.k[1], (const uint16_t*) kv.v[1], dout, dpos, n_head, n_kv, n_head, 2, 512, 0, kv_start,
                          ring, nullptr);
         lck("real decode full");
         const std::vector<float> got = ddown(dout, q.size());
@@ -747,6 +803,618 @@ void test_real_shapes() {
         ck(cudaFree(dout), "free");
     }
     kv.close();
+}
+
+bool bitwise_eq(const float* a, const float* b, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        if (std::memcmp(&a[i], &b[i], 4) != 0) return false;
+    return true;
+}
+
+// --------------------------------------------------------------------------------------------
+// the int8 format (--kv int8): the write quantises (scale = amax / 127 per 64-value block), the
+// attention dequantises on its read
+// --------------------------------------------------------------------------------------------
+
+/// The host model of the write kernel's quantisation: per 64-value block, scale = amax / 127
+/// (0 -> 1), code = clamp(lrintf(x / scale), -127, 127).  The dequantised row (code * scale) is
+/// what the attention reads, so the reference computes on it.
+void q8_model(const std::vector<float>& src, std::vector<int8_t>& codes, std::vector<float>& scales,
+              size_t row) {
+    codes.resize(src.size());
+    scales.resize(src.size() / 64);
+    for (size_t b = 0; b < src.size() / 64; ++b) {
+        float amax = 0.0f;
+        for (int i = 0; i < 64; ++i) amax = std::max(amax, std::fabs(src[b * 64 + (size_t) i]));
+        const float scale = amax > 0.0f ? amax / 127.0f : 1.0f;
+        scales[b] = scale;
+        for (int i = 0; i < 64; ++i) {
+            int c = (int) std::lrintf(src[b * 64 + (size_t) i] / scale);
+            c = std::max(-127, std::min(127, c));
+            codes[b * 64 + (size_t) i] = (int8_t) c;
+        }
+    }
+}
+
+void test_int8_format() {
+    std::printf("int8 format (codes + fp32 scales / 64: write quantises, attention dequantises)\n");
+    // a geometry whose rows are multiples of 64 (the format's block): SWA ring 64 + full, 128-wide rows
+    strata::gemma4::Gemma4Geometry g;
+    g.n_layers = 2;
+    g.n_head = 4;
+    g.n_head_kv = {2, 2};
+    g.head_dim = {64, 64};
+    g.n_rot = {64, 64};
+    g.is_swa = {true, false};
+    g.rope_base = {1e4, 1e6};
+    g.sliding_window = 64;
+    g.rms_eps = 1e-5;
+    g.n_expert = 128;
+    g.n_expert_used = 8;
+    g.final_logit_softcap = 0;
+    g.n_vocab = 256;
+    g.n_ctx = 256;
+    const int64_t n_pos = 200, window = 64;
+    const size_t row = 2 * 64;
+
+    std::mt19937 rng(kSeed + 120);
+    std::normal_distribution<float> nd;
+    std::vector<float> k_all((size_t) n_pos * row), v_all(k_all.size());
+    for (auto& x : k_all) x = nd(rng) * kQkScale;
+    for (auto& x : v_all) x = nd(rng);
+
+    gk::Gemma4KvCache kv;
+    check(kv.open(g, 256, 0, gk::KvFormat::Int8), "open (int8)");
+    check(kv.fmt == gk::KvFormat::Int8, "fmt == Int8");
+    // bytes: SWA 64 rows + full 256 rows, codes (1 B) + scales (4 B / 64 values), K + V
+    const int64_t exp_bytes = (64 + 256) * (int64_t) row * 2 +
+                              (64 + 256) * (int64_t) (row / 64) * (int64_t) sizeof(float) * 2;
+    check(kv.bytes() == exp_bytes, "bytes() == codes + scales (exact)");
+    fill_cache(kv, 0, 0, n_pos - 1, k_all.data(), v_all.data(), 2, 64);
+
+    // the host model: the ring's last 64 rows hold positions 136..199 (the write's slot mapping)
+    std::vector<float> ek, ev;
+    gather(k_all, ek, 136, 199, row);
+    gather(v_all, ev, 136, 199, row);
+    std::vector<int8_t> kc, vc;
+    std::vector<float> ksc, vsc;
+    q8_model(ek, kc, ksc, row);
+    q8_model(ev, vc, vsc, row);
+    std::vector<float> kdq(ek.size()), vdq(ev.size());
+    for (size_t i = 0; i < ek.size(); ++i) kdq[i] = (float) kc[i] * ksc[i / 64];
+    for (size_t i = 0; i < ev.size(); ++i) vdq[i] = (float) vc[i] * vsc[i / 64];
+
+    // the codes + scales read back must equal the model's, bitwise
+    std::vector<int8_t> got_kc((size_t) 64 * row), got_vc(got_kc.size());
+    std::vector<float> got_ks((size_t) 64 * (row / 64)), got_vs(got_ks.size());
+    ck(cudaMemcpy(got_kc.data(), kv.k[0], got_kc.size(), cudaMemcpyDeviceToHost), "download codes K");
+    ck(cudaMemcpy(got_vc.data(), kv.v[0], got_vc.size(), cudaMemcpyDeviceToHost), "download codes V");
+    ck(cudaMemcpy(got_ks.data(), kv.ks[0], got_ks.size() * 4, cudaMemcpyDeviceToHost), "download scales K");
+    ck(cudaMemcpy(got_vs.data(), kv.vs[0], got_vs.size() * 4, cudaMemcpyDeviceToHost), "download scales V");
+    bool codes_ok = true;
+    for (int64_t q = 136; q < 200 && codes_ok; ++q) {   // the ring's rows, in ring order
+        const size_t slot = (size_t) (q % 64);
+        for (size_t i = 0; i < row && codes_ok; ++i) {
+            codes_ok &= (uint8_t) got_kc[slot * row + i] == (uint8_t) kc[(size_t) (q - 136) * row + i];
+            codes_ok &= (uint8_t) got_vc[slot * row + i] == (uint8_t) vc[(size_t) (q - 136) * row + i];
+        }
+        for (size_t b = 0; b < row / 64 && codes_ok; ++b) {
+            codes_ok &= got_ks[slot * (row / 64) + b] == ksc[(size_t) (q - 136) * (row / 64) + b];
+            codes_ok &= got_vs[slot * (row / 64) + b] == vsc[(size_t) (q - 136) * (row / 64) + b];
+        }
+    }
+    check(codes_ok, "codes + scales == the host model (bitwise, ring order)");
+
+    // attention at 199 over the dequantised rows == the reference on them (the kernel's math)
+    std::vector<float> q((size_t) 4 * 64);
+    for (auto& x : q) x = nd(rng) * kQkScale;
+    const std::vector<int32_t> pos = {199};
+    std::vector<float> want((size_t) 4 * 64);
+    ref_attention(q.data(), kdq.data(), vdq.data(), want.data(), pos.data(), 4, 4, 2, 64, window,
+                  136, 64);
+    float* dq = dup(q);
+    int32_t* dpos = dup(pos);
+    float* dout = dzero(q.size());
+    int kv_start = -1, n_kv = -1, ring = -1, hot = 0;
+    kv.attn_args(0, 199, &kv_start, &n_kv, &ring, &hot);
+    check(kv_start == 136 && n_kv == 64 && ring == 64 && hot == -1,
+          "attn_args(0, 199) = (136, 64, 64), hot_start -1 (int8 does not stream)");
+    gk::attn_fwd_f32(dq, kv.view(0, 199), dout, dpos, 4, n_kv, 4, 2, 64, window, kv_start, ring,
+                     nullptr);
+    lck("int8 attention");
+    const std::vector<float> got = ddown(dout, q.size());
+    check(all_close(got.data(), want.data(), q.size()),
+          "int8 attention == reference on the dequantised rows (1e-5 / 1e-6)");
+    std::printf("    measured max rel %.3e, max abs %.3e\n",
+                max_rel(got.data(), want.data(), q.size()), max_abs(got.data(), want.data(), q.size()));
+    ck(cudaFree(dq), "free");
+    ck(cudaFree(dpos), "free");
+    ck(cudaFree(dout), "free");
+    kv.close();
+}
+
+// --------------------------------------------------------------------------------------------
+// the hybrid format (--kv k8v4): K stays unrotated int8 (the int8 format's quantiser), V is
+// rotated by the orthonormal FWHT of head_dim and stored as q4_0 (the main engine's k8v4:
+// kv_q4.hpp's rotation + q4_group's rule).  The attention dequantises V on its read and
+// un-rotates its output row; the host models below mirror the kernel's rules op for op.
+// --------------------------------------------------------------------------------------------
+
+/// The host mirror of g4_fwht_shared: the orthonormal FWHT of one row of hd floats (the
+/// len-ascending butterfly, scale 1/sqrt(hd)); its own inverse - the same call un-rotates.
+void h_fwht(std::vector<float>& row, int hd) {
+    for (int len = 1; len < hd; len <<= 1)
+        for (int i = 0; i + len < hd; i += (len << 1))
+            for (int j = i; j < i + len; ++j) {
+                const float a = row[(size_t) j], c = row[(size_t) (j + len)];
+                row[(size_t) j] = a + c;
+                row[(size_t) (j + len)] = a - c;
+            }
+    const float s = 1.0f / std::sqrt((float) hd);
+    for (float& x : row) x *= s;
+}
+
+/// One 32-value q4_0 block (g4_q4_group's rule): amax with the tie resolving to the LARGER
+/// value, d = mval / -8 (the code's scale comes from the ROUNDED fp16 d), code =
+/// clamp(trunc(x / d + 8.5), 0, 15); the byte packs element j in the low nibble and j + 16 in
+/// the high one.  Returns d's fp16 bits, fills qs[16].
+uint16_t h_q4_block(const float* x, uint8_t* qs) {
+    float amax = std::fabs(x[0]), mval = x[0];
+    for (int i = 1; i < 32; ++i) {
+        const float a = std::fabs(x[i]);
+        if (a > amax || (a == amax && x[i] > mval)) { amax = a; mval = x[i]; }
+    }
+    const float d = mval / -8.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    uint8_t code[32];
+    for (int i = 0; i < 32; ++i) {
+        int q = (int) (x[i] * id + 8.5f);   // truncation toward zero = __float2int_rz
+        q = q < 0 ? 0 : (q > 15 ? 15 : q);
+        code[(size_t) i] = (uint8_t) q;
+    }
+    for (int j = 0; j < 16; ++j) qs[j] = (uint8_t) (code[(size_t) j] | (code[(size_t) (j + 16)] << 4));
+    return strata::kernels::f16_from_f32(d);
+}
+
+/// The host model of the hybrid write's V side for ONE slot: per kv head, rotate the row, then
+/// one q4_0 block per 32 values - the pool bytes (nkv * hd/32 * 18) the cache holds.
+void hybrid_v_model(const float* vsrc, int nkv, int hd, std::vector<uint8_t>& pool) {
+    pool.resize((size_t) nkv * (size_t) (hd / 32) * 18);
+    std::vector<float> row((size_t) hd);
+    for (int h = 0; h < nkv; ++h) {
+        for (int i = 0; i < hd; ++i) row[(size_t) i] = vsrc[(size_t) h * hd + i];
+        h_fwht(row, hd);
+        uint8_t* head = pool.data() + (size_t) h * (size_t) (hd / 32) * 18;
+        for (int b = 0; b < hd / 32; ++b) {
+            gk::kv_q4_block blk{};
+            blk.d = h_q4_block(row.data() + (size_t) b * 32, blk.qs);
+            std::memcpy(head + (size_t) b * 18, &blk, 18);
+        }
+    }
+}
+
+/// The pool slot back to the TRUE (unrotated) V rows: q4 dequantise, then the FWHT again (its
+/// own inverse un-rotates).  Writes nkv * hd floats; this is what the attention reference
+/// consumes.
+void hybrid_v_dequant(const uint8_t* slot, int nkv, int hd, float* out) {
+    std::vector<float> row((size_t) hd);
+    for (int h = 0; h < nkv; ++h) {
+        const uint8_t* head = slot + (size_t) h * (size_t) (hd / 32) * 18;
+        for (int b = 0; b < hd / 32; ++b) {
+            const gk::kv_q4_block* blk = reinterpret_cast<const gk::kv_q4_block*>(head + (size_t) b * 18);
+            const float d = strata::kernels::f32_from_f16(blk->d);
+            for (int rem = 0; rem < 32; ++rem) {
+                const uint8_t byte = blk->qs[rem < 16 ? rem : rem - 16];
+                const int nib = (rem < 16 ? (byte & 15) : (byte >> 4)) - 8;
+                row[(size_t) b * 32 + (size_t) rem] = (float) nib * d;
+            }
+        }
+        h_fwht(row, hd);
+        std::memcpy(out + (size_t) h * hd, row.data(), (size_t) hd * sizeof(float));
+    }
+}
+
+void test_hybrid_format() {
+    std::printf("hybrid format (--kv k8v4: int8 K + rotated q4 V: write rotates + quantises, "
+                "attention dequantises + un-rotates)\n");
+    // a geometry whose rows are multiples of 64 (K's block) and head_dim a power of two >= 64
+    // (the hybrid's guard): SWA ring 64 + full, 128-wide rows, head_dim 64
+    strata::gemma4::Gemma4Geometry g;
+    g.n_layers = 2;
+    g.n_head = 4;
+    g.n_head_kv = {2, 2};
+    g.head_dim = {64, 64};
+    g.n_rot = {64, 64};
+    g.is_swa = {true, false};
+    g.rope_base = {1e4, 1e6};
+    g.sliding_window = 64;
+    g.rms_eps = 1e-5;
+    g.n_expert = 128;
+    g.n_expert_used = 8;
+    g.final_logit_softcap = 0;
+    g.n_vocab = 256;
+    g.n_ctx = 256;
+    const int64_t n_pos = 200, window = 64;
+    const size_t row = 2 * 64;
+
+    std::mt19937 rng(kSeed + 150);
+    std::normal_distribution<float> nd;
+    std::vector<float> k_all((size_t) n_pos * row), v_all(k_all.size());
+    for (auto& x : k_all) x = nd(rng) * kQkScale;
+    for (auto& x : v_all) x = nd(rng);
+
+    gk::Gemma4KvCache kv;
+    check(kv.open(g, 256, 0, gk::KvFormat::Hybrid), "open (hybrid)");
+    check(kv.fmt == gk::KvFormat::Hybrid, "fmt == Hybrid");
+    // bytes: SWA 64 rows + full 256 rows: K codes (1 B) + K scales (4 B / 64 values) + the V
+    // q4 pool (2 heads x 2 blocks x 18 B per row)
+    const int64_t exp_bytes = (64 + 256) * ((int64_t) row + (int64_t) (row / 64) * (int64_t) sizeof(float) +
+                                            (int64_t) 2 * 2 * 18);
+    check(kv.bytes() == exp_bytes, "bytes() == K codes + K scales + V q4 pool (exact)");
+    fill_cache(kv, 0, 0, n_pos - 1, k_all.data(), v_all.data(), 2, 64);
+
+    // the host model: the ring's last 64 rows hold positions 136..199 (the write's slot mapping)
+    std::vector<float> ek, ev;
+    gather(k_all, ek, 136, 199, row);
+    gather(v_all, ev, 136, 199, row);
+    std::vector<int8_t> kc;
+    std::vector<float> ksc;
+    q8_model(ek, kc, ksc, row);
+    std::vector<float> kdq(ek.size());
+    for (size_t i = 0; i < ek.size(); ++i) kdq[i] = (float) kc[i] * ksc[i / 64];
+
+    // the K codes + scales read back must equal the int8 model's, bitwise; the V pool must equal
+    // the rotate-then-q4 model's, bitwise (d's fp16 bits included)
+    std::vector<int8_t> got_kc((size_t) 64 * row);
+    std::vector<float> got_ks((size_t) 64 * (row / 64));
+    std::vector<uint8_t> got_vq((size_t) 64 * 2 * 2 * 18);
+    ck(cudaMemcpy(got_kc.data(), kv.k[0], got_kc.size(), cudaMemcpyDeviceToHost), "download K codes");
+    ck(cudaMemcpy(got_ks.data(), kv.ks[0], got_ks.size() * 4, cudaMemcpyDeviceToHost), "download K scales");
+    ck(cudaMemcpy(got_vq.data(), kv.v[0], got_vq.size(), cudaMemcpyDeviceToHost), "download V pool");
+    bool codes_ok = true, vq_ok = true;
+    std::vector<float> vdq((size_t) 64 * row);   // the un-rotated dequantised V, per position
+    for (int64_t q = 136; q < 200 && (codes_ok || vq_ok); ++q) {   // the ring's rows, in ring order
+        const size_t slot = (size_t) (q % 64);
+        for (size_t i = 0; i < row && codes_ok; ++i) {
+            codes_ok &= (uint8_t) got_kc[slot * row + i] == (uint8_t) kc[(size_t) (q - 136) * row + i];
+        }
+        for (size_t b = 0; b < row / 64 && codes_ok; ++b) {
+            codes_ok &= got_ks[slot * (row / 64) + b] == ksc[(size_t) (q - 136) * (row / 64) + b];
+        }
+        std::vector<uint8_t> evq;
+        hybrid_v_model(ev.data() + (size_t) (q - 136) * row, 2, 64, evq);
+        for (size_t i = 0; i < evq.size() && vq_ok; ++i)
+            vq_ok &= got_vq[slot * evq.size() + i] == evq[i];
+        hybrid_v_dequant(got_vq.data() + slot * evq.size(), 2, 64,
+                         vdq.data() + (size_t) (q - 136) * row);
+    }
+    check(codes_ok, "K codes + scales == the int8 model (bitwise, ring order)");
+    check(vq_ok, "V q4 pool == the rotate-then-q4 model (bitwise, fp16 d included)");
+
+    // attention at 199 over the dequantised rows == the reference on them: the kernel's V path
+    // dequantises the pool and un-rotates the output, so its output equals the reference on the
+    // UN-ROTATED dequantised rows (a missing un-rotate would show as a rotated output)
+    std::vector<float> q((size_t) 4 * 64);
+    for (auto& x : q) x = nd(rng) * kQkScale;
+    const std::vector<int32_t> pos = {199};
+    std::vector<float> want((size_t) 4 * 64);
+    ref_attention(q.data(), kdq.data(), vdq.data(), want.data(), pos.data(), 4, 4, 2, 64, window,
+                  136, 64);
+    float* dq = dup(q);
+    int32_t* dpos = dup(pos);
+    float* dout = dzero(q.size());
+    int kv_start = -1, n_kv = -1, ring = -1, hot = 0;
+    kv.attn_args(0, 199, &kv_start, &n_kv, &ring, &hot);
+    check(kv_start == 136 && n_kv == 64 && ring == 64 && hot == -1,
+          "attn_args(0, 199) = (136, 64, 64), hot_start -1 (hybrid does not stream)");
+    gk::attn_fwd_f32(dq, kv.view(0, 199), dout, dpos, 4, n_kv, 4, 2, 64, window, kv_start, ring,
+                     nullptr);
+    lck("hybrid attention");
+    const std::vector<float> got = ddown(dout, q.size());
+    check(all_close(got.data(), want.data(), q.size()),
+          "hybrid attention == reference on the dequantised rows (1e-5 / 1e-6)");
+    std::printf("    measured max rel %.3e, max abs %.3e\n",
+                max_rel(got.data(), want.data(), q.size()), max_abs(got.data(), want.data(), q.size()));
+    ck(cudaFree(dq), "free");
+    ck(cudaFree(dpos), "free");
+    ck(cudaFree(dout), "free");
+    kv.close();
+}
+
+// --------------------------------------------------------------------------------------------
+// --kv-resident: the full layer's history lives in pinned RAM, the newest window in VRAM; the
+// streamed attention must equal the unstreamed one BITWISE (the same bytes, the same math)
+// --------------------------------------------------------------------------------------------
+
+void test_streaming() {
+    std::printf("streaming (--kv-resident 20480: full history pinned, newest window in VRAM)\n");
+    strata::gemma4::Gemma4Geometry g;
+    g.n_layers = 2;
+    g.n_head = 4;
+    g.n_head_kv = {2, 2};
+    g.head_dim = {8, 8};
+    g.n_rot = {8, 8};
+    g.is_swa = {true, false};
+    g.rope_base = {1e4, 1e6};
+    g.sliding_window = 64;
+    g.rms_eps = 1e-5;
+    g.n_expert = 128;
+    g.n_expert_used = 8;
+    g.final_logit_softcap = 0;
+    g.n_vocab = 256;
+    g.n_ctx = 40000;
+    const int64_t ctx = 40000, n_pos = 40000;
+    const size_t row = 2 * 8;
+
+    std::mt19937 rng(kSeed + 140);
+    std::normal_distribution<float> nd;
+    std::vector<float> k_all((size_t) n_pos * row), v_all(k_all.size());
+    for (auto& x : k_all) x = nd(rng) * kQkScale;
+    for (auto& x : v_all) x = nd(rng);
+    round_b16(k_all);
+    round_b16(v_all);
+
+    gk::Gemma4KvCache kv, kv2;
+    check(kv.open(g, ctx, 0, gk::KvFormat::Bf16, 20480), "open (streaming, --kv-resident 20480)");
+    check(kv.stream_cells == 20480, "stream_cells == 20480 (the min honoured)");
+    check(kv.rows[1] == 20480 && kv.host_rows[1] == ctx && kv.dev_ring[1] == 20480,
+          "full layer: VRAM window 20480, host 40000 rows");
+    check(kv.rows[0] == 64 && kv.host_rows[0] == 0 && kv.dev_ring[0] == 64,
+          "SWA layer: device ring only (never streamed)");
+    check(kv.host_bytes() == ctx * (int64_t) row * 2 * 2, "host_bytes() == the full history (exact)");
+    check(kv2.open(g, ctx), "open (unstreamed reference)");
+    // the engine's order: positions are written monotonically and attended at the last written
+    // one - the window always holds the newest N writes.  The test follows it: 0..100 first (the
+    // window covers them all - no cold read), then the rest (the window moves on).
+    fill_cache(kv, 1, 0, 100, k_all.data(), v_all.data(), 2, 8);
+    fill_cache(kv, 0, 0, n_pos - 1, k_all.data(), v_all.data(), 2, 8);
+    fill_cache(kv2, 1, 0, n_pos - 1, k_all.data(), v_all.data(), 2, 8);
+
+    std::vector<float> q((size_t) 4 * 8);
+    for (auto& x : q) x = nd(rng) * kQkScale;
+
+    // a position inside the window: hot_start 0, nothing cold - still the reference's values
+    {
+        const std::vector<int32_t> pos = {100};
+        int kv_start = -1, n_kv = -1, ring = -1, hot = -2;
+        kv.attn_args(1, 100, &kv_start, &n_kv, &ring, &hot);
+        check(hot == 0 && n_kv == 101, "attn_args(1, 100): hot_start 0 (the window covers it all)");
+        std::vector<float> want((size_t) 4 * 8);
+        ref_attention(q.data(), k_all.data(), v_all.data(), want.data(), pos.data(), 4, 4, 2, 8, 0, 0,
+                      101);
+        float* dq = dup(q);
+        int32_t* dpos = dup(pos);
+        float* dout = dzero(q.size());
+        gk::attn_fwd_f32(dq, kv.view(1, 100), dout, dpos, 4, n_kv, 4, 2, 8, 0, kv_start, ring,
+                         nullptr);
+        lck("streamed inside window");
+        const std::vector<float> got = ddown(dout, q.size());
+        check(all_close(got.data(), want.data(), q.size()),
+              "a position inside the window == the reference (no cold read)");
+        ck(cudaFree(dq), "free");
+        ck(cudaFree(dpos), "free");
+        ck(cudaFree(dout), "free");
+    }
+
+    // now the rest of the history: the window moves to [19520, 39999], [0, 19519] goes cold
+    fill_cache(kv, 1, 101, n_pos - 1, k_all.data(), v_all.data(), 2, 8);
+
+    // the full layer at 39999: the window holds [19520, 39999], the cold copy [0, 19519]
+    {
+        const std::vector<int32_t> pos = {39999};
+        int kv_start = -1, n_kv = -1, ring = -1, hot = -2;
+        kv.attn_args(1, 39999, &kv_start, &n_kv, &ring, &hot);
+        check(kv_start == 0 && n_kv == 40000 && ring == 20480 && hot == 19520,
+              "attn_args(1, 39999) = (0, 40000, 20480), hot_start 19520");
+        std::vector<float> want((size_t) 4 * 8);
+        ref_attention(q.data(), k_all.data(), v_all.data(), want.data(), pos.data(), 4, 4, 2, 8, 0, 0,
+                      (int) n_pos);
+        float* dq = dup(q);
+        int32_t* dpos = dup(pos);
+        float *dout = nullptr, *dout2 = nullptr;
+        ck(cudaMalloc(&dout, q.size() * 4), "malloc out streamed");
+        ck(cudaMalloc(&dout2, q.size() * 4), "malloc out unstreamed");
+        gk::attn_fwd_f32(dq, kv.view(1, 39999), dout, dpos, 4, n_kv, 4, 2, 8, 0, kv_start, ring,
+                         nullptr);
+        lck("streamed full");
+        gk::attn_fwd_f32(dq, kv2.view(1, 39999), dout2, dpos, 4, n_kv, 4, 2, 8, 0, 0, 0, nullptr);
+        lck("unstreamed full");
+        const std::vector<float> got = ddown(dout, q.size());
+        const std::vector<float> got2 = ddown(dout2, q.size());
+        check(all_close(got.data(), want.data(), q.size()),
+              "streamed attention == the full-history reference (hot VRAM + cold pinned RAM)");
+        std::printf("    measured max rel %.3e, max abs %.3e\n",
+                    max_rel(got.data(), want.data(), q.size()), max_abs(got.data(), want.data(), q.size()));
+        check(bitwise_eq(got.data(), got2.data(), q.size()),
+              "streamed == unstreamed BITWISE (the same bytes, the same math)");
+        ck(cudaFree(dq), "free");
+        ck(cudaFree(dpos), "free");
+        ck(cudaFree(dout), "free");
+        ck(cudaFree(dout2), "free");
+    }
+
+    // the SWA layer under streaming: the device ring, hot_start -1, unchanged behaviour
+    {
+        const std::vector<int32_t> pos = {39999};
+        int kv_start = -1, n_kv = -1, ring = -1, hot = -2;
+        kv.attn_args(0, 39999, &kv_start, &n_kv, &ring, &hot);
+        check(kv_start == 39936 && n_kv == 64 && ring == 64 && hot == -1,
+              "SWA layer: (39936, 64, 64), hot_start -1 (never streamed)");
+        std::vector<float> ek, ev;
+        gather(k_all, ek, 39936, 39999, row);
+        gather(v_all, ev, 39936, 39999, row);
+        std::vector<float> want((size_t) 4 * 8);
+        ref_attention(q.data(), ek.data(), ev.data(), want.data(), pos.data(), 4, 4, 2, 8, 64, 39936,
+                      64);
+        float* dq = dup(q);
+        int32_t* dpos = dup(pos);
+        float* dout = dzero(q.size());
+        gk::attn_fwd_f32(dq, kv.view(0, 39999), dout, dpos, 4, n_kv, 4, 2, 8, 64, kv_start, ring,
+                         nullptr);
+        lck("streamed SWA");
+        const std::vector<float> got = ddown(dout, q.size());
+        check(all_close(got.data(), want.data(), q.size()), "the SWA layer == its window reference");
+        ck(cudaFree(dq), "free");
+        ck(cudaFree(dpos), "free");
+        ck(cudaFree(dout), "free");
+    }
+    kv.close();
+    kv2.close();
+}
+
+// --------------------------------------------------------------------------------------------
+// the hybrid format under --kv-resident: the cold copy holds the same int8 K + q4 V bytes (the
+// write kernel quantises once, both copies), so the streamed attention must equal the
+// unstreamed one BITWISE and both must equal the reference on the dequantised rows
+// --------------------------------------------------------------------------------------------
+
+void test_hybrid_streaming() {
+    std::printf("hybrid streaming (--kv k8v4 + --kv-resident 20480: cold q4 pool, hot window)\n");
+    strata::gemma4::Gemma4Geometry g;
+    g.n_layers = 2;
+    g.n_head = 4;
+    g.n_head_kv = {2, 2};
+    g.head_dim = {64, 64};
+    g.n_rot = {64, 64};
+    g.is_swa = {true, false};
+    g.rope_base = {1e4, 1e6};
+    g.sliding_window = 64;
+    g.rms_eps = 1e-5;
+    g.n_expert = 128;
+    g.n_expert_used = 8;
+    g.final_logit_softcap = 0;
+    g.n_vocab = 256;
+    g.n_ctx = 40000;
+    const int64_t ctx = 40000, n_pos = 40000;
+    const size_t row = 2 * 64;
+
+    std::mt19937 rng(kSeed + 160);
+    std::normal_distribution<float> nd;
+    std::vector<float> k_all((size_t) n_pos * row), v_all(k_all.size());
+    for (auto& x : k_all) x = nd(rng) * kQkScale;
+    for (auto& x : v_all) x = nd(rng);
+
+    gk::Gemma4KvCache kv, kv2;
+    check(kv.open(g, ctx, 0, gk::KvFormat::Hybrid, 20480), "open (hybrid, streaming)");
+    check(kv.stream_cells == 20480, "stream_cells == 20480 (the min honoured)");
+    check(kv.rows[1] == 20480 && kv.host_rows[1] == ctx && kv.dev_ring[1] == 20480,
+          "full layer: VRAM window 20480, host 40000 rows");
+    check(kv.host_bytes() == ctx * ((int64_t) row + (int64_t) (row / 64) * (int64_t) sizeof(float) +
+                                    (int64_t) 2 * 2 * 18),
+          "host_bytes() == the full history in the hybrid format (exact)");
+    check(kv2.open(g, ctx, 0, gk::KvFormat::Hybrid), "open (hybrid, unstreamed reference)");
+    // the engine's order: positions are written monotonically and attended at the last written
+    // one - the window always holds the newest N writes.  The test follows it: 0..100 first (the
+    // window covers them all - no cold read), THEN the rest (the window moves on and the ring
+    // slots of 0..100 take later positions - so the inside-window check must run before that).
+    fill_cache(kv, 1, 0, 100, k_all.data(), v_all.data(), 2, 64);
+    fill_cache(kv, 0, 0, n_pos - 1, k_all.data(), v_all.data(), 2, 64);
+    fill_cache(kv2, 1, 0, n_pos - 1, k_all.data(), v_all.data(), 2, 64);
+
+    // the host model over every position: K as int8, V as the rotate-then-q4 pool dequantised
+    // back (the FWHT is its own inverse) - the rows the reference consumes
+    std::vector<int8_t> kc_all((size_t) n_pos * row);
+    std::vector<float> ksc_all((size_t) n_pos * (row / 64));
+    q8_model(k_all, kc_all, ksc_all, row);
+    std::vector<float> kdq_all((size_t) n_pos * row), vdq_all(kdq_all.size());
+    for (size_t i = 0; i < kc_all.size(); ++i) kdq_all[i] = (float) kc_all[i] * ksc_all[i / 64];
+    std::vector<uint8_t> evq;
+    std::vector<float> vrow(row);
+    for (int64_t q = 0; q < n_pos; ++q) {
+        hybrid_v_model(v_all.data() + (size_t) q * row, 2, 64, evq);
+        hybrid_v_dequant(evq.data(), 2, 64, vrow.data());
+        std::memcpy(vdq_all.data() + (size_t) q * row, vrow.data(), row * sizeof(float));
+    }
+
+    std::vector<float> q((size_t) 4 * 64);
+    for (auto& x : q) x = nd(rng) * kQkScale;
+
+    // a position inside the window: hot_start 0, nothing cold
+    {
+        const std::vector<int32_t> pos = {100};
+        int kv_start = -1, n_kv = -1, ring = -1, hot = -2;
+        kv.attn_args(1, 100, &kv_start, &n_kv, &ring, &hot);
+        check(hot == 0 && n_kv == 101, "attn_args(1, 100): hot_start 0 (the window covers it all)");
+        std::vector<float> want((size_t) 4 * 64);
+        ref_attention(q.data(), kdq_all.data(), vdq_all.data(), want.data(), pos.data(), 4, 4, 2, 64,
+                      0, 0, 101);
+        float* dq = dup(q);
+        int32_t* dpos = dup(pos);
+        float* dout = dzero(q.size());
+        gk::attn_fwd_f32(dq, kv.view(1, 100), dout, dpos, 4, n_kv, 4, 2, 64, 0, kv_start, ring,
+                         nullptr);
+        lck("hybrid streamed inside window");
+        const std::vector<float> got = ddown(dout, q.size());
+        check(all_close(got.data(), want.data(), q.size()),
+              "a position inside the window == the reference (no cold read)");
+        ck(cudaFree(dq), "free");
+        ck(cudaFree(dpos), "free");
+        ck(cudaFree(dout), "free");
+    }
+
+    // now the rest of the history: the window moves to [19520, 39999], [0, 19519] goes cold
+    fill_cache(kv, 1, 101, n_pos - 1, k_all.data(), v_all.data(), 2, 64);
+
+    // position 39999: the window holds [19520, 39999], the cold copy [0, 19519] - the slow path
+    // (n_kv 40000 > kScoreMax): the three passes read the q4 pool hot AND cold
+    {
+        const std::vector<int32_t> pos = {39999};
+        int kv_start = -1, n_kv = -1, ring = -1, hot = -2;
+        kv.attn_args(1, 39999, &kv_start, &n_kv, &ring, &hot);
+        check(kv_start == 0 && n_kv == 40000 && ring == 20480 && hot == 19520,
+              "attn_args(1, 39999) = (0, 40000, 20480), hot_start 19520");
+        std::vector<float> want((size_t) 4 * 64);
+        ref_attention(q.data(), kdq_all.data(), vdq_all.data(), want.data(), pos.data(), 4, 4, 2, 64,
+                      0, 0, (int) n_pos);
+        float* dq = dup(q);
+        int32_t* dpos = dup(pos);
+        float *dout = nullptr, *dout2 = nullptr;
+        ck(cudaMalloc(&dout, q.size() * 4), "malloc out streamed");
+        ck(cudaMalloc(&dout2, q.size() * 4), "malloc out unstreamed");
+        gk::attn_fwd_f32(dq, kv.view(1, 39999), dout, dpos, 4, n_kv, 4, 2, 64, 0, kv_start, ring,
+                         nullptr);
+        lck("hybrid streamed full");
+        gk::attn_fwd_f32(dq, kv2.view(1, 39999), dout2, dpos, 4, n_kv, 4, 2, 64, 0, 0, 0, nullptr);
+        lck("hybrid unstreamed full");
+        const std::vector<float> got = ddown(dout, q.size());
+        const std::vector<float> got2 = ddown(dout2, q.size());
+        check(all_close(got.data(), want.data(), q.size()),
+              "streamed attention == the full-history reference (hot VRAM + cold pinned RAM)");
+        std::printf("    measured max rel %.3e, max abs %.3e\n",
+                    max_rel(got.data(), want.data(), q.size()), max_abs(got.data(), want.data(), q.size()));
+        check(bitwise_eq(got.data(), got2.data(), q.size()),
+              "streamed == unstreamed BITWISE (the same bytes, the same math)");
+        ck(cudaFree(dq), "free");
+        ck(cudaFree(dpos), "free");
+        ck(cudaFree(dout), "free");
+        ck(cudaFree(dout2), "free");
+    }
+
+    // the SWA layer under streaming: the device ring, hot_start -1, unchanged behaviour
+    {
+        const std::vector<int32_t> pos = {39999};
+        int kv_start = -1, n_kv = -1, ring = -1, hot = -2;
+        kv.attn_args(0, 39999, &kv_start, &n_kv, &ring, &hot);
+        check(kv_start == 39936 && n_kv == 64 && ring == 64 && hot == -1,
+              "SWA layer: (39936, 64, 64), hot_start -1 (never streamed)");
+        std::vector<float> want((size_t) 4 * 64);
+        ref_attention(q.data(), kdq_all.data() + (size_t) 39936 * row,
+                      vdq_all.data() + (size_t) 39936 * row, want.data(), pos.data(), 4, 4, 2, 64,
+                      64, 39936, 64);
+        float* dq = dup(q);
+        int32_t* dpos = dup(pos);
+        float* dout = dzero(q.size());
+        gk::attn_fwd_f32(dq, kv.view(0, 39999), dout, dpos, 4, n_kv, 4, 2, 64, 64, kv_start, ring,
+                         nullptr);
+        lck("hybrid streamed SWA");
+        const std::vector<float> got = ddown(dout, q.size());
+        check(all_close(got.data(), want.data(), q.size()), "the SWA layer == its window reference");
+        ck(cudaFree(dq), "free");
+        ck(cudaFree(dpos), "free");
+        ck(cudaFree(dout), "free");
+    }
+    kv.close();
+    kv2.close();
 }
 
 }  // namespace
@@ -768,6 +1436,10 @@ int main() {
     test_full_history();
     test_sweep_positions();
     test_real_shapes();
+    test_int8_format();
+    test_hybrid_format();
+    test_streaming();
+    test_hybrid_streaming();
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }

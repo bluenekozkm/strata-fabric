@@ -58,6 +58,14 @@ void put_f32_le(std::vector<uint8_t>& b, size_t pos, float f) {
     b[pos + 3] = (uint8_t)((x.u >> 24) & 0xFF);
 }
 
+/// g4_f2b's rounding on the host: the cache's bf16 storage is what the writes and the attention
+/// see, so the test's expectations round the same way.
+uint16_t f2b_host(float x) {
+    uint32_t u;
+    std::memcpy(&u, &x, 4);
+    return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
 uint16_t subnormal_f16(std::mt19937& rng) {
     const uint32_t man = 16 + rng() % (1024u - 16u);   // |d| ~ 2^-20 .. 2^-14
     const uint32_t sign = rng() & 1u;
@@ -376,7 +384,8 @@ int main() {
     }
 
     // --------------------------------------------------------------------------------------------
-    // 4. kv_write_batch vs Gemma4KvCache::write - the slot mapping (pos % rows, SWA)
+    // 4. kv_write's slot mapping (pos % rows, SWA ring): ONE batched launch vs the decode path's
+    // per-position launches, both against host-computed bf16 rows
     // --------------------------------------------------------------------------------------------
     {
         strata::gemma4::Gemma4Geometry g;
@@ -407,31 +416,39 @@ int main() {
         for (int i = 0; i < n_rows; ++i) pos[(size_t) i] = i;
         ck_dev(cudaMemcpy(dpos, pos.data(), (size_t) n_rows * 4, cudaMemcpyHostToDevice),
                "upload pos");
-        // a: position by position (the decode path's write); b: ONE batched launch
-        for (int i = 0; i < n_rows; ++i) {
-            float* row_k = dks + (size_t) i * width;
-            float* row_v = dvs + (size_t) i * width;
-            ck_dev(a.write(0, i, row_k, row_v, 2, 64), "write");
-        }
-        gk::kv_write_batch(dks, dvs, b.k[0], b.v[0], dpos, width, width, (int) b.rows[0], n_rows,
-                           nullptr);
-        ck_dev(cudaDeviceSynchronize(), "kv batch");
-        std::vector<float> got_ka((size_t) a.rows[0] * width), got_va(got_ka.size());
-        std::vector<float> got_kb(got_ka.size()), got_vb(got_ka.size());
-        ck_dev(cudaMemcpy(got_ka.data(), a.k[0], got_ka.size() * 4, cudaMemcpyDeviceToHost),
-               "download ka");
-        ck_dev(cudaMemcpy(got_va.data(), a.v[0], got_va.size() * 4, cudaMemcpyDeviceToHost),
-               "download va");
-        ck_dev(cudaMemcpy(got_kb.data(), b.k[0], got_kb.size() * 4, cudaMemcpyDeviceToHost),
+        // b: ONE batched launch; a: the decode path's position-by-position launches
+        gk::kv_write_batch(dks, dvs, (uint16_t*) b.k[0], (uint16_t*) b.v[0], dpos, width, width,
+                           (int) b.rows[0], n_rows, nullptr);
+        for (int i = 0; i < n_rows; ++i)
+            gk::kv_write_batch(dks + (size_t) i * width, dvs + (size_t) i * width,
+                               (uint16_t*) a.k[0], (uint16_t*) a.v[0], dpos + i, width, width,
+                               (int) a.rows[0], 1, nullptr);
+        ck_dev(cudaDeviceSynchronize(), "kv writes");
+        std::vector<uint16_t> got_kb((size_t) b.rows[0] * width), got_vb(got_kb.size());
+        std::vector<uint16_t> got_ka(got_kb.size()), got_va(got_kb.size());
+        ck_dev(cudaMemcpy(got_kb.data(), b.k[0], got_kb.size() * 2, cudaMemcpyDeviceToHost),
                "download kb");
-        ck_dev(cudaMemcpy(got_vb.data(), b.v[0], got_vb.size() * 4, cudaMemcpyDeviceToHost),
+        ck_dev(cudaMemcpy(got_vb.data(), b.v[0], got_vb.size() * 2, cudaMemcpyDeviceToHost),
                "download vb");
+        ck_dev(cudaMemcpy(got_ka.data(), a.k[0], got_ka.size() * 2, cudaMemcpyDeviceToHost),
+               "download ka");
+        ck_dev(cudaMemcpy(got_va.data(), a.v[0], got_va.size() * 2, cudaMemcpyDeviceToHost),
+               "download va");
+        // the host expectation: slot = pos % rows, the f32 row rounded to bf16 (g4_f2b)
         bool kv_ok = got_ka == got_kb && got_va == got_vb;
+        for (int i = 0; i < n_rows && kv_ok; ++i) {
+            const size_t slot = (size_t) (pos[(size_t) i] % b.rows[0]);
+            for (int d = 0; d < width && kv_ok; ++d) {
+                kv_ok &= got_kb[slot * (size_t) width + d] == f2b_host(ks[(size_t) i * width + d]);
+                kv_ok &= got_vb[slot * (size_t) width + d] == f2b_host(vs[(size_t) i * width + d]);
+            }
+        }
         if (!kv_ok) {
-            std::fprintf(stderr, "FAIL: kv_write_batch vs write (slot mapping)\n");
+            std::fprintf(stderr, "FAIL: kv_write slot mapping (batch vs per-position vs host)\n");
             ok = false;
         } else {
-            std::printf("ok: kv_write_batch == write (SWA ring, %d rows, window %d)\n",
+            std::printf("ok: kv_write batch == per-position == host bf16 (SWA ring, %d rows, "
+                        "window %d)\n",
                         (int) b.rows[0], (int) g.sliding_window);
         }
         cudaFree(dks); cudaFree(dvs); cudaFree(dpos);
@@ -452,14 +469,19 @@ int main() {
         for (float& v : vc) v = ud(rnd);
         std::vector<float> q((size_t) n_tok * nh * hd);
         for (float& v : q) v = ud(rnd);
-        float *dkc = nullptr, *dvc = nullptr, *dq = nullptr;
+        // the cache stores bf16: both calls read the same rounded rows (kernel-vs-kernel compare)
+        std::vector<uint16_t> kcb(kc.size()), vcb(vc.size());
+        for (size_t i = 0; i < kc.size(); ++i) kcb[i] = f2b_host(kc[i]);
+        for (size_t i = 0; i < vc.size(); ++i) vcb[i] = f2b_host(vc[i]);
+        uint16_t *dkc = nullptr, *dvc = nullptr;
+        float* dq = nullptr;
         int32_t* dpos = nullptr;
-        ck_dev(cudaMalloc(&dkc, kc.size() * 4), "malloc kc");
-        ck_dev(cudaMalloc(&dvc, vc.size() * 4), "malloc vc");
+        ck_dev(cudaMalloc(&dkc, kcb.size() * 2), "malloc kc");
+        ck_dev(cudaMalloc(&dvc, vcb.size() * 2), "malloc vc");
         ck_dev(cudaMalloc(&dq, q.size() * 4), "malloc q");
         ck_dev(cudaMalloc(&dpos, (size_t) n_tok * 4), "malloc pos");
-        ck_dev(cudaMemcpy(dkc, kc.data(), kc.size() * 4, cudaMemcpyHostToDevice), "upload kc");
-        ck_dev(cudaMemcpy(dvc, vc.data(), vc.size() * 4, cudaMemcpyHostToDevice), "upload vc");
+        ck_dev(cudaMemcpy(dkc, kcb.data(), kcb.size() * 2, cudaMemcpyHostToDevice), "upload kc");
+        ck_dev(cudaMemcpy(dvc, vcb.data(), vcb.size() * 2, cudaMemcpyHostToDevice), "upload vc");
         ck_dev(cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice), "upload q");
         std::vector<int32_t> pos((size_t) n_tok);
         for (int t = 0; t < n_tok; ++t) pos[(size_t) t] = pos0 + t;

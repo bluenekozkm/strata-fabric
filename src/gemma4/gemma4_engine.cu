@@ -982,6 +982,24 @@ struct Session {
     const uint8_t** bgd = nullptr;
     uint8_t* bst_gu = nullptr;       // the staging arena [n_expert * max_gu] / [n_expert * max_dn]
     uint8_t* bst_dn = nullptr;
+    // ---- step 7: WHOLE-TENSOR staging for the batched prefill.  Each layer's ffn_gate_up_exps /
+    // ffn_down_exps are ONE contiguous tensor each in the file (n_expert slabs).  Instead of a
+    // per-expert H2D (~180 small copies per layer at the ~7 GiB/s the small-copy rate measures),
+    // the whole tensors go in TWO big copies (~20 GiB/s, measured) into a parity arena (l & 1),
+    // and every expert of the layer resolves against it: a hit reads its VRAM slot, a miss is
+    // admitted D2D from the arena into the slot, an overflow expert reads the arena directly - no
+    // per-expert copy at all.  Layer l+1's copy is queued on a non-blocking side stream during
+    // layer l's host section: layer l's blocking ids D2H already ordered layer l-1's kernels, so
+    // the parity arena's last reader is done and the overwrite is safe; the consumer waits
+    // trdy[parity] before its expert kernels.  A copy failure sets tens_ok and the layer and the
+    // rest fall back to the per-expert staging path (the same bytes, one launch at a time).
+    uint8_t* tens_gu[2] = {nullptr, nullptr};   // [0] aliases bst_gu, [1] is the new allocation
+    uint8_t* tens_dn[2] = {nullptr, nullptr};
+    cudaStream_t tstr = nullptr;                // the side stream (cudaStreamNonBlocking)
+    cudaEvent_t trdy[2] = {nullptr, nullptr};   // recorded after each parity's tensor copy
+    bool tens_on = false;                       // arenas + stream + events allocated
+    bool tens_ok = true;                        // side-stream path healthy (false: sync fallback)
+    bool tens_vfy = false;                      // the arena's bytes read back and compared once
     std::vector<int32_t> ids_bh;     // the chunk's router ids, host side [batch*k]
     std::vector<const uint8_t*> hbg_u, hbg_d;   // the pair tables, host side
     std::vector<const uint8_t*> gu_of, dn_of;   // [n_expert] the resolved blob of each distinct expert
@@ -1039,7 +1057,9 @@ struct Session {
 
     /// ctx: --max-context - every position this run may reach is < ctx (the caller guards
     /// P + n_gen - 1 <= ctx before the decode loop); the caches are sized for exactly that.
-    bool alloc(const Model& m, int64_t ctx, bool want_dump_layers) {
+    /// kv_fmt / kv_resident: the --kv storage and the --kv-resident window (kv_cache.hpp's open).
+    bool alloc(const Model& m, int64_t ctx, bool want_dump_layers,
+               gemma4k::KvFormat kv_fmt = gemma4k::KvFormat::Bf16, int64_t kv_resident = 0) {
         const strata::gemma4::Gemma4Geometry& g = m.g;
         const int64_t ne = g.n_embd;
         int64_t max_q = 0, max_kv = 0;
@@ -1121,7 +1141,7 @@ struct Session {
 #endif
         }
         // the ring's margin: rows_extra >= batch - 1 keeps every chunk row's window alive (kv_cache.hpp)
-        return kv.open(g, ctx, batch_on ? batch : 0);
+        return kv.open(g, ctx, batch_on ? batch : 0, kv_fmt, kv_resident);
     }
 };
 
@@ -1188,13 +1208,15 @@ void block_forward(const Model& m, Session& s, int64_t l, int pos) {
     // ring of `window` rows (position q -> row q % window), a full layer linear over ctx; the kernel
     // gets the ring as ONE additive parameter (ring <= 0 = the linear path, bit-identical).  The cache
     // stores BF16: this rounds the f32 K/V row to bf16 (the same rounding the attention reads back). ----
-    const int ring_w = L.is_swa ? (int) s.kv.rows[(size_t) l] : 0;
-    gemma4k::kv_write_batch(s.k, s.v, s.kv.k[(size_t) l], s.kv.v[(size_t) l], s.pos, nkv * hd,
-                            nkv * hd, ring_w, 1, nullptr);
+    // the cache owns the geometry AND the format: write_view() carries the device ring (the SWA
+    // window, the streamed window, or linear) and the host cold copy; view() the kernel's read
+    // side (the same pointers + hot_start).  attn_args still hands the kernel its kv_start /
+    // n_kv / ring contract.
+    gemma4k::kv_write(s.k, s.v, s.kv.write_view(l), s.pos, nkv * hd, nkv * hd, 1, nullptr);
     int kv_start = 0, n_kv = 0, ring = 0;
     s.kv.attn_args(l, pos, &kv_start, &n_kv, &ring);
-    gemma4k::attn_fwd_f32(s.q, s.kv.k[(size_t) l], s.kv.v[(size_t) l], s.attn_buf, s.pos, nh, n_kv, nh,
-                          nkv, hd, L.is_swa ? (int) g.sliding_window : 0, kv_start, ring, nullptr);
+    gemma4k::attn_fwd_f32(s.q, s.kv.view(l, pos), s.attn_buf, s.pos, nh, n_kv, nh, nkv, hd,
+                          L.is_swa ? (int) g.sliding_window : 0, kv_start, ring, nullptr);
 
     // ---- wo -> post_attention_norm + residual ----
     matvec_dequant(s.attn_buf, L.attn_o, L.attn_o_type, s.wo, ne, nh * hd, nullptr);
@@ -1323,30 +1345,36 @@ void block_forward_batch(const Model& m, Session& s, int64_t l, int n_tok, int64
     gemma4k::rope_f32(s.kb, s.posb, n_tok, nkv, nr, L.rope_base, factors, hd, nullptr);
     gemma4k::rms_norm_f32(s.vb, s.vb, nullptr, n_tok * nkv, hd, eps, nullptr);   // V: UNWEIGHTED, no RoPE
 
-    // ---- the cache append + attention: every row at its own slot, the kernel's per-row lo/hi
-    // reading each row's window (kv_start 0, n_kv up to the chunk's last position) ----
-    const int ring = L.is_swa ? (int) s.kv.rows[(size_t) l] : 0;
-    gemma4k::kv_write_batch(s.kb, s.vb, s.kv.k[(size_t) l], s.kv.v[(size_t) l], s.posb,
-                            (int) s.kv.width[(size_t) l], (int) s.kv.width[(size_t) l], ring, n_tok,
-                            nullptr);
+    // ---- the cache append + attention: every row at its own slot (write_view: the device ring +
+    // the host cold copy), the kernel's per-row lo/hi reading each row's window (kv_start 0,
+    // n_kv up to the chunk's last position).  hot_start is the CHUNK'S LAST position's: every
+    // row's window sits inside it, and everything older than it the device ring no longer holds -
+    // the host copy does. ----
+    const gemma4k::KvWriteView wv = s.kv.write_view(l);
+    gemma4k::kv_write(s.kb, s.vb, wv, s.posb, (int) s.kv.width[(size_t) l],
+                      (int) s.kv.width[(size_t) l], n_tok, nullptr);
+    const gemma4k::KvView kvv = s.kv.view(l, pos0 + n_tok - 1);
+    const int ring = wv.ring;
 #if defined(STRATA_GEMMA4_TENSOR_CORE)
+    // the hybrid's V is the rotated q4_0 pool: the WMMA / warp-per-row kernels dequantise it on
+    // the store (the same place int8 dequantises) and a post-pass un-rotates the accumulated rows
+    // (FWHT is linear and self-inverse), so a hybrid launch runs the same fast path.  The FFN's
+    // tensor-core paths are untouched - they never see the cache.
     if (s.tc_on) {
         // step 4: the WMMA attention on the matrix cores (the same math contract, FP16 operands).
         // Short prompts keep the warp-per-row kernel: at a few chunks the WMMA path's staging is
         // not yet paid for, and the pair path's FP32 scores are the bit-exact reference.
         if (pos0 + n_tok > 4096)
-            gemma4k::attn_fwd_wmma(s.qb, s.kv.k[(size_t) l], s.kv.v[(size_t) l], s.attnb, s.posb,
-                                   n_tok * nh, (int) (pos0 + n_tok), nh, nkv, hd,
-                                   L.is_swa ? (int) g.sliding_window : 0, 0, ring, nullptr);
+            gemma4k::attn_fwd_wmma(s.qb, kvv, s.attnb, s.posb, n_tok * nh, (int) (pos0 + n_tok),
+                                   nh, nkv, hd, L.is_swa ? (int) g.sliding_window : 0, 0, ring,
+                                   nullptr);
         else
-            gemma4k::attn_fwd_tc(s.qb, s.kv.k[(size_t) l], s.kv.v[(size_t) l], s.attnb, s.posb,
-                                 n_tok * nh, (int) (pos0 + n_tok), nh, nkv, hd,
-                                 L.is_swa ? (int) g.sliding_window : 0, 0, ring, nullptr);
+            gemma4k::attn_fwd_tc(s.qb, kvv, s.attnb, s.posb, n_tok * nh, (int) (pos0 + n_tok), nh,
+                                 nkv, hd, L.is_swa ? (int) g.sliding_window : 0, 0, ring, nullptr);
     } else
 #endif
-    gemma4k::attn_fwd_f32(s.qb, s.kv.k[(size_t) l], s.kv.v[(size_t) l], s.attnb, s.posb,
-                          n_tok * nh, (int) (pos0 + n_tok), nh, nkv, hd,
-                          L.is_swa ? (int) g.sliding_window : 0, 0, ring, nullptr);
+    gemma4k::attn_fwd_f32(s.qb, kvv, s.attnb, s.posb, n_tok * nh, (int) (pos0 + n_tok), nh, nkv,
+                          hd, L.is_swa ? (int) g.sliding_window : 0, 0, ring, nullptr);
 
     // ---- wo -> post_attention_norm + residual ----
     tc_matmul(s, L.attn_o, L.attn_o_type, s.attnb, s.wob, n_tok, ne, nh * hd);
@@ -1532,10 +1560,21 @@ void report_kv(const Model& m, const Session& s, int64_t ctx) {
     for (int64_t l = 0; l < g.n_layers; ++l)
         if (g.is_swa[(size_t) l]) ++n_swa;
     std::fprintf(stderr,
-                 "strata-gemma4: kv cache: %.1f MiB (%lld SWA layers: ring of %lld slots, %lld full "
-                 "layers: %lld positions)\n",
-                 (double) s.kv.bytes() / (1024.0 * 1024.0), (long long) n_swa,
-                 (long long) g.sliding_window, (long long) (g.n_layers - n_swa), (long long) ctx);
+                 "strata-gemma4: kv cache: %.1f MiB, %s (%lld SWA layers: ring of %lld slots, %lld "
+                 "full layers: %lld positions%s)\n",
+                 (double) s.kv.bytes() / (1024.0 * 1024.0),
+                 s.kv.fmt == gemma4k::KvFormat::Int8 ? "int8 codes + fp32 scales / 64"
+                 : s.kv.fmt == gemma4k::KvFormat::Hybrid ? "int8 K + rotated q4 V (k8v4)"
+                                                         : "bf16 rows",
+                 (long long) n_swa, (long long) g.sliding_window, (long long) (g.n_layers - n_swa),
+                 (long long) ctx,
+                 s.kv.stream_cells > 0 ? ", full layers streamed" : "");
+    if (s.kv.host_bytes() > 0)
+        std::fprintf(stderr,
+                     "strata-gemma4: kv streaming: newest %lld cells/layer in VRAM, the rest in a "
+                     "%.1f MiB pinned host copy (read over the link past the window)\n",
+                     (long long) s.kv.stream_cells,
+                     (double) s.kv.host_bytes() / (1024.0 * 1024.0));
 }
 
 /// STEP-1a's report: the expert tier's open - VRAM slots, GiB, the per-layer quota, the RAM
@@ -1710,12 +1749,13 @@ struct ServeInput {
     bool eof = false;                // stdin closed: exit 0
 };
 
-int serve(const Model& m, int ctx, int64_t expert_cache_slots, double resident_gib, int64_t vram_reserve_mib) {
+int serve(const Model& m, int ctx, int64_t expert_cache_slots, double resident_gib, int64_t vram_reserve_mib,
+          gemma4k::KvFormat kv_fmt, int64_t kv_resident) {
     std::printf("READY %d stop\n", ctx);   // "stop": this engine honours STOP (server.py:1270); no hold/holdb
     std::fflush(stdout);
     std::string err;
     Session sess;
-    if (!sess.alloc(m, ctx, false)) {
+    if (!sess.alloc(m, ctx, false, kv_fmt, kv_resident)) {
         std::fprintf(stderr, "strata-gemma4: session allocation failed\n");
         return 1;
     }
@@ -1875,6 +1915,8 @@ int strata::gemma4::run(int argc, char** argv) {
     int64_t expert_cache_slots = -1;   // --expert-cache: auto (-1), 0 (off), or N slots
     double resident_gib = 6.0;         // --resident-budget-gib (qwen4.json's default)
     int64_t vram_reserve_mib = 3072;   // --vram-reserve-mib (qwen4.json's default)
+    gemma4k::KvFormat kv_fmt = gemma4k::KvFormat::Bf16;   // --kv fp16|int8
+    int64_t kv_resident = 0;                              // --kv-resident N (0: the whole KV in VRAM)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -1927,12 +1969,29 @@ int strata::gemma4::run(int argc, char** argv) {
                          "model file\n");
             return 2;
         }
-        // task 013: the KV cache is f32 only (gemma4 v1); --kv is refused with its own message
-        // instead of falling into the usage branch
+        // the KV storage (--kv) and the streaming window (--kv-resident): the qwen4 config's
+        // knobs.  fp16 = the bf16 rows (task 013's storage, the name the main engine's flag
+        // carries); int8 = codes + fp32 scales per 64 values, half the cache; k8v4 = the main
+        // engine's hybrid (unrotated int8 K + the FWHT-rotated q4_0 V).  The main engine's
+        // q4_0 / q4s are refused with their own message instead of the usage branch.
         else if (a == "--kv") {
-            (void) next();
-            std::fprintf(stderr, "strata-gemma4: kv quantization: not supported yet for gemma4\n");
-            return 2;
+            const std::string v = next();
+            if (v == "fp16") kv_fmt = gemma4k::KvFormat::Bf16;
+            else if (v == "int8") kv_fmt = gemma4k::KvFormat::Int8;
+            else if (v == "k8v4") kv_fmt = gemma4k::KvFormat::Hybrid;
+            else {
+                std::fprintf(stderr,
+                             "strata-gemma4: --kv %s: not supported yet for gemma4 (fp16, int8, k8v4)\n",
+                             v.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--kv-resident") {
+            kv_resident = (int64_t) std::atoll(next().c_str());
+            if (kv_resident < 0) {
+                std::fprintf(stderr, "strata-gemma4: --kv-resident must be >= 0\n");
+                return 2;
+            }
         } else {
             std::fprintf(stderr,
                          "usage: strata-gemma4 --model GGUF [--max-context N]\n"
@@ -1956,7 +2015,8 @@ int strata::gemma4::run(int argc, char** argv) {
                  "strata-gemma4: %s: %zu tensors (layout checked), %.1f MiB uploaded (the experts stay host-mapped)\n",
                  model.c_str(), m.file->meta().tensors().size(), (double) m.uploaded / (1024.0 * 1024.0));
     print_geometry(m.g);
-    if (serve_mode) return serve(m, ctx, expert_cache_slots, resident_gib, vram_reserve_mib);
+    if (serve_mode)
+        return serve(m, ctx, expert_cache_slots, resident_gib, vram_reserve_mib, kv_fmt, kv_resident);
     // q36's contract (q36_engine.cu:4084): with neither --tokens nor --serve there is nothing to run -
     // an error, not a silent success (the family switch returns this rc, generate.cpp:3984)
     if (tokens.empty()) {
@@ -1993,7 +2053,7 @@ int strata::gemma4::run(int argc, char** argv) {
     }
 
     Session sess;
-    if (!sess.alloc(m, ctx, fl != nullptr)) {
+    if (!sess.alloc(m, ctx, fl != nullptr, kv_fmt, kv_resident)) {
         std::fprintf(stderr, "strata-gemma4: session allocation failed\n");
         return 1;
     }

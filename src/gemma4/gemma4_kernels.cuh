@@ -43,6 +43,10 @@
 // it would collide at link.
 #pragma once
 
+#include "kv_cache.hpp"   // KvView / KvWriteView / KvFormat: where a layer's K/V lives (same dir)
+
+#include "strata/kernels/f16_bits.hpp"   // the hybrid's q4_0 scale: the project's RNE f16 codec
+
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>   // step 1: the tensor-core prefill's FP32 -> FP16 activation image
 
@@ -82,6 +86,68 @@ __device__ __forceinline__ uint16_t g4_f2b(float x) {
     return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 __device__ __forceinline__ float g4_b2f(uint16_t b) { return __uint_as_float((uint32_t) b << 16); }
+
+// ---- the hybrid format's (--kv k8v4) V side: the main engine's q4_0, rotated ------------------
+//
+// The V row is rotated by the orthonormal Walsh-Hadamard transform of head_dim (the main engine's
+// kv_q4.hpp rotation - H spread the outliers over every dim, which is what makes 4 bits usable),
+// then quantised to q4_0: 32 values per block, an fp16 scale + 16 nibble bytes.  The attention
+// dequantises V on its read and UN-ROTATES its output row (H is its own inverse).  The scores
+// never see the rotation: q and K (int8, unrotated) pair as they are.  Everything below mirrors
+// the main engine's rules exactly - kv_q4.cu's q4_group / q4_store and the fwht256_kernel /
+// hadamard_rows_kernel butterflies - so the two engines' q4_0 storage agrees byte for byte.
+
+/// One q4_0 block: 32 values, the scale's fp16 bits + 16 nibble bytes (element j in the low
+/// nibble of qs[j], element j + 16 in the high one).  include/strata/kernels/kv_q4.hpp's
+/// block_q4_0, copied so the kernels stay one header.
+struct kv_q4_block {
+    uint16_t d;
+    uint8_t qs[16];
+};
+static_assert(sizeof(kv_q4_block) == 18, "kv_q4_block must be 18 bytes");
+
+/// One warp's q4_0 group (kv_q4.cu's q4_group): amax over the 32 values with the tie resolving
+/// to the LARGER value (every lane must agree on it), d = mval / -8 rounded to fp16, the code
+/// clamp(round_to_zero(x / d + 8.5), 0, 15); the byte packs lane j's element in the low nibble
+/// and lane j + 16's in the high one.  Returns d's fp16 bits; `byte` is filled on every lane.
+__device__ __forceinline__ uint16_t g4_q4_group(float x, uint8_t& byte) {
+    float amax = fabsf(x), mval = x;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float a = __shfl_xor_sync(0xffffffffu, amax, o, 32);
+        const float v = __shfl_xor_sync(0xffffffffu, mval, o, 32);
+        if (a > amax || (a == amax && v > mval)) { amax = a; mval = v; }
+    }
+    const float d = mval / -8.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    const int q = __float2int_rz(x * id + 8.5f);
+    const int qc = q < 0 ? 0 : (q > 15 ? 15 : q);
+    const int qhi = __shfl_down_sync(0xffffffffu, qc, 16, 32);
+    byte = (uint8_t) ((uint8_t) qc | ((uint8_t) qhi << 4));
+    return strata::kernels::f16_from_f32(d);
+}
+
+/// The orthonormal FWHT of one shared-memory row of `hd` floats (hd a power of two, 64..512):
+/// the len-ascending butterfly of the main engine's hadamard_rows_kernel / fwht256_kernel,
+/// scale 1/sqrt(hd).  Its own inverse - the same call rotates V on the write and un-rotates the
+/// attention output on the read.  256 threads, each owning ceil(hd / 256) elements; within a
+/// stage every index is written by exactly one thread (the one whose bit `len` is clear) and
+/// read from an index no thread writes this stage, so one __syncthreads per stage is race-free.
+__device__ __forceinline__ void g4_fwht_shared(float* vsh, int hd, int tid) {
+    for (int len = 1; len < hd; len <<= 1) {
+        __syncthreads();
+        for (int i = tid; i < hd; i += 256) {
+            if ((i & len) == 0) {
+                const float a = vsh[i], c = vsh[i + len];
+                vsh[i] = a + c;
+                vsh[i + len] = a - c;
+            }
+        }
+    }
+    __syncthreads();
+    const float s = 1.0f / sqrtf((float) hd);   // correctly rounded, like the host model's
+    for (int i = tid; i < hd; i += 256) vsh[i] *= s;
+}
 
 /// One block per row (grid-stride over rows), 256 threads: the oracle's rms_norm (host_reference.hpp,
 /// ggml-cpu/ops.cpp:3924-3987) - the f32 square accumulated in double (ops.cpp:3960), mean =
@@ -327,6 +393,36 @@ __device__ float block_dot(const float* qs, const uint16_t* kr, int head_dim, in
     return *s_sh;
 }
 
+/// block_dot for the int8 KV format: the K row is codes + one fp32 scale per kKvQ8Block values
+/// (ksc[d >> 6] is this row's scale for element d).  The products become the oracle's qr[d] *
+/// (code[d] * scale[d / 64]) - the quantisation's deviation, the same class as the bf16 operands
+/// the WMMA path documents - accumulated in double exactly like block_dot (the oracle's f32
+/// sequential dot is the accuracy floor).
+__device__ float block_dot_q8(const float* qs, const int8_t* kr, const float* ksc, int head_dim,
+                              int tid, double* warp_part, float* s_sh) {
+    double acc = 0.0;
+    for (int d = tid; d < head_dim; d += 256) acc += (double)(qs[d] * ((float)kr[d] * ksc[d >> 6]));
+    acc = wsum_d(acc);
+    if ((tid & 31) == 0) warp_part[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        double s = 0.0;
+        for (int i = 0; i < 8; ++i) s += warp_part[i];
+        *s_sh = (float)s;
+    }
+    __syncthreads();
+    return *s_sh;
+}
+
+/// The int8 format's scale row for one position's one kv head: scales are [slot][width / 64] with
+/// width = n_head_kv * head_dim, so (slot, kvh)'s row base is (slot * n_head_kv + kvh) *
+/// (head_dim / 64) - head_dim a multiple of 64 on every gemma4 shape (256, 512) and on the tests'
+/// smallest (64), so a 64-value block never spans two kv heads.
+__device__ __forceinline__ const float* q8_scale_row(const float* scales, int64_t slot, int n_head_kv,
+                                                     int kvh, int head_dim) {
+    return scales + (slot * n_head_kv + kvh) * (int64_t) (head_dim >> 6);
+}
+
 /// The score cap for the fast path below: a row whose attended range is <= this many positions
 /// keeps its scores in shared; longer ones fall back to the three-pass form.  The cap is a RUNTIME
 /// bound (the launcher sizes the shared allocation for min(n_kv, kScoreMax)): a decode step or a
@@ -344,8 +440,8 @@ constexpr int kScoreMax = 8192;
 /// (:93), p = expf(s - m) * inv (:90, :95), and the V accumulation is j-ascending f32 (:374-380)
 /// as before.  The SLOW path (ns > score_cap) is the old three-pass code verbatim - correct for
 /// any context length, it just cannot amortise a row over shared.
-__global__ void __launch_bounds__(256) k_attn_fwd(const float* __restrict__ q, const uint16_t* __restrict__ k,
-                                                  const uint16_t* __restrict__ v, float* __restrict__ out,
+__global__ void __launch_bounds__(256) k_attn_fwd(const float* __restrict__ q, KvView kv,
+                                                  float* __restrict__ out,
                                                   const int32_t* __restrict__ pos, int n_q, int n_kv,
                                                   int n_head, int n_head_kv, int head_dim, int window,
                                                   int kv_start, int ring, int score_cap) {
@@ -380,10 +476,24 @@ __global__ void __launch_bounds__(256) k_attn_fwd(const float* __restrict__ q, c
         if (ns <= score_cap) {
             // phase A: one block_dot per position, the score into shared (the same call the old
             // three passes each ran; every thread gets the same s and stores it - same value).
+            // The int8 format dequantises in the dot (block_dot_q8); --kv-resident reads the
+            // positions older than the window from the host cold copy (linear rows), the rest
+            // from the device copy (its ring) - the same bytes either way.
             for (int j = j_lo; j <= j_hi; ++j) {
-                const size_t phys = (ring > 0) ? (size_t)((kv_start + j) % ring) : (size_t)j;
-                scores[j - j_lo] = block_dot(qs, k + (phys * n_head_kv + kvh) * (size_t)head_dim,
-                                             head_dim, tid, warp_part, &s_sh);
+                const int64_t a = kv_start + j;
+                const bool cold = kv.hot_start >= 0 && a < kv.hot_start;
+                const size_t phys = cold ? (size_t) a
+                                         : (ring > 0 ? (size_t) ((kv_start + j) % ring) : (size_t) j);
+                if (kv.kc) {
+                    scores[j - j_lo] =
+                        block_dot_q8(qs, (cold ? kv.hkc : kv.kc) + (phys * n_head_kv + kvh) * (size_t) head_dim,
+                                     q8_scale_row(cold ? kv.hks : kv.ks, phys, n_head_kv, kvh, head_dim),
+                                     head_dim, tid, warp_part, &s_sh);
+                } else {
+                    scores[j - j_lo] =
+                        block_dot(qs, (cold ? kv.hk16 : kv.k16) + (phys * n_head_kv + kvh) * (size_t) head_dim,
+                                  head_dim, tid, warp_part, &s_sh);
+                }
             }
             __syncthreads();
             // phase B: the oracle's softmax over the row's scores (host_reference.hpp:86-96):
@@ -419,40 +529,89 @@ __global__ void __launch_bounds__(256) k_attn_fwd(const float* __restrict__ q, c
             for (int i = tid; i < ns; i += 256) scores[i] *= inv;   // :95
             __syncthreads();
             // phase C: the weighted sum of V (the old pass 3 without its block_dot): p from
-            // shared, j ascending, accs f32 - :374-380 line for line.
+            // shared, j ascending, accs f32 - :374-380 line for line.  Same int8 / q4 / cold-copy
+            // selection as phase A (the hybrid's V is the rotated q4_0 pool: the dequantised value
+            // enters the sum rotated, and the row is un-rotated below before it is written out).
             for (int j = j_lo; j <= j_hi; ++j) {
-                const size_t phys = (ring > 0) ? (size_t)((kv_start + j) % ring) : (size_t)j;
+                const int64_t a = kv_start + j;
+                const bool cold = kv.hot_start >= 0 && a < kv.hot_start;
+                const size_t phys = cold ? (size_t) a
+                                         : (ring > 0 ? (size_t) ((kv_start + j) % ring) : (size_t) j);
                 const float pj = scores[j - j_lo];
-                const uint16_t* vr = v + (phys * n_head_kv + kvh) * (size_t)head_dim;
-                for (int d = tid; d < head_dim; d += 256) accs[d] += pj * g4_b2f(vr[d]);
+                if (kv.vc) {
+                    const int8_t* vr = (cold ? kv.hvc : kv.vc) + (phys * n_head_kv + kvh) * (size_t) head_dim;
+                    const float* vsc = q8_scale_row(cold ? kv.hvs : kv.vs, phys, n_head_kv, kvh, head_dim);
+                    for (int d = tid; d < head_dim; d += 256) accs[d] += pj * ((float) vr[d] * vsc[d >> 6]);
+                } else if (kv.vq) {
+                    const uint8_t* vp = (cold ? kv.hvq : kv.vq) +
+                                        (phys * n_head_kv + kvh) * (size_t) (head_dim >> 5) * kKvQ4BlockBytes;
+                    for (int d = tid; d < head_dim; d += 256) {
+                        const int blk = d >> 5, rem = d & 31;
+                        const kv_q4_block* qb = (const kv_q4_block*) (vp + (size_t) blk * kKvQ4BlockBytes);
+                        const uint8_t byte = qb->qs[rem < 16 ? rem : rem - 16];
+                        const int nib = (rem < 16 ? (byte & 15) : (byte >> 4)) - 8;
+                        accs[d] += pj * (nib * strata::kernels::f32_from_f16(qb->d));
+                    }
+                } else {
+                    const uint16_t* vr = (cold ? kv.hv16 : kv.v16) + (phys * n_head_kv + kvh) * (size_t) head_dim;
+                    for (int d = tid; d < head_dim; d += 256) accs[d] += pj * g4_b2f(vr[d]);
+                }
             }
         } else {
-            // the slow path: the old three passes, verbatim (max, exp-sum, p*V - each pass runs
-            // its own block_dot; correct for any ns, the fast path's shared is what runs out).
+            // the slow path: the old three passes (max, exp-sum, p*V - each pass runs its own
+            // block_dot; correct for any ns, the fast path's shared is what runs out).  The
+            // int8 / cold-copy selection lives in the two lambdas below - the passes call the
+            // same per-position score and V step the fast path's phases A and C use.
+            auto score_at = [&](int j) {
+                const int64_t a = kv_start + j;
+                const bool cold = kv.hot_start >= 0 && a < kv.hot_start;
+                const size_t phys = cold ? (size_t) a
+                                         : (ring > 0 ? (size_t) ((kv_start + j) % ring) : (size_t) j);
+                if (kv.kc)
+                    return block_dot_q8(
+                        qs, (cold ? kv.hkc : kv.kc) + (phys * n_head_kv + kvh) * (size_t) head_dim,
+                        q8_scale_row(cold ? kv.hks : kv.ks, phys, n_head_kv, kvh, head_dim), head_dim,
+                        tid, warp_part, &s_sh);
+                return block_dot(
+                    qs, (cold ? kv.hk16 : kv.k16) + (phys * n_head_kv + kvh) * (size_t) head_dim, head_dim,
+                    tid, warp_part, &s_sh);
+            };
+            auto v_add = [&](int j, float pj) {
+                const int64_t a = kv_start + j;
+                const bool cold = kv.hot_start >= 0 && a < kv.hot_start;
+                const size_t phys = cold ? (size_t) a
+                                         : (ring > 0 ? (size_t) ((kv_start + j) % ring) : (size_t) j);
+                if (kv.vc) {
+                    const int8_t* vr = (cold ? kv.hvc : kv.vc) + (phys * n_head_kv + kvh) * (size_t) head_dim;
+                    const float* vsc = q8_scale_row(cold ? kv.hvs : kv.vs, phys, n_head_kv, kvh, head_dim);
+                    for (int d = tid; d < head_dim; d += 256) accs[d] += pj * ((float) vr[d] * vsc[d >> 6]);
+                } else if (kv.vq) {
+                    const uint8_t* vp = (cold ? kv.hvq : kv.vq) +
+                                        (phys * n_head_kv + kvh) * (size_t) (head_dim >> 5) * kKvQ4BlockBytes;
+                    for (int d = tid; d < head_dim; d += 256) {
+                        const int blk = d >> 5, rem = d & 31;
+                        const kv_q4_block* qb = (const kv_q4_block*) (vp + (size_t) blk * kKvQ4BlockBytes);
+                        const uint8_t byte = qb->qs[rem < 16 ? rem : rem - 16];
+                        const int nib = (rem < 16 ? (byte & 15) : (byte >> 4)) - 8;
+                        accs[d] += pj * (nib * strata::kernels::f32_from_f16(qb->d));
+                    }
+                } else {
+                    const uint16_t* vr = (cold ? kv.hv16 : kv.v16) + (phys * n_head_kv + kvh) * (size_t) head_dim;
+                    for (int d = tid; d < head_dim; d += 256) accs[d] += pj * g4_b2f(vr[d]);   // j ascending, :376-380
+                }
+            };
             float m = -INFINITY;                     // pass 1: the max score (exact)
-            for (int j = j_lo; j <= j_hi; ++j) {
-                const size_t phys = (ring > 0) ? (size_t)((kv_start + j) % ring) : (size_t)j;
-                const float s = block_dot(qs, k + (phys * n_head_kv + kvh) * (size_t)head_dim,
-                                          head_dim, tid, warp_part, &s_sh);
-                m = max(m, s);
-            }
+            for (int j = j_lo; j <= j_hi; ++j) m = max(m, score_at(j));
             double l = 0.0;                          // pass 2: sum exp(s - m), double (oracle :88)
-            for (int j = j_lo; j <= j_hi; ++j) {
-                const size_t phys = (ring > 0) ? (size_t)((kv_start + j) % ring) : (size_t)j;
-                const float s = block_dot(qs, k + (phys * n_head_kv + kvh) * (size_t)head_dim,
-                                          head_dim, tid, warp_part, &s_sh);
-                l += (double)expf(s - m);
-            }
-            const float inv = 1.0f / (float)l;       // oracle :93
-            for (int j = j_lo; j <= j_hi; ++j) {     // pass 3: p = exp(s - m) * inv, acc += p * V
-                const size_t phys = (ring > 0) ? (size_t)((kv_start + j) % ring) : (size_t)j;
-                const float s = block_dot(qs, k + (phys * n_head_kv + kvh) * (size_t)head_dim,
-                                          head_dim, tid, warp_part, &s_sh);
-                const float pj = expf(s - m) * inv;
-                const uint16_t* vr = v + (phys * n_head_kv + kvh) * (size_t)head_dim;
-                for (int d = tid; d < head_dim; d += 256) accs[d] += pj * g4_b2f(vr[d]);   // j ascending, :376-380
-            }
+            for (int j = j_lo; j <= j_hi; ++j) l += (double) expf(score_at(j) - m);
+            const float inv = 1.0f / (float) l;      // oracle :93
+            for (int j = j_lo; j <= j_hi; ++j)       // pass 3: p = exp(s - m) * inv, acc += p * V
+                v_add(j, expf(score_at(j) - m) * inv);
         }
+        // the hybrid's V was stored rotated, so the row just accumulated is a mix of rotated
+        // values: un-rotate it (H is self-inverse - the main engine's layer.cpp:1329) before the
+        // write.  bf16 / int8 V are unrotated: nothing to do.
+        if (kv.vq) g4_fwht_shared(accs, head_dim, tid);
         for (int d = tid; d < head_dim; d += 256) out[(size_t)row * (size_t)head_dim + d] = accs[d];
         __syncthreads();
     }
@@ -467,7 +626,7 @@ __global__ void __launch_bounds__(256) k_attn_fwd(const float* __restrict__ q, c
 /// prefill chunk (row r = t * n_head + h, pos[t] per token).  No launch for a degenerate shape
 /// (n_q / n_head / n_head_kv / head_dim <= 0); n_kv == 0 leaves every range empty and writes zeros
 /// (no k/v read).
-inline void attn_fwd_f32(const float* q, const uint16_t* k, const uint16_t* v, float* out, const int32_t* pos,
+inline void attn_fwd_f32(const float* q, const KvView& kv, float* out, const int32_t* pos,
                          int n_q, int n_kv, int n_head, int n_head_kv, int head_dim, int window,
                          int kv_start, int ring, void* stream) {
     if (n_q <= 0 || n_head <= 0 || n_head_kv <= 0 || head_dim <= 0) return;
@@ -485,7 +644,39 @@ inline void attn_fwd_f32(const float* q, const uint16_t* k, const uint16_t* v, f
         attr_done = true;
     }
     k_attn_fwd<<<(unsigned)blocks, 256, smem_bytes, (cudaStream_t)stream>>>(
-        q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start, ring, cap);
+        q, kv, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start, ring, cap);
+}
+
+/// The task-013 shape: a bf16 device cache, no streaming (the kv_start 0 / ring 0 or SWA ring
+/// calls the tests and the unstreamed engine make).
+inline void attn_fwd_f32(const float* q, const uint16_t* k, const uint16_t* v, float* out,
+                         const int32_t* pos, int n_q, int n_kv, int n_head, int n_head_kv,
+                         int head_dim, int window, int kv_start, int ring, void* stream) {
+    KvView kv;
+    kv.k16 = k;
+    kv.v16 = v;
+    attn_fwd_f32(q, kv, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start, ring, stream);
+}
+
+/// The hybrid's un-rotate, as its own launch: the WMMA / warp-per-row kernels accumulate the
+/// weighted sum of the ROTATED q4 V pool, and FWHT is linear and self-inverse - un-rotating the
+/// row just accumulated un-rotates every V in it (the main engine's layer.cpp:1329).  One block
+/// per output row, the same butterfly as g4_fwht_shared; the k_attn_fwd (f32) kernel un-rotates
+/// in-kernel and never calls this.
+__global__ void __launch_bounds__(256) k_unrotate_rows(float* __restrict__ out, int n_rows,
+                                                        int head_dim) {
+    __shared__ float vsh[512];
+    const int row = blockIdx.x;
+    if (row >= n_rows) return;
+    float* r = out + (size_t) row * head_dim;
+    for (int d = threadIdx.x; d < head_dim; d += 256) vsh[d] = r[d];
+    g4_fwht_shared(vsh, head_dim, threadIdx.x);
+    for (int d = threadIdx.x; d < head_dim; d += 256) r[d] = vsh[d];
+}
+
+inline void unrotate_rows(float* out, int n_rows, int head_dim, void* stream) {
+    if (!out || n_rows <= 0 || head_dim <= 0) return;
+    k_unrotate_rows<<<(unsigned) n_rows, 256, 0, (cudaStream_t) stream>>>(out, n_rows, head_dim);
 }
 
 // --------------------------------------------------------------------------------------------
@@ -513,9 +704,7 @@ inline void attn_fwd_f32(const float* q, const uint16_t* k, const uint16_t* v, f
 /// multiple of 128; every cache row's base a multiple of 256 floats).  Templated so the inner
 /// loops fold completely.
 template <int NQ4>
-__global__ void __launch_bounds__(256) k_attn_fwd_tc(const float* __restrict__ q,
-                                                     const uint16_t* __restrict__ k,
-                                                     const uint16_t* __restrict__ v,
+__global__ void __launch_bounds__(256) k_attn_fwd_tc(const float* __restrict__ q, KvView kv,
                                                      float* __restrict__ out,
                                                      const int32_t* __restrict__ pos, int n_q,
                                                      int n_kv, int n_head, int n_head_kv,
@@ -543,16 +732,36 @@ __global__ void __launch_bounds__(256) k_attn_fwd_tc(const float* __restrict__ q
 #pragma unroll
     for (int i = 0; i < NQ4; ++i) acc[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float m = -INFINITY, l = 0.0f;
+    // j is the ABSOLUTE position (lo/hi are absolute): the device slot is j % ring, and under
+    // --kv-resident the positions below hot_start read the host cold copy's linear rows.  (The
+    // pre-streaming form added kv_start here; every caller passes kv_start 0, where the two are
+    // the same - the corrected form is the one the f32 kernel's cache-index contract implies.)
     for (int j = lo; j <= hi; ++j) {
-        const size_t phys = (ring > 0) ? (size_t) ((kv_start + j) % ring) : (size_t) j;
-        const uint16_t* kr = k + (phys * n_head_kv + kvh) * (size_t) head_dim + lane * 4;
-        const uint16_t* vr = v + (phys * n_head_kv + kvh) * (size_t) head_dim + lane * 4;
+        const bool cold = kv.hot_start >= 0 && j < kv.hot_start;
+        const size_t phys = cold ? (size_t) j
+                                 : (ring > 0 ? (size_t) (j % ring) : (size_t) j);
         float s = 0.0f;
+        if (kv.kc) {
+            const int8_t* kr =
+                (cold ? kv.hkc : kv.kc) + (phys * n_head_kv + kvh) * (size_t) head_dim + lane * 4;
+            const float* ksc = q8_scale_row(cold ? kv.hks : kv.ks, phys, n_head_kv, kvh, head_dim);
 #pragma unroll
-        for (int i = 0; i < NQ4; ++i) {
-            const uint16_t* kp = kr + i * 128;
-            s += qk[i].x * g4_b2f(kp[0]) + qk[i].y * g4_b2f(kp[1]) + qk[i].z * g4_b2f(kp[2]) +
-                 qk[i].w * g4_b2f(kp[3]);
+            for (int i = 0; i < NQ4; ++i) {
+                const int8_t* kp = kr + i * 128;
+                // this lane's four dims (lane*4 + i*128 + 0..3) share one 64-value block
+                const float qsc = ksc[(lane >> 4) + i * 2];
+                s += qk[i].x * ((float) kp[0] * qsc) + qk[i].y * ((float) kp[1] * qsc) +
+                     qk[i].z * ((float) kp[2] * qsc) + qk[i].w * ((float) kp[3] * qsc);
+            }
+        } else {
+            const uint16_t* kr =
+                (cold ? kv.hk16 : kv.k16) + (phys * n_head_kv + kvh) * (size_t) head_dim + lane * 4;
+#pragma unroll
+            for (int i = 0; i < NQ4; ++i) {
+                const uint16_t* kp = kr + i * 128;
+                s += qk[i].x * g4_b2f(kp[0]) + qk[i].y * g4_b2f(kp[1]) + qk[i].z * g4_b2f(kp[2]) +
+                     qk[i].w * g4_b2f(kp[3]);
+            }
         }
         s = wsum_f(s);                                  // the score, f32 products, no barrier
         const float mn = fmaxf(m, s);                   // online softmax (flash form)
@@ -560,13 +769,49 @@ __global__ void __launch_bounds__(256) k_attn_fwd_tc(const float* __restrict__ q
         const float pj = expf(s - mn);
         l = l * sc + pj;
         m = mn;
+        if (kv.vc) {
+            const int8_t* vr =
+                (cold ? kv.hvc : kv.vc) + (phys * n_head_kv + kvh) * (size_t) head_dim + lane * 4;
+            const float* vsc = q8_scale_row(cold ? kv.hvs : kv.vs, phys, n_head_kv, kvh, head_dim);
 #pragma unroll
-        for (int i = 0; i < NQ4; ++i) {
-            const uint16_t* vp = vr + i * 128;
-            acc[i].x = acc[i].x * sc + pj * g4_b2f(vp[0]);
-            acc[i].y = acc[i].y * sc + pj * g4_b2f(vp[1]);
-            acc[i].z = acc[i].z * sc + pj * g4_b2f(vp[2]);
-            acc[i].w = acc[i].w * sc + pj * g4_b2f(vp[3]);
+            for (int i = 0; i < NQ4; ++i) {
+                const int8_t* vp = vr + i * 128;
+                const float qsc = vsc[(lane >> 4) + i * 2];
+                acc[i].x = acc[i].x * sc + pj * ((float) vp[0] * qsc);
+                acc[i].y = acc[i].y * sc + pj * ((float) vp[1] * qsc);
+                acc[i].z = acc[i].z * sc + pj * ((float) vp[2] * qsc);
+                acc[i].w = acc[i].w * sc + pj * ((float) vp[3] * qsc);
+            }
+        } else if (kv.vq) {
+            // the hybrid's V: the rotated q4_0 pool.  The lane's four dims (lane*4 + i*128) sit
+            // in ONE 32-value block (4 divides 32); element j of the block is the low nibble of
+            // qs[j] and j + 16 the high one, and the block's scale is its fp16 d.
+            const uint8_t* vrow = (cold ? kv.hvq : kv.vq) +
+                                  (phys * n_head_kv + kvh) * (size_t) (head_dim >> 5) * kKvQ4BlockBytes;
+#pragma unroll
+            for (int i = 0; i < NQ4; ++i) {
+                const int d0 = lane * 4 + i * 128;
+                const kv_q4_block* qb = (const kv_q4_block*) (vrow + (size_t) (d0 >> 5) * kKvQ4BlockBytes);
+                const float vd = strata::kernels::f32_from_f16(qb->d);
+                const int rem = d0 & 31;
+                const uint8_t* bytes = qb->qs + (rem < 16 ? rem : rem - 16);
+                const int sh = rem < 16 ? 0 : 4;
+                acc[i].x = acc[i].x * sc + pj * (float) (((int) bytes[0] >> sh & 15) - 8) * vd;
+                acc[i].y = acc[i].y * sc + pj * (float) (((int) bytes[1] >> sh & 15) - 8) * vd;
+                acc[i].z = acc[i].z * sc + pj * (float) (((int) bytes[2] >> sh & 15) - 8) * vd;
+                acc[i].w = acc[i].w * sc + pj * (float) (((int) bytes[3] >> sh & 15) - 8) * vd;
+            }
+        } else {
+            const uint16_t* vr =
+                (cold ? kv.hv16 : kv.v16) + (phys * n_head_kv + kvh) * (size_t) head_dim + lane * 4;
+#pragma unroll
+            for (int i = 0; i < NQ4; ++i) {
+                const uint16_t* vp = vr + i * 128;
+                acc[i].x = acc[i].x * sc + pj * g4_b2f(vp[0]);
+                acc[i].y = acc[i].y * sc + pj * g4_b2f(vp[1]);
+                acc[i].z = acc[i].z * sc + pj * g4_b2f(vp[2]);
+                acc[i].w = acc[i].w * sc + pj * g4_b2f(vp[3]);
+            }
         }
     }
     const float inv = 1.0f / l;
@@ -580,12 +825,12 @@ __global__ void __launch_bounds__(256) k_attn_fwd_tc(const float* __restrict__ q
 /// score_cap).  8 rows (warps) per block; degenerate shapes write nothing, as there.  A head_dim
 /// that is not a multiple of 128 (or past the register tile, 512) falls back to the pair path's
 /// kernel - the TC path's shapes are 512 (full) and 256 (SWA).
-inline void attn_fwd_tc(const float* q, const uint16_t* k, const uint16_t* v, float* out,
-                        const int32_t* pos, int n_q, int n_kv, int n_head, int n_head_kv,
-                        int head_dim, int window, int kv_start, int ring, void* stream) {
+inline void attn_fwd_tc(const float* q, const KvView& kv, float* out, const int32_t* pos, int n_q,
+                        int n_kv, int n_head, int n_head_kv, int head_dim, int window, int kv_start,
+                        int ring, void* stream) {
     if (n_q <= 0 || n_head <= 0 || n_head_kv <= 0 || head_dim <= 0) return;
     if (head_dim % 128 != 0 || head_dim > 512) {
-        attn_fwd_f32(q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start,
+        attn_fwd_f32(q, kv, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start,
                      ring, stream);
         return;
     }
@@ -593,14 +838,26 @@ inline void attn_fwd_tc(const float* q, const uint16_t* k, const uint16_t* v, fl
     const unsigned b = (unsigned) blocks;
     cudaStream_t st = (cudaStream_t) stream;
     if (head_dim == 512)
-        k_attn_fwd_tc<4><<<b, 256, 0, st>>>(q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv,
+        k_attn_fwd_tc<4><<<b, 256, 0, st>>>(q, kv, out, pos, n_q, n_kv, n_head, n_head_kv,
                                             head_dim, window, kv_start, ring);
     else if (head_dim == 256)
-        k_attn_fwd_tc<2><<<b, 256, 0, st>>>(q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv,
+        k_attn_fwd_tc<2><<<b, 256, 0, st>>>(q, kv, out, pos, n_q, n_kv, n_head, n_head_kv,
                                             head_dim, window, kv_start, ring);
     else
-        k_attn_fwd_tc<1><<<b, 256, 0, st>>>(q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv,
+        k_attn_fwd_tc<1><<<b, 256, 0, st>>>(q, kv, out, pos, n_q, n_kv, n_head, n_head_kv,
                                             head_dim, window, kv_start, ring);
+    if (kv.vq) unrotate_rows(out, n_q, head_dim, stream);   // the hybrid's rows are rotated sums
+}
+
+/// The task-013 shape: a bf16 device cache, no streaming.
+inline void attn_fwd_tc(const float* q, const uint16_t* k, const uint16_t* v, float* out,
+                        const int32_t* pos, int n_q, int n_kv, int n_head, int n_head_kv,
+                        int head_dim, int window, int kv_start, int ring, void* stream) {
+    KvView kv;
+    kv.k16 = k;
+    kv.v16 = v;
+    attn_fwd_tc(q, kv, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start, ring,
+                stream);
 }
 
 // --------------------------------------------------------------------------------------------
@@ -622,8 +879,7 @@ __device__ __forceinline__ g4_f8 g4_wmma(g4_b8 a, g4_b8 b, g4_f8 c) {
 
 template <int HD, int G, int BN, int WARPS, int RT>
 __global__ void __launch_bounds__(WARPS * 32)
-    k_attn_fwd_wmma(const float* __restrict__ q, const uint16_t* __restrict__ k,
-                    const uint16_t* __restrict__ v, float* __restrict__ out,
+    k_attn_fwd_wmma(const float* __restrict__ q, KvView view, float* __restrict__ out,
                     const int32_t* __restrict__ pos, int n_q, int n_kv, int n_head,
                     int n_head_kv, int window, int kv_start, int ring) {
     constexpr int THREADS = WARPS * 32;
@@ -697,29 +953,70 @@ __global__ void __launch_bounds__(WARPS * 32)
     }
     __syncthreads();
 
-    // stage BN keys of one tensor (K, then V into the same buffer): the cache stores BF16 and the
-    // WMMA operands are BF16, so the stage is a copy (no conversion) - half the global bytes of the
-    // old f32 read + round.
-    auto stage = [&](const uint16_t* src, int j0) {
+    // stage BN keys of one tensor (K, then V into the same buffer): BF16 is a copy (no
+    // conversion) - half the global bytes of the old f32 read + round; the int8 format dequantises
+    // on the store (code * its 64-value block's scale) and the hybrid's rotated q4_0 V dequantises
+    // the same way (one 32-value block's fp16 d + two nibble halves) into the same BF16 shared;
+    // --kv-resident reads the positions older than the window (j < hot_start) from the host cold
+    // copy's linear rows, the rest from the device copy's ring.
+    auto stage = [&](const uint16_t* src16, const int8_t* srcc, const float* srcs,
+                     const uint16_t* hc16, const int8_t* hcc, const float* hcs,
+                     const uint8_t* srcq, const uint8_t* hcq, int j0) {
         for (int e = tid; e < BN * HD / 4; e += THREADS) {
             const int key = e / (HD / 4), d = (e % (HD / 4)) * 4;
             const int j = j0 + key;
             uint16_t* dst = &kv[key][d];
             if (j >= 0 && j < n_kv) {
-                const size_t phys = ring > 0 ? (size_t) (j % ring) : (size_t) j;
-                const uint16_t* sp = src + (phys * n_head_kv + kvh) * HD + d;
-                dst[0] = sp[0];
-                dst[1] = sp[1];
-                dst[2] = sp[2];
-                dst[3] = sp[3];
+                const bool cold = view.hot_start >= 0 && j < view.hot_start;
+                const size_t phys = cold ? (size_t) j
+                                         : (ring > 0 ? (size_t) (j % ring) : (size_t) j);
+                if (srcq) {
+                    // the hybrid's V: d a multiple of 4, so its four dims sit in ONE half of one
+                    // 32-value block (element j of the block is the low nibble of qs[j] and j+16
+                    // the high one) - dequantise on the store, the same bf16 shared the int8
+                    // path fills.  The rows stay rotated here; the caller's un-rotate pass fixes
+                    // the accumulated output (FWHT is linear and self-inverse).
+                    const kv_q4_block* qb =
+                        (const kv_q4_block*) ((cold ? hcq : srcq) +
+                                              (phys * n_head_kv + kvh) * (HD >> 5) * kKvQ4BlockBytes +
+                                              (size_t) (d >> 5) * kKvQ4BlockBytes);
+                    const float vd = strata::kernels::f32_from_f16(qb->d);
+                    const int rem = d & 31;
+                    const uint8_t* qbs = qb->qs + (rem & 15);
+                    const int sh = rem < 16 ? 0 : 4;
+                    dst[0] = g4_f2b((float) (((int) qbs[0] >> sh & 15) - 8) * vd);
+                    dst[1] = g4_f2b((float) (((int) qbs[1] >> sh & 15) - 8) * vd);
+                    dst[2] = g4_f2b((float) (((int) qbs[2] >> sh & 15) - 8) * vd);
+                    dst[3] = g4_f2b((float) (((int) qbs[3] >> sh & 15) - 8) * vd);
+                } else if (srcc) {
+                    const int8_t* sp = (cold ? hcc : srcc) + (phys * n_head_kv + kvh) * HD + d;
+                    const float* scp = q8_scale_row(cold ? hcs : srcs, phys, n_head_kv, kvh, HD);
+                    const float s0 = scp[d >> 6];
+                    dst[0] = g4_f2b((float) sp[0] * s0);
+                    dst[1] = g4_f2b((float) sp[1] * s0);
+                    dst[2] = g4_f2b((float) sp[2] * s0);
+                    dst[3] = g4_f2b((float) sp[3] * s0);
+                } else {
+                    const uint16_t* sp = (cold ? hc16 : src16) + (phys * n_head_kv + kvh) * HD + d;
+                    dst[0] = sp[0];
+                    dst[1] = sp[1];
+                    dst[2] = sp[2];
+                    dst[3] = sp[3];
+                }
             } else {
                 dst[0] = dst[1] = dst[2] = dst[3] = 0;
             }
         }
     };
+    const auto stage_k = [&](int j0) {
+        stage(view.k16, view.kc, view.ks, view.hk16, view.hkc, view.hks, nullptr, nullptr, j0);
+    };
+    const auto stage_v = [&](int j0) {
+        stage(view.v16, view.vc, view.vs, view.hv16, view.hvc, view.hvs, view.vq, view.hvq, j0);
+    };
 
     for (int j0 = s_jlo; j0 <= s_jhi; j0 += BN) {
-        stage(k, j0);
+        stage_k(j0);
         __syncthreads();
         // S partials: this warp's 64 dims of q.k for every row tile and 16-key tile
 #pragma unroll
@@ -781,7 +1078,7 @@ __global__ void __launch_bounds__(WARPS * 32)
             }
         }
         __syncthreads();
-        stage(v, j0);
+        stage_v(j0);
         __syncthreads();
         // O += p v, rescaled by this chunk's alpha first
 #pragma unroll
@@ -826,27 +1123,40 @@ __global__ void __launch_bounds__(WARPS * 32)
 
 /// Step 4's launcher: the WMMA attention on the production shapes, the warp-per-row kernel
 /// otherwise.  Same contract as attn_fwd_tc (same arguments, same output).
-inline void attn_fwd_wmma(const float* q, const uint16_t* k, const uint16_t* v, float* out,
-                          const int32_t* pos, int n_q, int n_kv, int n_head, int n_head_kv,
-                          int head_dim, int window, int kv_start, int ring, void* stream) {
+inline void attn_fwd_wmma(const float* q, const KvView& view, float* out, const int32_t* pos,
+                          int n_q, int n_kv, int n_head, int n_head_kv, int head_dim, int window,
+                          int kv_start, int ring, void* stream) {
 #if defined(STRATA_G4_WMMA)
     if (head_dim == 512 && n_head == 16 && n_head_kv == 2) {
         const int tp = 8;   // 4 row tiles x 16 rows / G=8
         k_attn_fwd_wmma<512, 8, 16, 8, 4><<<dim3((n_q / n_head + tp - 1) / tp, n_head_kv), 256,
                                           0, (cudaStream_t) stream>>>(
-            q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv, window, kv_start, ring);
+            q, view, out, pos, n_q, n_kv, n_head, n_head_kv, window, kv_start, ring);
+        if (view.vq) unrotate_rows(out, n_q, head_dim, stream);   // the hybrid's rotated V
         return;
     }
     if (head_dim == 256 && n_head == 16 && n_head_kv == 8) {
         const int tp = 8;
         k_attn_fwd_wmma<256, 2, 64, 4, 1><<<dim3((n_q / n_head + tp - 1) / tp, n_head_kv), 128,
                                           0, (cudaStream_t) stream>>>(
-            q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv, window, kv_start, ring);
+            q, view, out, pos, n_q, n_kv, n_head, n_head_kv, window, kv_start, ring);
+        if (view.vq) unrotate_rows(out, n_q, head_dim, stream);   // the hybrid's rotated V
         return;
     }
 #endif
-    attn_fwd_tc(q, k, v, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start, ring,
+    attn_fwd_tc(q, view, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start, ring,
                 stream);
+}
+
+/// The task-013 shape: a bf16 device cache, no streaming.
+inline void attn_fwd_wmma(const float* q, const uint16_t* k, const uint16_t* v, float* out,
+                          const int32_t* pos, int n_q, int n_kv, int n_head, int n_head_kv,
+                          int head_dim, int window, int kv_start, int ring, void* stream) {
+    KvView view;
+    view.k16 = k;
+    view.v16 = v;
+    attn_fwd_wmma(q, view, out, pos, n_q, n_kv, n_head, n_head_kv, head_dim, window, kv_start,
+                  ring, stream);
 }
 
 // --------------------------------------------------------------------------------------------
@@ -2060,36 +2370,141 @@ inline void glu_mul(const float* g, const float* u, float* act, int64_t n, void*
     k_glu_mul<<<(unsigned)(want < 65535 ? want : 65535), 256, 0, (cudaStream_t)stream>>>(g, u, act, n);
 }
 
-/// The batched KV write (task 013's Gemma4KvCache::write for a chunk): token t's row lands at the
-/// layer's slot for pos[t] (an SWA layer's ring wraps, a full layer is linear) - the same mapping
-/// write() uses, so the attention kernel's (kv_start + j) % ring read finds it where it expects.
-/// Pure copies (rounded to bf16 - the cache's storage): bit-identical to write()'s two async D2D
-/// copies except for the f32->bf16 rounding.  src stride: the Session's k / v buffers are max_kv
-/// wide across layers, the cache's are width.
-__global__ void k_kv_write_batch(const float* __restrict__ ks, const float* __restrict__ vs,
-                                 uint16_t* __restrict__ kc, uint16_t* __restrict__ vc,
-                                 const int32_t* __restrict__ pos, int width, int src_stride, int ring,
-                                 int n_tok) {
+/// The batched KV write (task 013's cache write for a chunk), every shape: one block per token.
+/// The device copy takes the layer's ring (ring > 0: slot pos % ring, 0: linear - the SWA ring,
+/// the streamed window, or the unstreamed full history); the host cold copy (--kv-resident) takes
+/// the linear row pos.  bf16 format: the f32 row rounds to bf16 - the cache's storage.  int8
+/// format: the row is quantised per kKvQ8Block values (scale = amax / 127, 0 -> 1; codes clamped
+/// to [-127, 127]) and the codes + fp32 scales go to both copies - the same bytes the attention
+/// kernels dequantise on their read, so a hot (device) and a cold (host) read agree bit for bit.
+/// hybrid (k8v4): K as int8 above; each V row is rotated by the orthonormal FWHT of head_dim,
+/// quantised to q4_0 per 32 values (g4_q4_group's rule) and the blocks go to both copies - the
+/// attention dequantises them and un-rotates its output.  src stride: the Session's k / v buffers
+/// are max_kv wide across layers, the cache's are width.
+///
+/// CONTRACT: the positions of ONE launch must not share a device slot - two blocks writing the
+/// same slot run concurrently and their order is undefined.  The engine's launches never do: a
+/// prefill chunk is at most the ring (the SWA ring carries the batch's rows_extra margin, the
+/// streamed window is kKvResidentMin at least), a decode step writes one position.  A caller that
+/// fills a ring with more positions than it has rows (a test, a dump) must chunk at the ring size
+/// and sync between chunks - the last chunk's write to a shared slot is the one that settles.
+__global__ void k_kv_write(const float* __restrict__ ks, const float* __restrict__ vs,
+                           KvWriteView w, const int32_t* __restrict__ pos, int width, int src_stride,
+                           int n_tok) {
     const int b = blockIdx.x;
     if (b >= n_tok) return;
     const int64_t p = pos[b];
-    const int64_t slot = ring > 0 ? p % (int64_t) ring : p;
+    const int64_t dslot = w.ring > 0 ? p % (int64_t) w.ring : p;
+    const int64_t hslot = w.host_ring > 0 ? p % (int64_t) w.host_ring : p;
     const float* ksrc = ks + (int64_t) b * (int64_t) src_stride;
     const float* vsrc = vs + (int64_t) b * (int64_t) src_stride;
-    uint16_t* kdst = kc + slot * (int64_t) width;
-    uint16_t* vdst = vc + slot * (int64_t) width;
-    for (int i = threadIdx.x; i < width; i += 256) {
-        kdst[i] = g4_f2b(ksrc[i]);
-        vdst[i] = g4_f2b(vsrc[i]);
+    const int nblk = width >> 6;   // width a multiple of kKvQ8Block (the cache's open() guards it)
+    if (w.kc && w.vq) {            // hybrid K8V4: K int8, V rotated then q4_0
+        auto quant = [&](const float* src, int8_t* codes, float* scales, int64_t slot) {
+            int8_t* dc = codes + slot * (int64_t) width;
+            float* ds = scales + slot * (int64_t) nblk;
+            for (int t = threadIdx.x; t < nblk; t += 256) {
+                const int base = t << 6;
+                float amax = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 64; ++i) amax = fmaxf(amax, fabsf(src[base + i]));
+                const float scale = amax > 0.0f ? amax / 127.0f : 1.0f;
+                ds[t] = scale;
+#pragma unroll
+                for (int i = 0; i < 64; ++i) {
+                    int c = (int) lrintf(src[base + i] / scale);
+                    c = c > 127 ? 127 : (c < -127 ? -127 : c);
+                    dc[base + i] = (int8_t) c;
+                }
+            }
+        };
+        quant(ksrc, w.kc, w.ks, dslot);
+        if (w.hkc) quant(ksrc, w.hkc, w.hks, hslot);
+        // V: one head at a time - rotate the row in shared (g4_fwht_shared), then one warp per
+        // 32-value q4 block (the main engine's kv_append_q4_kernel shape).  head_dim <= 512
+        // (open()'s guard), so the shared row fits.
+        __shared__ float vsh[512];
+        const int hd = w.head_dim;
+        const int nkv = width / hd;
+        const int nblkv = hd >> 5;            // q4 blocks per head row
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        for (int h = 0; h < nkv; ++h) {
+            for (int i = threadIdx.x; i < hd; i += 256) vsh[i] = vsrc[h * (int64_t) hd + i];
+            g4_fwht_shared(vsh, hd, threadIdx.x);
+            for (int blk = warp; blk < nblkv; blk += 8) {
+                uint8_t byte;
+                const uint16_t dbits = g4_q4_group(vsh[blk * 32 + lane], byte);
+                kv_q4_block* dd = (kv_q4_block*) (w.vq + ((size_t) dslot * nkv + h) *
+                                                      (size_t) (nblkv * kKvQ4BlockBytes)) + blk;
+                if (lane == 0) dd->d = dbits;
+                if (lane < 16) dd->qs[lane] = byte;
+                if (w.hvq) {
+                    kv_q4_block* dh = (kv_q4_block*) (w.hvq + ((size_t) hslot * nkv + h) *
+                                                        (size_t) (nblkv * kKvQ4BlockBytes)) + blk;
+                    if (lane == 0) dh->d = dbits;
+                    if (lane < 16) dh->qs[lane] = byte;
+                }
+            }
+            __syncthreads();   // the next head reuses vsh
+        }
+        return;
+    }
+    if (w.kc) {                    // int8: quantise per 64-value block, device copy + host cold copy
+        auto quant = [&](const float* src, int8_t* codes, float* scales, int64_t slot) {
+            int8_t* dc = codes + slot * (int64_t) width;
+            float* ds = scales + slot * (int64_t) nblk;
+            for (int t = threadIdx.x; t < nblk; t += 256) {
+                const int base = t << 6;
+                float amax = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 64; ++i) amax = fmaxf(amax, fabsf(src[base + i]));
+                const float scale = amax > 0.0f ? amax / 127.0f : 1.0f;
+                ds[t] = scale;
+#pragma unroll
+                for (int i = 0; i < 64; ++i) {
+                    int c = (int) lrintf(src[base + i] / scale);
+                    c = c > 127 ? 127 : (c < -127 ? -127 : c);
+                    dc[base + i] = (int8_t) c;
+                }
+            }
+        };
+        quant(ksrc, w.kc, w.ks, dslot);
+        quant(vsrc, w.vc, w.vs, dslot);
+        if (w.hkc) {
+            quant(ksrc, w.hkc, w.hks, hslot);
+            quant(vsrc, w.hvc, w.hvs, hslot);
+        }
+        return;
+    }
+    auto copy = [&](const float* src, uint16_t* dst, int64_t slot) {
+        uint16_t* d = dst + slot * (int64_t) width;
+        for (int i = threadIdx.x; i < width; i += 256) d[i] = g4_f2b(src[i]);
+    };
+    copy(ksrc, w.k16, dslot);
+    copy(vsrc, w.v16, dslot);
+    if (w.hk16) {
+        copy(ksrc, w.hk16, hslot);
+        copy(vsrc, w.hv16, hslot);
     }
 }
 
+inline void kv_write(const float* ks, const float* vs, const KvWriteView& w, const int32_t* pos,
+                     int width, int src_stride, int n_tok, void* stream) {
+    if (!ks || n_tok <= 0 || width <= 0) return;
+    k_kv_write<<<(unsigned) n_tok, 256, 0, (cudaStream_t) stream>>>(ks, vs, w, pos, width,
+                                                                    src_stride, n_tok);
+}
+
+/// The task-013 shape: bf16 rows into the device copy only.
 inline void kv_write_batch(const float* ks, const float* vs, uint16_t* kc, uint16_t* vc,
                            const int32_t* pos, int width, int src_stride, int ring, int n_tok,
                            void* stream) {
-    if (!ks || !vc || n_tok <= 0 || width <= 0) return;
-    k_kv_write_batch<<<(unsigned)n_tok, 256, 0, (cudaStream_t)stream>>>(ks, vs, kc, vc, pos, width,
-                                                                        src_stride, ring, n_tok);
+    if (!kc || !vc) return;
+    KvWriteView w;
+    w.k16 = kc;
+    w.v16 = vc;
+    w.ring = ring;
+    kv_write(ks, vs, w, pos, width, src_stride, n_tok, stream);
 }
 
 /// The batched dense (shared-branch) FFN: the decode pair's math at n_tok tokens - gate / up are

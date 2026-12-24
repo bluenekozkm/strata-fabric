@@ -49,6 +49,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
@@ -118,6 +119,29 @@ T* dup(const std::vector<T>& h) {
     ck(cudaMalloc(&d, h.size() * sizeof(T)), "cudaMalloc");
     ck(cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice), "cudaMemcpy H2D");
     return d;
+}
+
+/// bf16 round-trip (the cache's storage since the WMMA commit): g4_f2b's rounding on the host,
+/// back to f32.  The attention kernels read bf16 rows, so every reference below computes on the
+/// SAME rounded values - the comparison stays the kernel's math, not the storage's rounding.
+float b16(float x) {
+    uint32_t u;
+    std::memcpy(&u, &x, 4);
+    u = (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+    u <<= 16;
+    std::memcpy(&x, &u, 4);
+    return x;
+}
+
+/// f32 rows -> the cache's bf16 bits on the device (g4_f2b's rounding, the upload shape).
+uint16_t* dup_b16(const std::vector<float>& h) {
+    std::vector<uint16_t> b(h.size());
+    for (size_t i = 0; i < h.size(); ++i) {
+        uint32_t u;
+        std::memcpy(&u, &h[i], 4);
+        b[i] = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+    }
+    return dup(b);
 }
 
 float* dzero(size_t n) {
@@ -201,14 +225,16 @@ void run_random(const char* what, int n_head, int n_head_kv, int head_dim, int w
     for (auto& x : q) x = nd(rng) * kQkScale;
     for (auto& x : k) x = nd(rng) * kQkScale;
     for (auto& x : v) x = nd(rng);
+    for (auto& x : k) x = b16(x);   // the cache stores bf16: the reference sees the rounded rows
+    for (auto& x : v) x = b16(x);
 
     std::vector<float> want((size_t) n_q * head_dim);
     ref_attention(q.data(), k.data(), v.data(), want.data(), pos.data(), n_q, n_head, n_head_kv,
                   head_dim, window, kv_start, n_kv);
 
     float* dq = dup(q);
-    float* dk = dup(k);
-    float* dv = dup(v);
+    uint16_t* dk = dup_b16(k);
+    uint16_t* dv = dup_b16(v);
     int32_t* dpos = dup(pos);
     float* dout = dzero(q.size());
     gk::attn_fwd_f32(dq, dk, dv, dout, dpos, n_q, n_kv, n_head, n_head_kv, head_dim, window,
@@ -272,12 +298,14 @@ void test_window_eviction() {
                     v[((size_t) j * n_head_kv + g) * head_dim + d] = ((d + g) & 1) ? -1e6f : 1e6f;
                 }
         }
+        for (auto& x : k) x = b16(x);   // the cache stores bf16 (the 1e3 / +-1e6 markers are exact)
+        for (auto& x : v) x = b16(x);
         std::vector<float> want((size_t) n_head * head_dim);
         ref_attention(q.data(), k.data(), v.data(), want.data(), pos.data(), n_head, n_head,
                       n_head_kv, head_dim, window, kv_start, n_kv);
         float* dq = dup(q);
-        float* dk = dup(k);
-        float* dv = dup(v);
+        uint16_t* dk = dup_b16(k);
+        uint16_t* dv = dup_b16(v);
         int32_t* dpos = dup(pos);
         float* dout = dzero(q.size());
         gk::attn_fwd_f32(dq, dk, dv, dout, dpos, n_head, n_kv, n_head, n_head_kv, head_dim, window,
@@ -314,8 +342,8 @@ void test_window_eviction() {
                 v[(size_t) j * (v.size() / n_kv) + i] = (float) j;
         const double want[4] = {1.5, 2.5, 3.5, 5.5};
         float* dq = dup(q);
-        float* dk = dup(k);
-        float* dv = dup(v);
+        uint16_t* dk = dup_b16(k);
+        uint16_t* dv = dup_b16(v);
         int32_t* dpos = dup(pos);
         float* dout = dzero(q.size());
         gk::attn_fwd_f32(dq, dk, dv, dout, dpos, (int) (pos.size() * n_head), n_kv, n_head,
@@ -362,6 +390,8 @@ void test_gqa_guard() {
         std::vector<float> c((size_t) n_head_kv * head_dim), u((size_t) n_head_kv * head_dim);
         for (auto& x : c) x = nd(rng);
         for (auto& x : u) x = nd(rng);
+        for (auto& x : c) x = b16(x);   // the cache stores bf16: the mapping check's u is the
+        for (auto& x : u) x = b16(x);   // rounded one (k / v are built from these)
         std::vector<float> k((size_t) n_kv * n_head_kv * head_dim), v(k.size());
         for (int j = 0; j < n_kv; ++j)
             for (int g = 0; g < n_head_kv; ++g)
@@ -371,8 +401,8 @@ void test_gqa_guard() {
                 }
 
         float* dq = dup(q);
-        float* dk = dup(k);
-        float* dv = dup(v);
+        uint16_t* dk = dup_b16(k);
+        uint16_t* dv = dup_b16(v);
         int32_t* dpos = dup(pos);
         float* dout = dzero(q.size());
         gk::attn_fwd_f32(dq, dk, dv, dout, dpos, n_head, n_kv, n_head, n_head_kv, head_dim, window,
@@ -440,6 +470,7 @@ void test_scale_guard() {
     std::vector<float> v((size_t) n_kv * head_dim);
     std::fill(v.begin(), v.begin() + head_dim, 10.0f);
     std::fill(v.begin() + head_dim, v.end(), -10.0f);
+    for (auto& x : k) x = b16(x);   // the cache stores bf16: c's rounding is in both references
     const std::vector<int32_t> pos = {1};
 
     std::vector<float> ref1((size_t) head_dim), refs((size_t) head_dim);
@@ -448,8 +479,8 @@ void test_scale_guard() {
                   1.0f / std::sqrt((float) head_dim));
 
     float* dq = dup(q);
-    float* dk = dup(k);
-    float* dv = dup(v);
+    uint16_t* dk = dup_b16(k);
+    uint16_t* dv = dup_b16(v);
     int32_t* dpos = dup(pos);
     float* dout = dzero(q.size());
     gk::attn_fwd_f32(dq, dk, dv, dout, dpos, 1, n_kv, 1, 1, head_dim, 0, 0, 0, nullptr);
@@ -485,9 +516,11 @@ void test_degenerate() {
         for (auto& x : q) x = nd(rng);
         for (auto& x : k) x = nd(rng);
         for (auto& x : v) x = nd(rng);
+        for (auto& x : k) x = b16(x);   // the cache stores bf16
+        for (auto& x : v) x = b16(x);
         float* dq = dup(q);
-        float* dk = dup(k);
-        float* dv = dup(v);
+        uint16_t* dk = dup_b16(k);
+        uint16_t* dv = dup_b16(v);
         int32_t* dpos = dup(pos);
         float* dout = dzero(q.size());
         gk::attn_fwd_f32(dq, dk, dv, dout, dpos, (int) (pos.size() * n_head), n_kv, n_head,
@@ -514,9 +547,11 @@ void test_degenerate() {
         for (auto& x : q) x = nd(rng);
         for (auto& x : k) x = nd(rng);
         for (auto& x : v) x = nd(rng);
+        for (auto& x : k) x = b16(x);   // the cache stores bf16
+        for (auto& x : v) x = b16(x);
         float* dq = dup(q);
-        float* dk = dup(k);
-        float* dv = dup(v);
+        uint16_t* dk = dup_b16(k);
+        uint16_t* dv = dup_b16(v);
         int32_t* dpos = dup(pos);
         float* dout = dzero(q.size());
         gk::attn_fwd_f32(dq, dk, dv, dout, dpos, n_head, 1, n_head, n_head_kv, head_dim, 0, 9, 0, nullptr);
